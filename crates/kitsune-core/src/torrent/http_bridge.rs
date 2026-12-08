@@ -14,6 +14,7 @@
 //! directly, so the HTTP surface never needs to mutate state. That keeps
 //! torrent creation off the network even though the API would allow it.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use anyhow::{Context, Result};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
 use librqbit::Api;
 use librqbit_dualstack_sockets::TcpListener;
+use tokio::net::TcpListener as TokioTcpListener;
 use tokio::task::JoinHandle;
 
 /// Port the stream server listens on by default.
@@ -34,12 +36,96 @@ pub fn bind_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
+/// Address the LAN/DLNA bridge binds to.
+pub fn lan_bind_addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], port))
+}
+
 /// Build the URL a player should open for one file of one torrent.
 ///
 /// Pure so the path shape can be asserted without starting a server; the
 /// route is owned by librqbit and must match exactly.
 pub fn stream_url(port: u16, torrent_id: usize, file_idx: usize) -> String {
-    format!("http://127.0.0.1:{port}/torrents/{torrent_id}/stream/{file_idx}")
+    stream_url_for("127.0.0.1", port, torrent_id, file_idx, None)
+}
+
+/// Build a stream URL for a specific host and optional filename.
+///
+/// The filename is reduced to its basename and percent-encoded as one path
+/// segment, so extension-sensitive renderers still see `.mkv`/`.mp4`.
+pub fn stream_url_for(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    filename: Option<&str>,
+) -> String {
+    let mut url = format!("http://{host}:{port}/torrents/{torrent_id}/stream/{file_idx}");
+
+    if let Some(filename) = filename {
+        let basename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+        if !basename.is_empty() {
+            url.push('/');
+            url.push_str(&encode_path_segment(basename));
+        }
+    }
+
+    url
+}
+
+/// Build a LAN-reachable stream URL for this machine.
+pub fn lan_stream_url(
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    filename: Option<&str>,
+) -> Result<String> {
+    let ip = super::lan::local_lan_ipv4()?;
+    Ok(stream_url_for(
+        &ip.to_string(),
+        port,
+        torrent_id,
+        file_idx,
+        filename,
+    ))
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+
+    encoded
+}
+
+/// Content type for a filename, pinned for the containers DLNA renderers see.
+pub fn mime_type_for_filename(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ogv" | "ogg" => "video/ogg",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Options for the bridge server.
@@ -102,6 +188,34 @@ impl HttpBridge {
         })
     }
 
+    /// Bind the DLNA-aware LAN listener and start serving.
+    pub async fn start_on(api: Api, addr: SocketAddr) -> Result<Self> {
+        let listener = TokioTcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind DLNA stream server on {addr}"))?;
+        let bound_port = listener
+            .local_addr()
+            .context("failed to read DLNA stream server address")?
+            .port();
+        let app = super::dlna_server::router(api);
+
+        let task = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, app).await {
+                tracing::error!("DLNA stream server stopped: {err:#}");
+            }
+        });
+
+        Ok(Self {
+            port: bound_port,
+            task,
+        })
+    }
+
+    /// Bind the DLNA-aware stream server to `0.0.0.0`.
+    pub async fn start_lan(api: Api, port: u16) -> Result<Self> {
+        Self::start_on(api, lan_bind_addr(port)).await
+    }
+
     /// Port the bridge is actually listening on.
     pub fn port(&self) -> u16 {
         self.port
@@ -110,6 +224,16 @@ impl HttpBridge {
     /// Convenience: the URL to open for a given torrent file.
     pub fn url_for(&self, torrent_id: usize, file_idx: usize) -> String {
         stream_url(self.port, torrent_id, file_idx)
+    }
+
+    /// Convenience: a LAN-reachable URL for a given torrent file.
+    pub fn lan_url_for(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<String> {
+        lan_stream_url(self.port, torrent_id, file_idx, filename)
     }
 
     /// Stop serving.
@@ -152,9 +276,53 @@ mod tests {
     }
 
     #[test]
+    fn stream_url_for_includes_an_encoded_filename() {
+        assert_eq!(
+            stream_url_for("192.168.1.50", 3030, 7, 3, Some("Show - 01 [1080p].mkv")),
+            "http://192.168.1.50:3030/torrents/7/stream/3/Show%20-%2001%20%5B1080p%5D.mkv"
+        );
+    }
+
+    #[test]
+    fn stream_url_for_reduces_the_filename_to_its_basename() {
+        assert_eq!(
+            stream_url_for("10.0.0.2", 8080, 1, 0, Some("../episode.mkv")),
+            "http://10.0.0.2:8080/torrents/1/stream/0/episode.mkv"
+        );
+    }
+
+    #[test]
+    fn stream_url_for_encodes_unicode_filenames() {
+        assert_eq!(
+            stream_url_for("10.0.0.2", 8080, 1, 0, Some("épisode.mkv")),
+            "http://10.0.0.2:8080/torrents/1/stream/0/%C3%A9pisode.mkv"
+        );
+    }
+
+    #[test]
+    fn mime_types_cover_common_video_containers() {
+        assert_eq!(mime_type_for_filename("a.MKV"), "video/x-matroska");
+        assert_eq!(mime_type_for_filename("a.mp4"), "video/mp4");
+        assert_eq!(mime_type_for_filename("a.m4v"), "video/mp4");
+        assert_eq!(mime_type_for_filename("a.webm"), "video/webm");
+        assert_eq!(mime_type_for_filename("a.ts"), "video/mp2t");
+        assert_eq!(
+            mime_type_for_filename("a.unknown"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
     fn bind_addr_is_loopback_only() {
         let addr = bind_addr(3030);
         assert!(addr.ip().is_loopback(), "must not bind a public interface");
+        assert_eq!(addr.port(), 3030);
+    }
+
+    #[test]
+    fn lan_bind_addr_is_the_wildcard_address() {
+        let addr = lan_bind_addr(3030);
+        assert!(addr.ip().is_unspecified(), "the LAN bridge binds 0.0.0.0");
         assert_eq!(addr.port(), 3030);
     }
 
