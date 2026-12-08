@@ -548,7 +548,8 @@ Popup {
             if ((modal.fullscreen && topBarHover.hovered)
                     || bottomControlsHover.hovered
                     || modal.settingsOpen
-                    || bottomControls.chapterMenuOpen) {
+                    || bottomControls.chapterMenuOpen
+                    || bottomControls.castMenuOpen) {
                 hideChrome.restart()
             } else {
                 modal.chromeVisible = false
@@ -1042,6 +1043,7 @@ Popup {
     }
 
     function play(idx) {
+        if (bottomControls && bottomControls.castActive) bottomControls.stopCast()
         if (modal.localPlayback) {
             modal.playLocal(idx)
             return
@@ -1054,6 +1056,7 @@ Popup {
     }
 
     function playLocal(idx) {
+        if (bottomControls && bottomControls.castActive) bottomControls.stopCast()
         const file = modal.files[idx]
         if (!file) return false
         let path = file.path || ""
@@ -1087,6 +1090,10 @@ Popup {
     }
 
     function togglePause() {
+        if (bottomControls && bottomControls.castActive) {
+            bottomControls.stopCast()
+            return
+        }
         if (modal.localPlayback || torrentId < 0) return
         if (paused) { backend.resumeTorrent(torrentId); paused = false }
         else { backend.pauseTorrent(torrentId); paused = true }
@@ -1101,6 +1108,7 @@ Popup {
     }
 
     function backToDownloads() {
+        if (bottomControls) bottomControls.stopCast()
         stopPlayer()
         chosenIdx = -1
         playingUrl = ""
@@ -1112,6 +1120,7 @@ Popup {
             modal.backToDownloads()
             return
         }
+        if (bottomControls) bottomControls.stopCast()
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1128,6 +1137,7 @@ Popup {
     }
 
     function teardown() {
+        if (bottomControls) bottomControls.stopCast()
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)

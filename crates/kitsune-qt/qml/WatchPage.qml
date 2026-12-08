@@ -26,7 +26,8 @@ Item {
         id: fullUiTimer
         interval: 3000
         onTriggered: {
-            if (playerBar.hovered || playerBar.chapterMenuOpen || headerHover.hovered) {
+            if (playerBar.hovered || playerBar.chapterMenuOpen
+                    || playerBar.castMenuOpen || headerHover.hovered) {
                 fullUiTimer.restart()
                 return
             }
@@ -196,12 +197,17 @@ Item {
     }
 
     function play(idx) {
+        if (playerBar && playerBar.castActive) playerBar.stopCast()
         if (torrentId < 0) return
         page.chosenIdx = idx
         backend.prepareStream(torrentId, idx)
     }
 
     function togglePause() {
+        if (playerBar && playerBar.castActive) {
+            playerBar.stopCast()
+            return
+        }
         if (torrentId < 0 && page.stage !== "play") return
         if (player) {
             const willPause = !player.paused
@@ -221,6 +227,7 @@ Item {
     }
 
     function teardown() {
+        if (playerBar) playerBar.stopCast()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
             backend.removeTorrent(torrentId)

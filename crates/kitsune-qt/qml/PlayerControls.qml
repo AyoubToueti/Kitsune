@@ -31,6 +31,15 @@ Item {
     property int fileIdx: -1
     property var files: []
 
+    // Casting state. The backend owns the actual renderer session; these
+    // properties only mirror it for the popup and the cast button.
+    property bool castActive: false
+    property bool castDiscovering: false
+    property bool castBusy: false
+    property string castDeviceName: ""
+    property string castError: ""
+    property var castDevices: []
+
     signal openSettings()
     signal toggleFullscreen()
     signal triggerOSD(string icon, string label)
@@ -48,7 +57,176 @@ Item {
     readonly property bool hovered: barHover.hovered
     HoverHandler { id: barHover }
 
+    Popup {
+        id: castPopup
+        readonly property real btnLeftInBar: castButton.mapToItem(bar, 0, 0).x
+        y: -height - 10
+        x: Math.min(0, (bar.width - 8) - btnLeftInBar - width)
+        width: 300
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {
+            radius: 12
+            color: Theme.surfaceRaised
+            border.width: 1
+            border.color: Theme.borderSubtle
+        }
+        padding: 12
+
+        contentItem: Column {
+            id: castColumn
+            width: 276
+            spacing: 8
+
+            Text {
+                text: "Cast"
+                color: Theme.ink
+                font.pixelSize: 12
+                font.bold: true
+            }
+
+            Rectangle {
+                visible: bar.castActive
+                width: castColumn.width
+                height: 52
+                radius: 8
+                color: Theme.surfaceSunken
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.right: castStopText.left
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text {
+                        width: parent.width
+                        text: bar.castDeviceName
+                        color: Theme.ink
+                        font.pixelSize: 12
+                        font.bold: true
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        text: "Playing on this renderer"
+                        color: Theme.inkMuted
+                        font.pixelSize: 10
+                    }
+                }
+
+                Text {
+                    id: castStopText
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Stop"
+                    color: castStopMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                    font.pixelSize: 11
+                    font.bold: true
+
+                    MouseArea {
+                        id: castStopMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: !bar.castBusy
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.stopCast()
+                    }
+                }
+            }
+
+            Text {
+                visible: bar.castError.length > 0
+                width: castColumn.width
+                text: bar.castError
+                color: Theme.danger
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+
+            Text {
+                visible: bar.castDiscovering
+                text: "Searching for renderers..."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+            }
+
+            Text {
+                visible: bar.castBusy && !bar.castDiscovering
+                text: bar.castActive ? "Stopping..." : "Connecting..."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+            }
+
+            Text {
+                visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
+                         && bar.castDevices.length === 0 && bar.castError.length === 0
+                width: castColumn.width
+                text: "No DLNA renderers found. Keep the renderer open on the same network and refresh."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
+            Column {
+                id: castDeviceColumn
+                visible: !bar.castActive
+                width: castColumn.width
+                spacing: 2
+
+                Repeater {
+                    model: bar.castDevices
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: castDeviceColumn.width
+                        height: 38
+                        radius: 6
+                        color: castRowMouse.containsMouse ? Theme.glassFillHover : "transparent"
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 8
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.name
+                            color: Theme.ink
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: castRowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: !bar.castBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.startCast(modelData.location)
+                        }
+                    }
+                }
+            }
+
+            Text {
+                visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
+                text: "Refresh"
+                color: castRefreshMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                font.pixelSize: 10
+                font.bold: true
+
+                MouseArea {
+                    id: castRefreshMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: bar.discoverCasts()
+                }
+            }
+        }
+    }
+
     readonly property bool chapterMenuOpen: chapterMenuPopup.visible
+    readonly property bool castMenuOpen: castPopup.visible
 
     function closeChapterMenu() { chapterMenuPopup.close() }
 
@@ -59,6 +237,51 @@ Item {
         }
         function onChapterListChanged() {
             bar.syncChapterList()
+        }
+    }
+
+    Connections {
+        target: bar.backend
+
+        function onCastDevicesReady(json) {
+            bar.castDiscovering = false
+            try {
+                bar.castDevices = JSON.parse(json) || []
+            } catch (e) {
+                bar.castDevices = []
+                bar.castError = "Could not read the renderer list"
+            }
+        }
+
+        function onCastDiscoveryFailed(message) {
+            bar.castDiscovering = false
+            bar.castDevices = []
+            bar.castError = message
+        }
+
+        function onCastStarted(name) {
+            bar.castBusy = false
+            bar.castActive = true
+            bar.castDeviceName = name
+            bar.castError = ""
+            // Only one screen should play: pause the local renderer as soon as
+            // the remote one has the stream.
+            if (bar.player) bar.player.command(["pause"])
+            bar.triggerOSD("cast", "Casting to " + name)
+        }
+
+        function onCastFailed(message) {
+            bar.castBusy = false
+            bar.castDiscovering = false
+            bar.castError = message
+        }
+
+        function onCastStopped() {
+            bar.castBusy = false
+            bar.castActive = false
+            bar.castDeviceName = ""
+            bar.castError = ""
+            bar.triggerOSD("cast", "Cast stopped")
         }
     }
 
@@ -109,6 +332,64 @@ Item {
     function rate() { return bar.player !== null ? bar.player.speed : 1 }
     function vol() { return bar.player !== null ? bar.player.volume : 100 }
     function isMuted() { return bar.player !== null ? bar.player.muted : false }
+
+    function currentFile() {
+        if (!bar.files || bar.fileIdx < 0) return null
+        for (var i = 0; i < bar.files.length; i++) {
+            var file = bar.files[i]
+            if (!file) continue
+            if (file.idx === bar.fileIdx) return file
+        }
+        return bar.files[bar.fileIdx] || null
+    }
+
+    function openCastMenu() {
+        if (bar.torrentId < 0 || bar.backend === null) return
+        bar.castError = ""
+        castPopup.open()
+        if (!bar.castActive && !bar.castDiscovering && !bar.castBusy) {
+            bar.discoverCasts()
+        }
+    }
+
+    function discoverCasts() {
+        if (bar.backend === null) return
+        bar.castDiscovering = true
+        bar.castBusy = false
+        bar.castDevices = []
+        bar.castError = ""
+        bar.backend.discoverCastDevices()
+    }
+
+    function startCast(location) {
+        if (bar.backend === null || location.length === 0) return
+        const file = bar.currentFile()
+        const filename = file && file.name ? file.name : "Kitsune stream"
+        const title = filename
+        const size = file && file.lengthBytes ? file.lengthBytes : 0
+        const rawDuration = bar.dur()
+        const duration = isFinite(rawDuration) && rawDuration > 0
+                       ? Math.round(rawDuration) : 0
+        bar.castBusy = true
+        bar.castDiscovering = false
+        bar.castError = ""
+        bar.backend.startCast(JSON.stringify({
+            location: location,
+            torrentId: bar.torrentId,
+            fileIdx: bar.fileIdx,
+            title: title,
+            filename: filename,
+            durationSecs: duration,
+            sizeBytes: size
+        }))
+    }
+
+    function stopCast() {
+        if (bar.backend === null || (!bar.castActive && !bar.castBusy)) return
+        bar.castBusy = true
+        bar.castError = ""
+        bar.backend.stopCast()
+    }
 
     function fmt(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -852,7 +1133,8 @@ Item {
 
                     PlayerIcon {
                         anchors.centerIn: parent
-                        kind: bar.isPaused() ? "play" : "pause"
+                        kind: bar.castActive ? "stop"
+                                            : (bar.isPaused() ? "play" : "pause")
                         color: "white"
                         width: 14
                         height: 14
@@ -863,7 +1145,13 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: if (bar.player) bar.player.command(["cycle", "pause"])
+                        onClicked: {
+                            if (bar.castActive) {
+                                bar.stopCast()
+                            } else if (bar.player) {
+                                bar.player.command(["cycle", "pause"])
+                            }
+                        }
                     }
                 }
 
@@ -1171,6 +1459,15 @@ Item {
                             horizontalAlignment: Text.AlignRight
                         }
                     }
+                }
+
+                SquareButton {
+                    id: castButton
+                    icon: "cast"
+                    tip: bar.castActive ? "Casting to " + bar.castDeviceName
+                                       : "Cast to device"
+                    opacity: bar.torrentId >= 0 ? 1.0 : 0.45
+                    onClicked: bar.openCastMenu()
                 }
 
                 SquareButton {
