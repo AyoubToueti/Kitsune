@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 
 use crate::settings::SettingsStore;
 use crate::torrent::{api_for, EngineConfig, HttpBridge, RamBufferConfig, TorrentEngine, TorrentProgress};
@@ -153,17 +153,27 @@ pub struct PreparedStream {
 struct Session {
     engine: TorrentEngine,
     bridge: HttpBridge,
+    /// LAN/DLNA bridge, started on demand when the reader casts.
+    ///
+    /// Kept separate from the loopback bridge: the local player needs a
+    /// loopback-only socket, while a renderer on the LAN needs `0.0.0.0`.
+    /// Starting it lazily means a reader who never casts never opens a port
+    /// to the network.
+    cast_bridge: OnceCell<HttpBridge>,
 }
 
 impl Session {
-    /// Stop the bridge, then the engine.
+    /// Stop both bridges, then the engine.
     ///
-    /// The ORDER matters: the bridge serves a read-only `Api` over the same
-    /// librqbit session, so stopping the engine first leaves a task serving a
-    /// dead session. Aborting the bridge first is also what releases the
-    /// loopback port for the session that replaces this one.
+    /// The ORDER matters: the bridges serve a read-only `Api` over the same
+    /// librqbit session, so stopping the engine first leaves tasks serving a
+    /// dead session. Aborting the bridges first is also what releases their
+    /// ports for the session that replaces this one.
     async fn shutdown(&self) {
         self.bridge.shutdown();
+        if let Some(cast_bridge) = self.cast_bridge.get() {
+            cast_bridge.shutdown();
+        }
         self.engine.stop().await;
     }
 }
@@ -570,7 +580,11 @@ impl PlayerState {
             .await
             .context("failed to start the stream bridge")?;
 
-        Ok(Session { engine, bridge })
+        Ok(Session {
+            engine,
+            bridge,
+            cast_bridge: OnceCell::new(),
+        })
     }
 
     /// The session if one has been started, WITHOUT starting it.
@@ -1204,6 +1218,32 @@ impl PlayerState {
         }
 
         Ok(session.bridge.url_for(torrent_id, file_idx))
+    }
+
+    /// The LAN-reachable URL for one file, starting the DLNA bridge on first
+    /// use.
+    ///
+    /// The filename is optional only because most callers do not have one;
+    /// when supplied it is appended to the URL so renderers see the correct
+    /// extension. The bridge binds `0.0.0.0` on an ephemeral port and is shut
+    /// down with the session.
+    pub async fn cast_stream_url(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<String> {
+        let session = self.session().await?;
+        let bridge = session
+            .cast_bridge
+            .get_or_try_init(|| async {
+                HttpBridge::start_lan(api_for(session.engine.session()), 0)
+                    .await
+                    .context("failed to start the DLNA stream bridge")
+            })
+            .await?;
+
+        bridge.lan_url_for(torrent_id, file_idx, filename)
     }
 
     /// Restrict the download to `file_idx`, warm both ends of it, and return
