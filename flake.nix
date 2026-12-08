@@ -45,6 +45,20 @@
           mpv
           mpv-unwrapped
 
+          # ffmpeg/ffprobe sidecars for casting remux and transcode tiers.
+          # Direct play works without them, but the dev shell should exercise
+          # the full pipeline rather than fail at the first ffmpeg spawn.
+          ffmpeg
+
+          # Mesa from the same nixpkgs closure as Qt. Do NOT rely on the
+          # system's `/run/opengl-driver`: its Mesa is built against a newer
+          # glibc/X11 closure than the pinned Qt 6.11.2, and loading it here
+          # makes Qt's Wayland EGL backend fail with "EGL not available"
+          # (and its XCB GLX backend fail to find an FBConfig).
+          mesa
+
+          gmrender-resurrect
+
           # Qt6. `qtdeclarative` is QML/Quick; `qtbase` gives QtCore/Gui plus the
           # platform plugins; `qtsvg` supplies the SVG image-format PLUGIN, which
           # is what lets a QML `Image` decode an SVG at runtime (the linked
@@ -78,7 +92,13 @@
           # every module's .prl is present. Symlinks (not hardlinks) so the tree
           # stays removable.
           export QT6_MERGED_PREFIX="''${XDG_CACHE_HOME:-$HOME/.cache}/kitsune-qt6-merged"
-          if [ ! -f "$QT6_MERGED_PREFIX/.ready" ]; then
+          # Rebuild when the QML tree is missing, not just when the marker is
+          # absent. Older versions of this script only linked a top-level
+          # `qml` directory, but Nix Qt6 modules keep QML under
+          # `lib/qt-6/qml`. That left an empty tree with a valid `.ready`, so
+          # stale caches never repaired themselves.
+          if [ ! -f "$QT6_MERGED_PREFIX/.ready" ] \
+            || [ ! -e "$QT6_MERGED_PREFIX/qml/QtQuick/Controls/qmldir" ]; then
             rm -rf "$QT6_MERGED_PREFIX"
             # `libexec` matters: qmake -query QT_HOST_LIBEXECS points here and
             # that is where `moc` lives (not `bin`), so the merge must include it
@@ -91,13 +111,22 @@
             for p in ''${QT_ADDITIONAL_PACKAGES_PREFIX_PATH//:/ }; do
               case "$p" in
                 *qtbase*|*qtdeclarative*|*qtshadertools*|*qtsvg*|*qtlanguageserver*)
-                  for sub in lib include plugins qml mkspecs bin libexec; do
+                  for sub in lib include mkspecs bin libexec; do
                     [ -d "$p/$sub" ] || continue
                     for f in "$p/$sub"/*; do
                       [ -e "$f" ] || continue
                       ln -sfn "$f" "$QT6_MERGED_PREFIX/$sub/$(basename "$f")"
                     done
                   done
+                  # Qt6's actual QML module tree lives below lib/qt-6/qml.
+                  # Merge it so qt.conf's Qml2Imports points at a complete
+                  # 6.11.2 tree instead of an empty directory.
+                  if [ -d "$p/lib/qt-6/qml" ]; then
+                    for f in "$p/lib/qt-6/qml"/*; do
+                      [ -e "$f" ] || continue
+                      ln -sfn "$f" "$QT6_MERGED_PREFIX/qml/$(basename "$f")"
+                    done
+                  fi
                   ;;
               esac
             done
@@ -122,13 +151,57 @@ QMAKEWRAP
           export QMAKE="$QT6_MERGED_PREFIX/qmake"
           export PATH="$QT6_MERGED_PREFIX:$PATH"
 
+          # Qt searches QML_IMPORT_PATH first, then QML2_IMPORT_PATH, then the
+          # Nix-specific NIXPKGS_QT6_QML_IMPORT_PATH. A shell or system profile
+          # that injects modules from another Qt build can therefore select a
+          # QtQuick.Controls plugin newer than the 6.11.2 libraries this app
+          # links against, producing "uses incompatible Qt library". Put the
+          # matching merged tree first in all three.
+          export QML_IMPORT_PATH="$QT6_MERGED_PREFIX/qml''${QML_IMPORT_PATH:+:$QML_IMPORT_PATH}"
+          export QML2_IMPORT_PATH="$QT6_MERGED_PREFIX/qml''${QML2_IMPORT_PATH:+:$QML2_IMPORT_PATH}"
+          export NIXPKGS_QT6_QML_IMPORT_PATH="$QT6_MERGED_PREFIX/qml''${NIXPKGS_QT6_QML_IMPORT_PATH:+:$NIXPKGS_QT6_QML_IMPORT_PATH}"
+
           # Let Qt find its IMAGE-FORMAT plugins. On NixOS each Qt module keeps
-          # its plugins under `<prefix>/lib/qt-6/plugins`, and the merge above
-          # only links top-level `<prefix>/plugins` -- so the SVG decoder
-          # (`libqsvg.so`, shipped by qtsvg, not qtbase) never reaches the
-          # merged tree and a QML `Image` cannot render an SVG at runtime.
-          # Point QT_PLUGIN_PATH straight at the module's plugin dir.
+          # its plugins under `<prefix>/lib/qt-6/plugins`, not the prefix root,
+          # so the merged tree is not a complete plugin directory. Point
+          # QT_PLUGIN_PATH straight at the module's plugin dir.
           export QT_PLUGIN_PATH="${pkgs.qt6.qtsvg}/lib/qt-6/plugins''${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+
+          # Use the Mesa from this flake, not the host's /run/opengl-driver.
+          # On this machine the system Mesa is built against a newer glibc and
+          # X11/xcb closure than the pinned Qt 6.11.2. Loading it into this
+          # shell makes Qt's Wayland EGL backend report "EGL not available" and
+          # its XCB GLX backend fail with "Could not initialize GLX" -> abort.
+          # The matching Mesa below links the same libglvnd, libwayland and
+          # libX11 as Qt, so context creation works again.
+          export __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json''${__EGL_VENDOR_LIBRARY_FILENAMES:+:$__EGL_VENDOR_LIBRARY_FILENAMES}"
+          export LIBGL_DRIVERS_PATH="${pkgs.mesa}/lib/dri''${LIBGL_DRIVERS_PATH:+:$LIBGL_DRIVERS_PATH}"
+          export __GLX_VENDOR_LIBRARY_NAME="''${__GLX_VENDOR_LIBRARY_NAME:-mesa}"
+          # The GLX vendor is dlopen'd by name. Put the matching Mesa and
+          # libglvnd first so XCB (e.g. when Wayland is unavailable) also
+          # selects Mesa 26.2.2 rather than the host's /run/opengl-driver copy.
+          export LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libglvnd}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+          # A compositor restart can leave stale WAYLAND_DISPLAY/XAUTHORITY
+          # values in an already-open terminal. Qt then silently falls back to
+          # X11 (or fails to connect), which looks exactly like the graphics
+          # crash. Repair the common case by pointing at the live runtime files
+          # when the inherited ones no longer exist.
+          runtime_dir="''${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+          if [ -n "''${WAYLAND_DISPLAY:-}" ] && [ ! -S "$runtime_dir/$WAYLAND_DISPLAY" ]; then
+            for socket in "$runtime_dir"/wayland-*; do
+              [ -S "$socket" ] || continue
+              export WAYLAND_DISPLAY="$(basename "$socket")"
+              break
+            done
+          fi
+          if [ -n "''${XAUTHORITY:-}" ] && [ ! -e "$XAUTHORITY" ]; then
+            for auth in "$runtime_dir"/xauth_*; do
+              [ -e "$auth" ] || continue
+              export XAUTHORITY="$auth"
+              break
+            done
+          fi
 
           echo "Kitsune dev shell"
           echo "  rustc : $(rustc --version)"
