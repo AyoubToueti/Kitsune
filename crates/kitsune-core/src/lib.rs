@@ -11,6 +11,7 @@
 //! keeps the frontend replaceable.
 
 pub mod auth;
+pub mod cast;
 pub mod diagnostics;
 pub mod downloads;
 pub mod episodes;
