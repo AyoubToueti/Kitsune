@@ -349,8 +349,10 @@ pub fn parse_rfc2822_utc(input: &str) -> Option<i64> {
         None => 0,
     };
 
-    if !(1..=31).contains(&day) || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute) || !(0..=60).contains(&second)
+    if !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
     {
         return None;
     }
@@ -472,14 +474,8 @@ mod tests {
         let items = parse_rss(SAMPLE).expect("should parse");
         let first = &items[0];
 
-        assert_eq!(
-            first.title,
-            "[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv"
-        );
-        assert_eq!(
-            first.info_hash,
-            "cab507494d02ebb1178b38f2e9d7be299c86b862"
-        );
+        assert_eq!(first.title, "[SubsPlease] Show - 05 (1080p) [ABCD1234].mkv");
+        assert_eq!(first.info_hash, "cab507494d02ebb1178b38f2e9d7be299c86b862");
         assert_eq!(first.seeders, Some(42));
         assert_eq!(first.leechers, Some(3));
         assert_eq!(first.size, "1.4 GiB");
@@ -581,10 +577,7 @@ mod tests {
 
     #[test]
     fn a_bad_publish_date_does_not_discard_the_item() {
-        let xml = SAMPLE.replace(
-            "Tue, 13 Oct 2026 20:13:27 -0000",
-            "sometime last tuesday",
-        );
+        let xml = SAMPLE.replace("Tue, 13 Oct 2026 20:13:27 -0000", "sometime last tuesday");
         let items = parse_rss(&xml).expect("should still parse");
         assert_eq!(items[0].published_at, None);
         assert_eq!(items[0].seeders, Some(42));
@@ -635,9 +628,9 @@ mod tests {
         let items = parse_rss(SAMPLE).expect("should parse");
         let release = item_to_release(&items[0]).expect("should build");
 
-        assert!(release.magnet_uri.starts_with(
-            "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"
-        ));
+        assert!(release
+            .magnet_uri
+            .starts_with("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"));
         assert!(release.magnet_uri.contains("&tr="));
     }
 
@@ -725,6 +718,9 @@ mod tests {
         let indexer = NyaaIndexer::with_endpoint(server.uri());
         let result = indexer.search("Show").await;
 
-        assert!(matches!(result, Err(IndexerError::Status { status: 503, .. })));
+        assert!(matches!(
+            result,
+            Err(IndexerError::Status { status: 503, .. })
+        ));
     }
 }

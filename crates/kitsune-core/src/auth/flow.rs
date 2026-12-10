@@ -38,9 +38,7 @@ pub const CLIENT_ID: &str = "51778";
 /// suits a desktop app, which has nowhere safe to keep a client secret and so
 /// cannot use the authorization-code exchange.
 pub fn authorize_url() -> String {
-    format!(
-        "https://anilist.co/api/v2/oauth/authorize?client_id={CLIENT_ID}&response_type=token"
-    )
+    format!("https://anilist.co/api/v2/oauth/authorize?client_id={CLIENT_ID}&response_type=token")
 }
 
 /// Pull the access token out of the URL AniList redirects to.

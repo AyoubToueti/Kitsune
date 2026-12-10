@@ -138,9 +138,8 @@ impl JikanProvider {
                 });
             }
 
-            return serde_json::from_str(&text).map_err(|e| {
-                ProviderError::Decode(format!("{e}; body was: {text}"))
-            });
+            return serde_json::from_str(&text)
+                .map_err(|e| ProviderError::Decode(format!("{e}; body was: {text}")));
         }
     }
 }
@@ -257,7 +256,10 @@ mod tests {
         assert_eq!(episodes.len(), 2);
         assert_eq!(episodes[0].number, 1);
         assert_eq!(episodes[1].title.as_deref(), Some("Episode 2"));
-        assert_eq!(episodes[0].aired.as_deref(), Some("2002-10-03T00:00:00+00:00"));
+        assert_eq!(
+            episodes[0].aired.as_deref(),
+            Some("2002-10-03T00:00:00+00:00")
+        );
         assert!(!episodes[0].filler);
     }
 
@@ -269,10 +271,9 @@ mod tests {
         ep["recap"] = serde_json::json!(true);
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([ep]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page(serde_json::json!([ep]), false)),
+            )
             .mount(&server)
             .await;
 
@@ -290,20 +291,20 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
             .and(query_param("page", "1"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([episode_json(1)]),
-                true,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(serde_json::json!([episode_json(1)]), true)),
+            )
             .mount(&server)
             .await;
 
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
             .and(query_param("page", "2"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([episode_json(2)]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(serde_json::json!([episode_json(2)]), false)),
+            )
             .mount(&server)
             .await;
 
@@ -323,10 +324,10 @@ mod tests {
         orphan["mal_id"] = serde_json::Value::Null;
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([episode_json(1), orphan]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(serde_json::json!([episode_json(1), orphan]), false)),
+            )
             .mount(&server)
             .await;
 
@@ -343,10 +344,9 @@ mod tests {
         ep["title"] = serde_json::json!("   ");
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([ep]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page(serde_json::json!([ep]), false)),
+            )
             .mount(&server)
             .await;
 
@@ -372,10 +372,10 @@ mod tests {
 
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([episode_json(1)]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(page(serde_json::json!([episode_json(1)]), false)),
+            )
             .mount(&server)
             .await;
 
@@ -429,10 +429,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/anime/20/episodes"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page(
-                serde_json::json!([]),
-                false,
-            )))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page(serde_json::json!([]), false)),
+            )
             .mount(&server)
             .await;
 

@@ -19,10 +19,7 @@ mod ffi {
         /// creates. Must run before `load()`, or the first image request goes
         /// out on a manager with no cache.
         #[rust_name = "install_network_disk_cache"]
-        fn kitsuneInstallNetworkDiskCache(
-            engine: Pin<&mut QQmlApplicationEngine>,
-            max_bytes: i32,
-        );
+        fn kitsuneInstallNetworkDiskCache(engine: Pin<&mut QQmlApplicationEngine>, max_bytes: i32);
     }
 }
 

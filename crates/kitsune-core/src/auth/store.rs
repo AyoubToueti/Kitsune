@@ -101,8 +101,9 @@ impl TokenStore {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err)
-                .with_context(|| format!("failed to remove {}", self.path.display())),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to remove {}", self.path.display()))
+            }
         }
     }
 

@@ -570,11 +570,8 @@ impl<P: AnimeProvider> AnimeProvider for CachedProvider<P> {
         // The authoritative copy also refreshes the partial, so a later click
         // on a related title paints from what this page already showed.
         if let Some(anime) = &found {
-            self.seen.store(
-                &format!("seen:{}", anime.id),
-                anime.clone(),
-                ttl::LIST,
-            );
+            self.seen
+                .store(&format!("seen:{}", anime.id), anime.clone(), ttl::LIST);
             // The detail page's inline recommendation row draws from this very
             // response, so its works have to become resolvable for a list
             // write, which looks them up through `cached_partial`.
@@ -627,9 +624,7 @@ impl<P: AnimeProvider> AnimeProvider for CachedProvider<P> {
     ) -> Result<Vec<ScheduledEpisode>, ProviderError> {
         let key = format!("schedule:{from}:{to}:{limit}");
         self.schedule
-            .get_or_load(&key, ttl::SCHEDULE, || {
-                self.inner.schedule(from, to, limit)
-            })
+            .get_or_load(&key, ttl::SCHEDULE, || self.inner.schedule(from, to, limit))
             .await
     }
 
@@ -1047,15 +1042,18 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/"))
             .and(wiremock::matchers::body_string_contains("Viewer"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({ "data": { "Viewer": { "id": 7 } } }),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": { "Viewer": { "id": 7 } } })),
+            )
             .mount(&server)
             .await;
 
         Mock::given(method("POST"))
             .and(path("/"))
-            .and(wiremock::matchers::body_string_contains("MediaListCollection"))
+            .and(wiremock::matchers::body_string_contains(
+                "MediaListCollection",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": {
                     "MediaListCollection": { "lists": [{ "entries": entries }] }
@@ -1112,7 +1110,9 @@ mod tests {
         // A save that the server accepts. This bumps the revision.
         Mock::given(method("POST"))
             .and(path("/"))
-            .and(wiremock::matchers::body_string_contains("SaveMediaListEntry"))
+            .and(wiremock::matchers::body_string_contains(
+                "SaveMediaListEntry",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "data": {
                     "SaveMediaListEntry": { "id": 4, "status": "COMPLETED", "progress": 3 }

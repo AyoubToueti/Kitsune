@@ -2166,13 +2166,11 @@ mod tests {
         // the two can be compared: the callback is what drives progressive
         // re-ranking, and it must see every release the return value does.
         let mut reported: Vec<usize> = Vec::new();
-        let results = probe_releases_reporting(
-            &session,
-            reqwest::Client::new(),
-            &releases,
-            |index, _| reported.push(index),
-        )
-        .await;
+        let results =
+            probe_releases_reporting(&session, reqwest::Client::new(), &releases, |index, _| {
+                reported.push(index)
+            })
+            .await;
 
         assert_eq!(results.len(), 3, "every release must yield a result");
         // Indices must come back in input order even though the tasks finish

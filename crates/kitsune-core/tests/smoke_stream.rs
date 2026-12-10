@@ -162,9 +162,7 @@ async fn side_load_torrent_and_serve_stream() {
     println!("  URL: {url}");
     println!("  largest file: {vname} ({})", human(*vlen));
     if browser_unfriendly(vname) {
-        println!(
-            "  note: this container is not playable in a browser <video> element;"
-        );
+        println!("  note: this container is not playable in a browser <video> element;");
         println!("        use mpv/VLC, not Chrome/Firefox.");
     }
 

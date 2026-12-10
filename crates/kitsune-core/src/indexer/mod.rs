@@ -29,7 +29,9 @@ pub use download::{download_to, DownloadError};
 pub use match_spec::{EpisodeRequest, MatchRejection};
 pub use nyaa::{NyaaIndexer, NYAA_ENDPOINT};
 pub use probe::{probe_releases_on_own_session, probe_releases_standalone};
-pub use probe_rank::{combined_score, health_badge, outcome, probe_score, HealthBadge, ProbeOutcome};
+pub use probe_rank::{
+    combined_score, health_badge, outcome, probe_score, HealthBadge, ProbeOutcome,
+};
 pub use query::SearchMode;
 pub use traits::{Indexer, IndexerError};
 
@@ -70,12 +72,7 @@ impl ReleaseRequest {
     /// `09`, and a release may name the work by either its English or its romaji
     /// title. The construction lives in [`query`] so it can be tested on its own.
     pub fn queries(&self) -> Vec<String> {
-        query::build_queries_in_mode(
-            &self.titles,
-            self.episode,
-            self.mode,
-            query::MAX_QUERIES,
-        )
+        query::build_queries_in_mode(&self.titles, self.episode, self.mode, query::MAX_QUERIES)
     }
 
     /// The matcher's view of this request.
@@ -95,13 +92,11 @@ impl ReleaseRequest {
         // Any title form may state the season: the preferred one is often the
         // romaji without a marker while the English form says `Season 4`.
         let season = query::stated_season(&self.titles).unwrap_or(1);
-        self.episode.map(|episode| {
-            match self.absolute_episode {
-                Some(absolute) => {
-                    EpisodeRequest::anime_in_season_with_absolute(episode, absolute, season)
-                }
-                None => EpisodeRequest::anime_in_season(episode, season),
+        self.episode.map(|episode| match self.absolute_episode {
+            Some(absolute) => {
+                EpisodeRequest::anime_in_season_with_absolute(episode, absolute, season)
             }
+            None => EpisodeRequest::anime_in_season(episode, season),
         })
     }
 }
@@ -116,45 +111,45 @@ pub async fn search(
     request: &ReleaseRequest,
     preference: &ReleasePreference,
 ) -> Result<Vec<Release>, IndexerError> {
-        // The queries are run one at a time rather than concurrently. Nyaa is a
-        // scraped mirror, and a burst of simultaneous requests is the quickest
-        // way to be throttled -- the wrong trade for a search a viewer is
-        // waiting on. Results are merged and de-duplicated before ranking, since
-        // the variants deliberately overlap.
-        let mut found: Vec<Release> = Vec::new();
-        for query in request.queries() {
-            let mut batch = indexer.search(&query).await?;
-            found.append(&mut batch);
-        }
-
-        dedupe(&mut found);
-        Ok(refine(found, request, preference))
+    // The queries are run one at a time rather than concurrently. Nyaa is a
+    // scraped mirror, and a burst of simultaneous requests is the quickest
+    // way to be throttled -- the wrong trade for a search a viewer is
+    // waiting on. Results are merged and de-duplicated before ranking, since
+    // the variants deliberately overlap.
+    let mut found: Vec<Release> = Vec::new();
+    for query in request.queries() {
+        let mut batch = indexer.search(&query).await?;
+        found.append(&mut batch);
     }
 
-    /// Drop releases that name the same torrent more than once.
-    ///
-    /// The query fan-out means the same release is routinely returned for
-    /// several spellings, so the merge would otherwise show it repeatedly. The
-    /// info hash is the real identity when the indexer gave one; otherwise the
-    /// release name is compared with its spelling differences collapsed, so
-    /// `Show_01` and `Show.01` are recognised as the same upload.
-    ///
-    /// Run before ranking: de-duplication is a set operation and the ranker's
-    /// output is an order, so doing it afterwards would mean sorting entries
-    /// that are about to be thrown away.
-    pub fn dedupe(releases: &mut Vec<Release>) {
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        releases.retain(|release| {
-            let key = match release.info_hash.as_deref() {
-                Some(hash) if !hash.trim().is_empty() => format!("hash:{}", hash.trim().to_lowercase()),
-                _ => format!(
-                    "title:{}",
-                    normalize::normalize(&release.title).to_lowercase()
-                ),
-            };
-            seen.insert(key)
-        });
-    }
+    dedupe(&mut found);
+    Ok(refine(found, request, preference))
+}
+
+/// Drop releases that name the same torrent more than once.
+///
+/// The query fan-out means the same release is routinely returned for
+/// several spellings, so the merge would otherwise show it repeatedly. The
+/// info hash is the real identity when the indexer gave one; otherwise the
+/// release name is compared with its spelling differences collapsed, so
+/// `Show_01` and `Show.01` are recognised as the same upload.
+///
+/// Run before ranking: de-duplication is a set operation and the ranker's
+/// output is an order, so doing it afterwards would mean sorting entries
+/// that are about to be thrown away.
+pub fn dedupe(releases: &mut Vec<Release>) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    releases.retain(|release| {
+        let key = match release.info_hash.as_deref() {
+            Some(hash) if !hash.trim().is_empty() => format!("hash:{}", hash.trim().to_lowercase()),
+            _ => format!(
+                "title:{}",
+                normalize::normalize(&release.title).to_lowercase()
+            ),
+        };
+        seen.insert(key)
+    });
+}
 
 /// Filter and rank an already-fetched set of releases.
 ///
@@ -266,8 +261,7 @@ mod tests {
         Release {
             title: title.to_string(),
             indexer: ProviderId::Nyaa,
-            magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862"
-                .into(),
+            magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,
             size_bytes: None,
@@ -284,81 +278,78 @@ mod tests {
     }
 
     #[test]
-        fn queries_include_a_padded_episode_spelling() {
-            let request = ReleaseRequest {
-                titles: vec!["Show".into()],
-                episode: Some(5),
-                absolute_episode: None,
-                mode: SearchMode::Episodes,
-            };
-            let built = request.queries();
-            assert!(
-                built.contains(&"Show S01E05".to_string()),
-                "got {built:?}"
-            );
-            assert!(built.contains(&"Show 05".to_string()), "got {built:?}");
+    fn queries_include_a_padded_episode_spelling() {
+        let request = ReleaseRequest {
+            titles: vec!["Show".into()],
+            episode: Some(5),
+            absolute_episode: None,
+            mode: SearchMode::Episodes,
+        };
+        let built = request.queries();
+        assert!(built.contains(&"Show S01E05".to_string()), "got {built:?}");
+        assert!(built.contains(&"Show 05".to_string()), "got {built:?}");
+    }
+
+    #[test]
+    fn queries_without_an_episode_are_just_the_titles() {
+        let request = ReleaseRequest {
+            titles: vec!["  Show  ".into()],
+            episode: None,
+            absolute_episode: None,
+            mode: SearchMode::Episodes,
+        };
+        assert_eq!(request.queries(), vec!["Show".to_string()]);
+    }
+
+    #[test]
+    fn dedupe_drops_the_same_info_hash_twice() {
+        let mut releases = vec![
+            release_named("[G] Show - 05 [1080p]"),
+            release_named("[G] Show - 05 [1080p]"),
+        ];
+        // Give both the same hash, as two indexers reporting one torrent would.
+        for release in releases.iter_mut() {
+            release.info_hash = Some("AABBCC".into());
         }
 
-        #[test]
-        fn queries_without_an_episode_are_just_the_titles() {
-            let request = ReleaseRequest {
-                titles: vec!["  Show  ".into()],
-                episode: None,
-                absolute_episode: None,
-                mode: SearchMode::Episodes,
-            };
-            assert_eq!(request.queries(), vec!["Show".to_string()]);
-        }
+        dedupe(&mut releases);
+        assert_eq!(releases.len(), 1);
+    }
 
-        #[test]
-        fn dedupe_drops_the_same_info_hash_twice() {
-            let mut releases = vec![
-                release_named("[G] Show - 05 [1080p]"),
-                release_named("[G] Show - 05 [1080p]"),
-            ];
-            // Give both the same hash, as two indexers reporting one torrent would.
-            for release in releases.iter_mut() {
-                release.info_hash = Some("AABBCC".into());
-            }
+    #[test]
+    fn dedupe_compares_hashes_case_insensitively() {
+        let mut releases = vec![
+            release_named("[G] Show - 05 [1080p]"),
+            release_named("[G] Another Name - 05 [1080p]"),
+        ];
+        releases[0].info_hash = Some("AABBCC".into());
+        releases[1].info_hash = Some("aabbcc".into());
 
-            dedupe(&mut releases);
-            assert_eq!(releases.len(), 1);
-        }
+        dedupe(&mut releases);
+        assert_eq!(releases.len(), 1);
+    }
 
-        #[test]
-        fn dedupe_compares_hashes_case_insensitively() {
-            let mut releases = vec![
-                release_named("[G] Show - 05 [1080p]"),
-                release_named("[G] Another Name - 05 [1080p]"),
-            ];
-            releases[0].info_hash = Some("AABBCC".into());
-            releases[1].info_hash = Some("aabbcc".into());
+    #[test]
+    fn dedupe_falls_back_to_the_release_name() {
+        let mut releases = vec![
+            release_named("[G] Show_05 [1080p]"),
+            release_named("[G] Show.05 [1080p]"),
+        ];
+        // No hash on either, and normalise folds `_` and `.` to a space, so
+        // the two names are the same upload.
+        dedupe(&mut releases);
+        assert_eq!(releases.len(), 1);
+    }
 
-            dedupe(&mut releases);
-            assert_eq!(releases.len(), 1);
-        }
-
-        #[test]
-        fn dedupe_falls_back_to_the_release_name() {
-            let mut releases = vec![
-                release_named("[G] Show_05 [1080p]"),
-                release_named("[G] Show.05 [1080p]"),
-            ];
-            // No hash on either, and normalise folds `_` and `.` to a space, so
-            // the two names are the same upload.
-            dedupe(&mut releases);
-            assert_eq!(releases.len(), 1);
-        }
-
-        #[test]
-        fn dedupe_keeps_genuinely_different_releases() {
-            let mut releases = vec![
-                release_named("[G] Show - 05 [1080p]"),
-                release_named("[G] Show - 05 [720p]"),
-            ];
-            dedupe(&mut releases);
-            assert_eq!(releases.len(), 2);
-        }
+    #[test]
+    fn dedupe_keeps_genuinely_different_releases() {
+        let mut releases = vec![
+            release_named("[G] Show - 05 [1080p]"),
+            release_named("[G] Show - 05 [720p]"),
+        ];
+        dedupe(&mut releases);
+        assert_eq!(releases.len(), 2);
+    }
 
     #[test]
     fn refine_drops_other_episodes_and_ranks_the_rest() {
@@ -592,13 +583,9 @@ mod tests {
             mode: SearchMode::Episodes,
         };
 
-        let found = search(
-            &CountingIndexer,
-            &request,
-            &ReleasePreference::default(),
-        )
-        .await
-        .expect("stub should succeed");
+        let found = search(&CountingIndexer, &request, &ReleasePreference::default())
+            .await
+            .expect("stub should succeed");
 
         assert!(
             request.queries().len() > 1,

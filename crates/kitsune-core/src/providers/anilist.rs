@@ -18,7 +18,7 @@ use super::traits::{
 };
 use crate::types::{
     Anime, AnimePage, BrowseQuery, FormatFilter, HomeShelves, ListFilter, ListStatus, MediaTag,
-    PageInfo, ProviderId, RecommendationRating, RecommendedAnime, RecommendationsPage,
+    PageInfo, ProviderId, RecommendationRating, RecommendationsPage, RecommendedAnime,
     RecommenderUser, RelatedAnime, ScheduledEpisode, SeasonFilter, SortOption, StatusFilter,
     StreamingEpisode, Title, Trailer,
 };
@@ -175,8 +175,7 @@ impl AniListProvider {
     /// key, so a write invalidates the entry by construction rather than by
     /// the cache having to be told which work changed.
     pub fn list_revision(&self) -> u64 {
-        self.list_revision
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.list_revision.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Note that the reader's list changed. Called after a successful write.
@@ -319,9 +318,7 @@ impl AniListProvider {
                 // Second 429: stop, and say how long the server asked for.
                 return Err(ProviderError::Status {
                     status: 429,
-                    body: format!(
-                        "rate limited by AniList; try again in about {wait}s"
-                    ),
+                    body: format!("rate limited by AniList; try again in about {wait}s"),
                 });
             }
 
@@ -536,10 +533,7 @@ impl AnimeProvider for AniListProvider {
         // Read the field directly rather than calling the inherent
         // `list_revision()`: inside a trait impl the two spell the same thing,
         // and going through the field cannot accidentally recurse.
-        Some(
-            self.list_revision
-                .load(std::sync::atomic::Ordering::SeqCst),
-        )
+        Some(self.list_revision.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     async fn genres(&self) -> Result<Vec<String>, ProviderError> {
@@ -1158,10 +1152,7 @@ impl AniListProvider {
                 // deleted, so both are dropped rather than surfaced broken.
                 let Some(media) = entry.media else { continue };
                 let Some(entry_id) = entry.id else { continue };
-                let Some(status) = entry
-                    .status
-                    .as_deref()
-                    .and_then(ListStatus::from_literal)
+                let Some(status) = entry.status.as_deref().and_then(ListStatus::from_literal)
                 else {
                     continue;
                 };
@@ -1995,18 +1986,18 @@ fn map_media(media: Media) -> Anime {
     let unreleased = status.as_deref() == Some("NOT_YET_RELEASED");
     let episode_count = if unreleased { None } else { media.episodes };
 
-    let next_airing = media
-        .next_airing_episode
-        .as_ref()
-        .and_then(|next| match (next.episode, next.airing_at) {
-            (Some(episode), Some(airing_at)) => Some(crate::types::NextAiringEpisode {
-                episode,
-                airing_at,
-            }),
-            // Half a schedule is not a schedule: without both the number and
-            // the date there is nothing useful to show.
-            _ => None,
-        });
+    let next_airing =
+        media
+            .next_airing_episode
+            .as_ref()
+            .and_then(|next| match (next.episode, next.airing_at) {
+                (Some(episode), Some(airing_at)) => {
+                    Some(crate::types::NextAiringEpisode { episode, airing_at })
+                }
+                // Half a schedule is not a schedule: without both the number and
+                // the date there is nothing useful to show.
+                _ => None,
+            });
 
     Anime {
         id: media.id,
@@ -3121,11 +3112,8 @@ mod tests {
     /// view can tell there is another page to fetch.
     #[tokio::test]
     async fn list_page_returns_anilist_page_info() {
-        let (_server, provider) = provider_with(
-            page_response_with_info(vec![media_json()], 2, 5, true),
-            200,
-        )
-        .await;
+        let (_server, provider) =
+            provider_with(page_response_with_info(vec![media_json()], 2, 5, true), 200).await;
 
         let page = provider
             .list_page(ListFilter::TopRated, 2, 50)
@@ -3882,7 +3870,8 @@ mod tests {
     /// the media id would target the wrong thing.
     #[tokio::test]
     async fn user_list_keeps_the_entry_id_and_progress() {
-        let (_server, provider) = provider_for_collection(vec![user_list_entry(7, "CURRENT", 4)]).await;
+        let (_server, provider) =
+            provider_for_collection(vec![user_list_entry(7, "CURRENT", 4)]).await;
 
         let entries = provider.user_list().await.expect("read");
 
@@ -3895,7 +3884,8 @@ mod tests {
     /// than being lost.
     #[tokio::test]
     async fn user_list_folds_rewatches_into_current() {
-        let (_server, provider) = provider_for_collection(vec![user_list_entry(1, "REWATCHING", 5)]).await;
+        let (_server, provider) =
+            provider_for_collection(vec![user_list_entry(1, "REWATCHING", 5)]).await;
 
         let entries = provider.user_list().await.expect("read");
 
@@ -3925,11 +3915,8 @@ mod tests {
         let mut no_id = user_list_entry(1, "CURRENT", 3);
         no_id["id"] = serde_json::Value::Null;
 
-        let (_server, provider) = provider_for_collection(vec![
-            no_id,
-            user_list_entry(2, "COMPLETED", 26),
-        ])
-        .await;
+        let (_server, provider) =
+            provider_for_collection(vec![no_id, user_list_entry(2, "COMPLETED", 26)]).await;
 
         let entries = provider.user_list().await.expect("read");
 
@@ -4307,8 +4294,7 @@ mod tests {
         // `airingAt` is requested in the same `nextAiringEpisode` object as the
         // number, so this costs no extra request.
         let mut media = media_json();
-        media["nextAiringEpisode"] =
-            serde_json::json!({ "episode": 7, "airingAt": 1_800_000_000 });
+        media["nextAiringEpisode"] = serde_json::json!({ "episode": 7, "airingAt": 1_800_000_000 });
 
         let (_server, provider) = provider_with(page_response(vec![media]), 200).await;
         let anime = provider.trending(1).await.unwrap();
@@ -4812,16 +4798,16 @@ mod tests {
         // First response: 429 with `Retry-After: 0`, so the test does not wait.
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(
-                ResponseTemplate::new(429).insert_header("Retry-After", "0"),
-            )
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
             .up_to_n_times(1)
             .mount(&server)
             .await;
         // Second response: the real payload.
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(page_response(vec![media_json()])))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(page_response(vec![media_json()])),
+            )
             .mount(&server)
             .await;
 
@@ -4837,9 +4823,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(
-                ResponseTemplate::new(429).insert_header("Retry-After", "0"),
-            )
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
             .mount(&server)
             .await;
 

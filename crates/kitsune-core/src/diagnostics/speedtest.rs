@@ -200,10 +200,7 @@ impl SpeedTester {
     ///
     /// The guard is released on every path (success, failure, or panic), so a
     /// bad run never wedges the next one.
-    pub async fn run(
-        &self,
-        emit: impl Fn(SpeedTestProgress),
-    ) -> Result<SpeedTestResult> {
+    pub async fn run(&self, emit: impl Fn(SpeedTestProgress)) -> Result<SpeedTestResult> {
         use std::sync::atomic::Ordering;
 
         if self
@@ -311,7 +308,10 @@ async fn measure_latency(
         0.0
     };
 
-    Ok(Latency { median_ms, jitter_ms })
+    Ok(Latency {
+        median_ms,
+        jitter_ms,
+    })
 }
 
 /// Fraction of the overall progress the latency phase occupies.
