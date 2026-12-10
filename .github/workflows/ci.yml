@@ -291,8 +291,16 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            autoconf \
+            automake \
+            build-essential \
             ffmpeg \
-            gmediarender \
+            git \
+            libglib2.0-dev \
+            libgstreamer1.0-dev \
+            libtool \
+            libupnp-dev \
+            pkg-config \
             xvfb \
             gstreamer1.0-plugins-base \
             gstreamer1.0-plugins-good \
@@ -301,9 +309,24 @@ jobs:
             gstreamer1.0-libav \
             gstreamer1.0-x
 
-      # If the distro's gmediarender lacks --gstout-videosink, it falls back to
-      # an X sink, so the job supplies a display even though the test is
-      # otherwise headless.
+      # Ubuntu 24.04 ships gmediarender 0.1, which predates the
+      # --gstout-audiopipe option the test uses to keep fake sinks synced.
+      # Build v0.3.1 so CI exercises the same renderer behavior as the Nix
+      # development shell instead of silently skipping the real test.
+      - name: Build gmrender-resurrect
+        run: |
+          git clone --depth 1 --branch v0.3.1 \
+            https://github.com/hzeller/gmrender-resurrect.git /tmp/gmrender-resurrect
+          cd /tmp/gmrender-resurrect
+          ./autogen.sh
+          ./configure
+          make -j"$(nproc)"
+          sudo make install
+          gmediarender --version
+
+      # If the renderer lacks --gstout-videosink, it falls back to an X sink,
+      # so the job supplies a display even though the test is otherwise
+      # headless.
       - name: Run cast end-to-end tests
         run: |
           xvfb-run -a --server-args="-screen 0 1280x800x24" \

@@ -151,8 +151,9 @@ frontend dev server.
 
     cargo test -p kitsune-core --test smoke_stream -- --ignored --nocapture
 
-The casting end-to-end tests need `gmediarender`, `ffmpeg`, and the GStreamer
-plugins. CI runs them on every change:
+The casting end-to-end tests need `gmrender-resurrect` 0.3.1+ (for
+`--gstout-audiopipe`), `ffmpeg`, and the GStreamer plugins. CI builds the
+renderer from source on every change:
 
     cargo test -p kitsune-core --test cast_e2e --test dlna_stream -- --ignored --nocapture
 
