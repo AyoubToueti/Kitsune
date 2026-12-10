@@ -235,20 +235,20 @@ The version lives in one place: `[workspace.package] version` in the root
 `Cargo.toml`. Both crates inherit it, and Cargo regenerates `Cargo.lock` from it.
 
     # bump it (also updates the two Cargo.lock entries)
-    node scripts/sync-version.mjs 1.2.0
+    node scripts/sync-version.mjs 1.3.0
 
 Generate the changelog for the release (the range defaults to the last tag; pass
 `HEAD` for the first release, which covers the full history):
 
-    node scripts/changelog.mjs --version 1.2.0
+    node scripts/changelog.mjs --version 1.3.0
 
 Commit the bump and changelog, merge the PR, then tag the merge commit and push
 the tag. The tag triggers `qt-release.yml`, which derives the installer version
 from it and drafts the GitHub release with the AppImage, `.deb`, `.rpm` and
 Windows installer attached:
 
-    git tag -a v1.2.0 -m "v1.2.0"
-    git push origin v1.2.0
+    git tag -a v1.3.0 -m "v1.3.0"
+    git push origin v1.3.0
 
 The tag **must** match the version; `qt-release.yml` derives the installer
 version from the tag name and fails if it cannot.
