@@ -286,12 +286,9 @@ async fn ram_stream_delivers_exact_bytes_without_touching_the_disk() -> Result<(
         let (hash, total) = fnv_of_response(&mut response).await?;
         Ok::<_, anyhow::Error>((hash, total))
     };
-    let (full_hash, total) = tokio::time::timeout(
-        std::time::Duration::from_secs(300),
-        transfer,
-    )
-    .await
-    .context("full-file transfer timed out")??;
+    let (full_hash, total) = tokio::time::timeout(std::time::Duration::from_secs(300), transfer)
+        .await
+        .context("full-file transfer timed out")??;
 
     assert_eq!(total, SOURCE_BYTES, "every byte must arrive");
     assert_eq!(
@@ -318,12 +315,10 @@ async fn ram_stream_delivers_exact_bytes_without_touching_the_disk() -> Result<(
         let (hash, total) = fnv_of_response(&mut response).await?;
         Ok::<_, anyhow::Error>((hash, total))
     };
-    let (seek_hash, seek_total) = tokio::time::timeout(
-        std::time::Duration::from_secs(120),
-        seek_transfer,
-    )
-    .await
-    .context("seek transfer timed out")??;
+    let (seek_hash, seek_total) =
+        tokio::time::timeout(std::time::Duration::from_secs(120), seek_transfer)
+            .await
+            .context("seek transfer timed out")??;
 
     assert_eq!(seek_total, 2 * 1024 * 1024);
     let expected_slice: Vec<u8> = {
@@ -347,8 +342,12 @@ async fn ram_stream_delivers_exact_bytes_without_touching_the_disk() -> Result<(
     let stats = pool.stats();
     println!(
         "pool: {}/{} bytes, peak={}, pieces={}, evictions={}, ghosts={}",
-        stats.stored_bytes, stats.limit_bytes, stats.peak_bytes, stats.pieces,
-        stats.evictions, stats.ghost_reads
+        stats.stored_bytes,
+        stats.limit_bytes,
+        stats.peak_bytes,
+        stats.pieces,
+        stats.evictions,
+        stats.ghost_reads
     );
 
     assert!(
@@ -365,12 +364,12 @@ async fn ram_stream_delivers_exact_bytes_without_touching_the_disk() -> Result<(
         // seek's own stream re-reads pieces the sequential pass dropped) or
         // something in the sequential pass itself (a bug).
         let handle = engine.session().get(id.into()).expect("handle");
-        println!(
-            "ghost pieces: {:?}",
-            pool.ghost_pieces(handle.info_hash())
-        );
+        println!("ghost pieces: {:?}", pool.ghost_pieces(handle.info_hash()));
     }
-    assert_eq!(stats.ghost_reads, 0, "sequential playback must not hit ghosts");
+    assert_eq!(
+        stats.ghost_reads, 0,
+        "sequential playback must not hit ghosts"
+    );
 
     // ---- 7. Zero disk writes ----
     let files_on_disk = count_files(&leech_dir);
@@ -382,7 +381,11 @@ async fn ram_stream_delivers_exact_bytes_without_touching_the_disk() -> Result<(
     // ---- 8. Cleanup tears the pool down with the torrent ----
     engine.remove_torrent(id).await?;
     assert_eq!(pool.stats().stored_bytes, 0, "removal must free the buffer");
-    assert_eq!(pool.stats().torrents, 0, "removal must drop the registry entry");
+    assert_eq!(
+        pool.stats().torrents,
+        0,
+        "removal must drop the registry entry"
+    );
 
     bridge.shutdown();
     engine.stop().await;
@@ -528,7 +531,10 @@ async fn seek_back_into_evicted_data_recovers_by_re_downloading() -> Result<()> 
         async move {
             let mut response = client
                 .get(&url)
-                .header(reqwest::header::RANGE, format!("bytes={from}-{}", from + len - 1))
+                .header(
+                    reqwest::header::RANGE,
+                    format!("bytes={from}-{}", from + len - 1),
+                )
                 .send()
                 .await?
                 .error_for_status()?;
@@ -565,7 +571,11 @@ async fn seek_back_into_evicted_data_recovers_by_re_downloading() -> Result<()> 
     .await
     .context("churn pass timed out")??;
     assert_eq!(t2, 16 * 1024 * 1024);
-    assert_eq!(h2, expected_at(48 * 1024 * 1024, 16 * 1024 * 1024)?, "pass 2 bytes");
+    assert_eq!(
+        h2,
+        expected_at(48 * 1024 * 1024, 16 * 1024 * 1024)?,
+        "pass 2 bytes"
+    );
 
     // THE seek back: 8 MiB, deep inside what pass 1 streamed and pass 2
     // evicted. The old code killed the stream here; the fixed one must
@@ -578,7 +588,10 @@ async fn seek_back_into_evicted_data_recovers_by_re_downloading() -> Result<()> 
     )
     .await
     .context("seek-back transfer timed out (ghost recovery failed?)")??;
-    assert_eq!(t3, SEEK_LEN, "the seek-back must complete, not die mid-body");
+    assert_eq!(
+        t3, SEEK_LEN,
+        "the seek-back must complete, not die mid-body"
+    );
     assert_eq!(h3, expected_at(SEEK_FROM, SEEK_LEN)?, "seek-back bytes");
 
     // The ghost path must have been exercised: without it this test is not
@@ -595,7 +608,11 @@ async fn seek_back_into_evicted_data_recovers_by_re_downloading() -> Result<()> 
     );
 
     // And nothing was written to disk, even through re-downloads.
-    assert_eq!(count_files(&leech_dir), 0, "RAM streaming must not touch disk");
+    assert_eq!(
+        count_files(&leech_dir),
+        0,
+        "RAM streaming must not touch disk"
+    );
 
     engine.remove_torrent(id).await?;
     bridge.shutdown();
@@ -740,7 +757,11 @@ async fn read_after_long_idle_recovers_without_waiting_out_peer_backoff() -> Res
                 .send()
                 .await
                 .context("range request failed")?;
-            anyhow::ensure!(response.status() == 206, "expected 206, got {}", response.status());
+            anyhow::ensure!(
+                response.status() == 206,
+                "expected 206, got {}",
+                response.status()
+            );
             let (hash, total) = fnv_of_response(&mut response).await?;
             anyhow::ensure!(total == len, "expected {len} bytes, got {total}");
             Ok(hash)
@@ -755,8 +776,14 @@ async fn read_after_long_idle_recovers_without_waiting_out_peer_backoff() -> Res
         Ok(fnv1a(&data[start..start + len as usize], FNV_OFFSET))
     };
 
-    let first = read_range(0, 32 * 1024 * 1024).await.context("first read")?;
-    assert_eq!(first, expected(0, 32 * 1024 * 1024)?, "first read corrupted");
+    let first = read_range(0, 32 * 1024 * 1024)
+        .await
+        .context("first read")?;
+    assert_eq!(
+        first,
+        expected(0, 32 * 1024 * 1024)?,
+        "first read corrupted"
+    );
 
     // 2. The long pause: no reads at all. The seeder connection idles out,
     //    dies, reconnects on the 10s backoff, idles out again -- and the
@@ -769,10 +796,13 @@ async fn read_after_long_idle_recovers_without_waiting_out_peer_backoff() -> Res
     const RESUME_FROM: u64 = 32 * 1024 * 1024;
     const RESUME_LEN: u64 = 8 * 1024 * 1024;
     let started = std::time::Instant::now();
-    let second = tokio::time::timeout(std::time::Duration::from_secs(40), read_range(RESUME_FROM, RESUME_LEN))
-        .await
-        .context("resumed read took longer than 40s: the dead-peer kick did not fire")?
-        .context("resumed read failed")?;
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        read_range(RESUME_FROM, RESUME_LEN),
+    )
+    .await
+    .context("resumed read took longer than 40s: the dead-peer kick did not fire")?
+    .context("resumed read failed")?;
     println!(
         "resumed read recovered in {:.1}s",
         started.elapsed().as_secs_f32()
@@ -783,7 +813,11 @@ async fn read_after_long_idle_recovers_without_waiting_out_peer_backoff() -> Res
         "resumed read corrupted"
     );
 
-    assert_eq!(count_files(&leech_dir), 0, "RAM streaming must not touch disk");
+    assert_eq!(
+        count_files(&leech_dir),
+        0,
+        "RAM streaming must not touch disk"
+    );
 
     engine.remove_torrent(id).await?;
     bridge.shutdown();
@@ -1018,12 +1052,10 @@ async fn classic_backward_seek_while_first_connection_is_open_answers_fast() -> 
         let (hash, total) = fnv_of_response(&mut response).await?;
         Ok::<_, anyhow::Error>((hash, total, ttfb))
     };
-    let (fwd_hash, fwd_total, fwd_ttfb) = tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        fwd_probe,
-    )
-    .await
-    .context("forward range into un-downloaded territory timed out")??;
+    let (fwd_hash, fwd_total, fwd_ttfb) =
+        tokio::time::timeout(std::time::Duration::from_secs(60), fwd_probe)
+            .await
+            .context("forward range into un-downloaded territory timed out")??;
     println!(
         "forward seek past frontier: TTFB={:.3}s, total={:.3}s",
         fwd_ttfb.as_secs_f32(),

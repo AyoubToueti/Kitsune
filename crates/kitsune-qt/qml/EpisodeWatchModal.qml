@@ -19,6 +19,8 @@ Popup {
     property var titles: []
     property var backend: null
     property string episodeThumbnail: ""
+    property string animeBanner: ""
+    property string animeTitle: ""
     property bool autoPlay: false
 
     property string stage: "releases"
@@ -82,9 +84,10 @@ Popup {
     // Label of the top-left HUD pill, in the format chosen in Player settings.
     // Reads `position`/`duration` here so the Text binding tracks them.
     function timecodeText() {
+        const casting = bottomControls && bottomControls.castViewActive
         const item = playerLoader.item
-        const position = item ? (item.position || 0) : 0
-        const duration = item ? (item.duration || 0) : 0
+        const position = casting ? bottomControls.pos() : (item ? (item.position || 0) : 0)
+        const duration = casting ? bottomControls.dur() : (item ? (item.duration || 0) : 0)
         const remaining = Math.max(duration - position, 0)
         // A leading minus makes "remaining" unmistakable against "elapsed";
         // at exactly zero there is nothing left, so no sign is shown.
@@ -382,6 +385,7 @@ Popup {
     }
 
     function doSkipIntro() {
+        if (bottomControls && bottomControls.castActive) return
         const p = playerLoader.item
         if (!p) return
         const chapters = p.chapterList
@@ -405,6 +409,7 @@ Popup {
     }
 
     function doSkipEnding() {
+        if (bottomControls && bottomControls.castActive) return
         const p = playerLoader.item
         if (!p) return
         const chapters = p.chapterList
@@ -452,7 +457,11 @@ Popup {
         sequence: modal.sc("playPause", "Space")
         onActivated: {
             // Pause: OSD only (via onPausedChanged). Never wakes the chrome.
-            if (playerLoader.item) playerLoader.item.command(["cycle", "pause"])
+            if (bottomControls && bottomControls.castActive) {
+                bottomControls.toggleCastPlayback()
+            } else if (playerLoader.item) {
+                playerLoader.item.command(["cycle", "pause"])
+            }
         }
     }
 
@@ -484,8 +493,8 @@ Popup {
         enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
         sequence: modal.sc("seekBack", "Left")
         onActivated: {
-            if (playerLoader.item) {
-                playerLoader.item.command(["seek", "-5", "relative"])
+            if (bottomControls && (bottomControls.castActive || playerLoader.item)) {
+                bottomControls.seekBy(-5)
                 osdToast.trigger("rewind", "-5s")
             }
             modal.seekPeek()
@@ -496,8 +505,8 @@ Popup {
         enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
         sequence: modal.sc("seekForward", "Right")
         onActivated: {
-            if (playerLoader.item) {
-                playerLoader.item.command(["seek", "5", "relative"])
+            if (bottomControls && (bottomControls.castActive || playerLoader.item)) {
+                bottomControls.seekBy(5)
                 osdToast.trigger("forward", "+5s")
             }
             modal.seekPeek()
@@ -508,6 +517,7 @@ Popup {
         enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
         sequence: modal.sc("mute", "M")
         onActivated: {
+            if (bottomControls && bottomControls.castViewActive) return
             if (playerLoader.item) {
                 const nextMute = !playerLoader.item.muted
                 playerLoader.item.setProperty("mute", nextMute)
@@ -521,6 +531,7 @@ Popup {
         enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
         sequence: modal.sc("volumeUp", "Up")
         onActivated: {
+            if (bottomControls && bottomControls.castViewActive) return
             if (playerLoader.item) {
                 const vol = Math.min(200, Math.round((playerLoader.item.volume || 100) + 5))
                 playerLoader.item.setProperty("volume", vol)
@@ -533,6 +544,7 @@ Popup {
         enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
         sequence: modal.sc("volumeDown", "Down")
         onActivated: {
+            if (bottomControls && bottomControls.castViewActive) return
             if (playerLoader.item) {
                 const vol = Math.max(0, Math.round((playerLoader.item.volume || 0) - 5))
                 playerLoader.item.setProperty("volume", vol)
@@ -686,6 +698,9 @@ Popup {
         modal.releases = []
         modal.badges = ({})
         modal.error = ""
+        modal.episodeThumbnail = ""
+        modal.animeBanner = ""
+        modal.animeTitle = ""
         modal.searching = true
         modal.searched = true
         modal.probing = false
@@ -744,6 +759,8 @@ Popup {
         modal.resolutionFilter = []
         modal.releaseMode = "episodes"
         modal.episodeThumbnail = data.coverImage || ""
+        modal.animeBanner = data.bannerImage || data.coverImage || ""
+        modal.animeTitle = data.title || "Downloads"
         modal.files = data.files
         modal.loadedAnimeId = 0
         modal.loadedEpisode = 0
@@ -1043,7 +1060,7 @@ Popup {
     }
 
     function play(idx) {
-        if (bottomControls && bottomControls.castActive) bottomControls.stopCast()
+        if (bottomControls && bottomControls.castActive) bottomControls.stopCast(false)
         if (modal.localPlayback) {
             modal.playLocal(idx)
             return
@@ -1056,7 +1073,7 @@ Popup {
     }
 
     function playLocal(idx) {
-        if (bottomControls && bottomControls.castActive) bottomControls.stopCast()
+        if (bottomControls && bottomControls.castActive) bottomControls.stopCast(false)
         const file = modal.files[idx]
         if (!file) return false
         let path = file.path || ""
@@ -1091,9 +1108,10 @@ Popup {
 
     function togglePause() {
         if (bottomControls && bottomControls.castActive) {
-            bottomControls.stopCast()
+            bottomControls.toggleCastPlayback()
             return
         }
+        if (bottomControls && bottomControls.castConnecting) return
         if (modal.localPlayback || torrentId < 0) return
         if (paused) { backend.resumeTorrent(torrentId); paused = false }
         else { backend.pauseTorrent(torrentId); paused = true }
@@ -1108,7 +1126,7 @@ Popup {
     }
 
     function backToDownloads() {
-        if (bottomControls) bottomControls.stopCast()
+        if (bottomControls) bottomControls.stopCast(false)
         stopPlayer()
         chosenIdx = -1
         playingUrl = ""
@@ -1120,7 +1138,7 @@ Popup {
             modal.backToDownloads()
             return
         }
-        if (bottomControls) bottomControls.stopCast()
+        if (bottomControls) bottomControls.stopCast(false)
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1137,7 +1155,7 @@ Popup {
     }
 
     function teardown() {
-        if (bottomControls) bottomControls.stopCast()
+        if (bottomControls) bottomControls.stopCast(false)
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1269,6 +1287,9 @@ Popup {
             modal.titles = JSON.parse(modal.backend.titleForms(
                 t.userPreferred || "", t.english || "", t.romaji || ""))
             modal.episodeThumbnail = parsed.coverImage || ""
+            modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
+            modal.animeTitle = t.userPreferred || t.english || t.romaji
+                               || modal.downloadTitle()
             if (!modal.resumeLast) modal.search()
         }
 
@@ -2243,6 +2264,39 @@ Popup {
                             }
                         }
 
+                        CastingOverlay {
+                            anchors.fill: parent
+                            z: 5
+                            enabled: modal.stage === "play"
+                                     && (bottomControls.castActive || bottomControls.castConnecting)
+                            visible: modal.stage === "play"
+                                     && (bottomControls.castActive || bottomControls.castConnecting)
+                            banner: modal.animeBanner
+                            cover: modal.episodeThumbnail
+                            animeTitle: modal.animeTitle
+                            episodeTitle: {
+                                const parts = []
+                                if (modal.episodeNumber > 0)
+                                    parts.push("Episode " + modal.episodeNumber)
+                                const title = modal.releaseTitle.length > 0
+                                            ? modal.releaseTitle : modal.chosenFileName()
+                                if (title.length > 0) parts.push(title)
+                                return parts.join(" \u00b7 ")
+                            }
+                            deviceName: bottomControls.castDeviceName
+                            connecting: bottomControls.castConnecting
+                            paused: bottomControls.castActive && bottomControls.castPaused
+                            controllable: bottomControls.castActive
+                            position: bottomControls.pos()
+                            duration: bottomControls.dur()
+                            error: bottomControls.castError
+                            onTogglePlayback: bottomControls.toggleCastPlayback()
+                            onSeekTo: (seconds) => bottomControls.seekTo(seconds)
+                            onSeekBy: (delta) => bottomControls.seekBy(delta)
+                            onStopCast: bottomControls.stopCast()
+                            onCancelCast: bottomControls.stopCast(false)
+                        }
+
                         // A stream that dies mid-playback (HTTP body error)
                         // used to leave a silent black frame. Reload it at the
                         // last playhead; a fresh episode resets the counter.
@@ -2367,7 +2421,11 @@ Popup {
                                 }
                                 // Click-to-pause must not reveal the UI.
                                 bottomControls.closeChapterMenu()
-                                if (playerLoader.item) playerLoader.item.command(["cycle", "pause"])
+                                if (bottomControls.castActive) {
+                                    bottomControls.toggleCastPlayback()
+                                } else if (playerLoader.item) {
+                                    playerLoader.item.command(["cycle", "pause"])
+                                }
                             }
 
                             // Wheel over the video adjusts the volume. It is a
@@ -2375,9 +2433,15 @@ Popup {
                             // changes and stays in step with the slider in
                             // PlayerControls.
                             onWheel: function (wheel) {
-                                if (!playerLoader.item || modal.stage !== "play") return
+                                if (modal.stage !== "play") return
                                 const notches = wheel.angleDelta.y / 120
                                 if (notches === 0) return
+
+                                if (bottomControls && bottomControls.castViewActive) {
+                                    wheel.accepted = true
+                                    return
+                                }
+                                if (!playerLoader.item) return
 
                                 const cur = playerLoader.item.volume
                                 const next = Math.max(0, Math.min(200, cur + notches * 5))
@@ -2590,6 +2654,7 @@ Popup {
                             z: 10
                             visible: opacity > 0.0
                             opacity: (modal.stage === "play"
+                                && !bottomControls.castViewActive
                                 && (modal.chromeVisible || modal.seekOnlyVisible)) ? 1.0 : 0.0
                             timelineOnly: modal.peekLatched && !modal.chromeVisible
                             onVisibleChanged: if (!visible) modal.peekLatched = false

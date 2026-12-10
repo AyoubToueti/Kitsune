@@ -34,16 +34,32 @@ where
     fallback
 }
 
-pub fn local_lan_ipv4() -> Result<Ipv4Addr> {
+/// The LAN address and the interface name that owns it, when the OS reports one.
+///
+/// The name matters for firewall instructions: on Linux a rule scoped to the
+/// Wi-Fi interface is less surprising than opening the port on a VPN or a
+/// Docker bridge.
+pub fn local_lan_interface() -> Result<(Option<String>, Ipv4Addr)> {
     let direct = local_ip_address::local_ip().ok();
     let interfaces = local_ip_address::list_afinet_netifas().unwrap_or_default();
 
-    select_lan_ipv4(
+    let ip = select_lan_ipv4(
         direct
             .into_iter()
-            .chain(interfaces.into_iter().map(|(_, ip)| ip)),
+            .chain(interfaces.iter().map(|(_, ip)| *ip)),
     )
-    .ok_or_else(|| anyhow!("no usable LAN IPv4 address found"))
+    .ok_or_else(|| anyhow!("no usable LAN IPv4 address found"))?;
+
+    let name = interfaces
+        .iter()
+        .find(|(_, candidate)| *candidate == IpAddr::V4(ip))
+        .map(|(name, _)| name.clone());
+
+    Ok((name, ip))
+}
+
+pub fn local_lan_ipv4() -> Result<Ipv4Addr> {
+    local_lan_interface().map(|(_, ip)| ip)
 }
 
 #[cfg(test)]

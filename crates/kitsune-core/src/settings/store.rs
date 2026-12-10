@@ -151,6 +151,12 @@ pub struct Settings {
     /// RAM automatically rather than filling the disk. Read through
     /// [`Settings::reserve_bytes`]. Defaults to 2 GiB.
     pub disk_reserve_mib: u32,
+    /// First TCP port tried by the LAN/DLNA cast bridge.
+    ///
+    /// The bridge tries this port and the next nine so a firewall rule can be
+    /// written once and survive restarts. Read through [`Settings::cast_port`],
+    /// which clamps hand-edited values; 0 asks for an ephemeral port.
+    pub cast_port: u16,
 }
 
 impl Default for Settings {
@@ -201,6 +207,7 @@ impl Default for Settings {
             // 2 GiB of headroom: enough that a disk stream does not fill the
             // volume and break everything else on it.
             disk_reserve_mib: 2048,
+            cast_port: crate::torrent::DEFAULT_CAST_PORT,
         }
     }
 }
@@ -240,6 +247,19 @@ impl Settings {
     /// needs.
     pub fn ram_buffer_bytes(&self) -> u64 {
         crate::torrent::RamBufferConfig::from_mib(self.ram_buffer_mib).buffer_bytes
+    }
+
+    /// First cast port to try, clamped so the whole range fits in a u16.
+    ///
+    /// 0 is preserved because it means "let the OS choose"; every other value
+    /// is clamped into a usable port range. The UI always displays the port
+    /// that was actually bound.
+    pub fn cast_port(&self) -> u16 {
+        if self.cast_port == 0 {
+            return 0;
+        }
+        let last_start = u16::MAX - (crate::torrent::CAST_PORT_RANGE - 1);
+        self.cast_port.clamp(1024, last_start)
     }
 
     /// The free-space reserve in bytes, for the disk-mode space check.
@@ -415,10 +435,42 @@ mod tests {
             ram_streaming: false,
             ram_buffer_mib: 128,
             disk_reserve_mib: 512,
+            cast_port: 49300,
         };
 
         store.write(&settings).expect("write");
         assert_eq!(store.read(), settings);
+    }
+
+    #[test]
+    fn cast_port_defaults_to_a_fixed_range() {
+        let settings = Settings::default();
+        assert_eq!(settings.cast_port, crate::torrent::DEFAULT_CAST_PORT);
+        assert_eq!(settings.cast_port(), crate::torrent::DEFAULT_CAST_PORT);
+    }
+
+    #[test]
+    fn cast_port_is_clamped_so_the_range_fits() {
+        let high = Settings {
+            cast_port: u16::MAX,
+            ..Default::default()
+        };
+        assert_eq!(
+            high.cast_port(),
+            u16::MAX - (crate::torrent::CAST_PORT_RANGE - 1)
+        );
+
+        let low = Settings {
+            cast_port: 80,
+            ..Default::default()
+        };
+        assert_eq!(low.cast_port(), 1024);
+
+        let ephemeral = Settings {
+            cast_port: 0,
+            ..Default::default()
+        };
+        assert_eq!(ephemeral.cast_port(), 0);
     }
 
     #[test]

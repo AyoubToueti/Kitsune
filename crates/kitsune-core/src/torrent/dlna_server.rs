@@ -1,4 +1,5 @@
 use std::io::SeekFrom;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -12,7 +13,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use super::http_bridge::mime_type_for_filename;
+use super::http_bridge::{mime_type_for_filename, BridgeStats};
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const DLNA_CONTENT_FEATURES: &str =
@@ -26,7 +27,13 @@ struct StreamPath {
     filename: Option<String>,
 }
 
-pub fn router(api: Api) -> Router {
+#[derive(Clone)]
+struct AppState {
+    api: Api,
+    stats: Arc<BridgeStats>,
+}
+
+pub fn router(api: Api, stats: Arc<BridgeStats>) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/torrents/{id}/stream/{file_id}", get(stream).head(stream))
@@ -34,7 +41,7 @@ pub fn router(api: Api) -> Router {
             "/torrents/{id}/stream/{file_id}/{*filename}",
             get(stream).head(stream),
         )
-        .with_state(api)
+        .with_state(AppState { api, stats })
 }
 
 async fn root() -> impl IntoResponse {
@@ -45,12 +52,13 @@ async fn root() -> impl IntoResponse {
 }
 
 async fn stream(
-    State(api): State<Api>,
+    State(app): State<AppState>,
     Path(path): Path<StreamPath>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
-    match stream_response(&api, &path, &method, &headers).await {
+    app.stats.note_stream_request();
+    match stream_response(&app.api, &path, &method, &headers).await {
         Ok(response) => response,
         Err((status, message)) => (status, message).into_response(),
     }

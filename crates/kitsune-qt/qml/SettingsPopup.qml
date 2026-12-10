@@ -127,6 +127,10 @@ Popup {
             popup.ramStreamingValue = s.ramStreaming !== false
             popup.ramBufferValue = (s.ramBufferMib >= 48) ? s.ramBufferMib : 256
             ramBufferBox.value = popup.ramBufferValue
+            if (!castPortField.activeFocus) {
+                castPortField.text = String(
+                    s.castPort !== undefined && s.castPort >= 1024 ? s.castPort : 49200)
+            }
             popup.loading = false
         }
         function onSettingsFailed(message) {
@@ -283,6 +287,8 @@ Popup {
         s.titleLanguage = popup.titleLanguageValue
         s.ramStreaming = popup.ramStreamingValue
         s.ramBufferMib = Math.round(ramBufferBox.value)
+        const castPort = parseInt(castPortField.text)
+        s.castPort = isNaN(castPort) ? 49200 : castPort
         backend.setSettings(JSON.stringify(s))
     }
 
@@ -294,6 +300,11 @@ Popup {
     function saveAndApplyStreaming() {
         popup.save()
         if (backend) backend.applyStreamingMode()
+    }
+
+    CastHelpPopup {
+        id: castHelpPopup
+        backend: popup.backend
     }
 
     FolderDialog {
@@ -1171,6 +1182,113 @@ Popup {
                             wrapMode: Text.WordWrap
                         }
 
+                    }
+                }
+
+                // --- Casting ---------------------------------------------
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 24
+                    Layout.rightMargin: 24
+                    implicitHeight: castCol.implicitHeight + 28
+                    radius: 10
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+
+                    ColumnLayout {
+                        id: castCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 14
+                        spacing: 10
+
+                        Text {
+                            text: "CASTING"
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            font.bold: true
+                            font.letterSpacing: 1.2
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Cast the current episode to a DLNA/UPnP renderer on your local network. "
+                                + "The player's Cast menu lists renderers and accepts a description URL directly."
+                            color: Theme.inkMuted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Text {
+                            text: "Cast port"
+                            color: Theme.ink
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                        TextField {
+                            id: castPortField
+                            Layout.preferredWidth: 120
+                            color: Theme.ink
+                            placeholderText: "49200"
+                            placeholderTextColor: Theme.inkFaint
+                            font.pixelSize: 12
+                            validator: IntValidator { bottom: 1024; top: 65535 }
+                            background: Rectangle {
+                                radius: 8; color: Theme.surface; border.width: 1
+                                border.color: castPortField.activeFocus ? Theme.accent : Theme.borderSubtle
+                            }
+                            onEditingFinished: popup.save()
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Kitsune tries this port and the next nine, so a firewall rule keeps working across restarts. "
+                                + "If they are all busy it falls back to a temporary port, shown in the Cast menu. "
+                                + "Changes apply the next time a cast bridge starts."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Casting blocked or no devices found? Use Cast help for step-by-step "
+                                + "firewall rules and a discovery test. No need to disable the firewall."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                        }
+                        Rectangle {
+                            id: castHelpButton
+                            Layout.preferredWidth: 170
+                            Layout.preferredHeight: 34
+                            radius: 8
+                            color: castHelpButtonMouse.containsMouse
+                                   ? Theme.surfaceHover : Theme.surface
+                            border.width: 1
+                            border.color: castHelpButtonMouse.containsMouse
+                                          ? Theme.accent : Theme.borderSubtle
+
+                            Text {
+                                anchors.centerIn: parent
+                                text: "Cast help"
+                                color: castHelpButtonMouse.containsMouse
+                                       ? Theme.accent : Theme.ink
+                                font.pixelSize: 11
+                                font.bold: true
+                            }
+
+                            MouseArea {
+                                id: castHelpButtonMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    popup.save()
+                                    castHelpPopup.openFor(null)
+                                }
+                            }
+                        }
                     }
                 }
 

@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -30,6 +31,16 @@ use tokio::task::JoinHandle;
 /// Matches rqbit's own default so anyone testing with the `rqbit` CLI sees
 /// the same URLs, and so the number is not a new invention to remember.
 pub const DEFAULT_STREAM_PORT: u16 = 3030;
+
+/// First port tried for the LAN/DLNA cast bridge.
+///
+/// A fixed range (rather than an ephemeral port) lets a firewall rule keep
+/// working across restarts. The UI always shows the port that was actually
+/// bound, so a fallback is visible rather than silent.
+pub const DEFAULT_CAST_PORT: u16 = 49200;
+
+/// How many consecutive ports the cast bridge tries before falling back.
+pub const CAST_PORT_RANGE: u16 = 10;
 
 /// Address the bridge binds to. Loopback only, never `0.0.0.0`.
 pub fn bind_addr(port: u16) -> SocketAddr {
@@ -90,6 +101,23 @@ pub fn lan_stream_url(
     ))
 }
 
+/// The ports a cast attempt should try, skipping the ephemeral sentinel and
+/// avoiding overflow at the top of the u16 range.
+pub fn cast_port_candidates(start: u16, count: u16) -> Vec<u16> {
+    if start == 0 {
+        return vec![0];
+    }
+
+    let mut ports = Vec::with_capacity(usize::from(count));
+    for offset in 0..count {
+        let Some(port) = start.checked_add(offset) else {
+            break;
+        };
+        ports.push(port);
+    }
+    ports
+}
+
 fn encode_path_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
 
@@ -145,9 +173,28 @@ pub fn bridge_options() -> HttpApiOptions {
     }
 }
 
+/// Counters exposed by the LAN bridge so a frontend can tell whether the
+/// renderer ever reached us. This is the firewall check: no request after a
+/// cast means the renderer could not connect, not that it rejected the file.
+#[derive(Debug, Default)]
+pub struct BridgeStats {
+    stream_requests: AtomicU64,
+}
+
+impl BridgeStats {
+    pub fn stream_requests(&self) -> u64 {
+        self.stream_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn note_stream_request(&self) {
+        self.stream_requests.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A running bridge server.
 pub struct HttpBridge {
     port: u16,
+    stats: Arc<BridgeStats>,
     task: JoinHandle<()>,
 }
 
@@ -173,6 +220,7 @@ impl HttpBridge {
         let server = HttpApi::new(api, Some(bridge_options()))
             // No UPnP router: nothing outside this machine should reach it.
             .make_http_api_and_run(listener, None);
+        let stats = Arc::new(BridgeStats::default());
 
         // A failure here would otherwise vanish silently, so log it rather
         // than dropping the error.
@@ -184,6 +232,7 @@ impl HttpBridge {
 
         Ok(Self {
             port: bound_port,
+            stats,
             task,
         })
     }
@@ -197,7 +246,8 @@ impl HttpBridge {
             .local_addr()
             .context("failed to read DLNA stream server address")?
             .port();
-        let app = super::dlna_server::router(api);
+        let stats = Arc::new(BridgeStats::default());
+        let app = super::dlna_server::router(api, Arc::clone(&stats));
 
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
@@ -207,6 +257,7 @@ impl HttpBridge {
 
         Ok(Self {
             port: bound_port,
+            stats,
             task,
         })
     }
@@ -216,9 +267,41 @@ impl HttpBridge {
         Self::start_on(api, lan_bind_addr(port)).await
     }
 
+    /// Try a fixed range of LAN ports, then fall back to an ephemeral port.
+    ///
+    /// The range is what makes a firewall rule durable. Falling back keeps
+    /// casting working when every port is occupied, and the caller exposes the
+    /// actual port so the reader can update the rule.
+    pub async fn start_lan_range(api: Api, start: u16, count: u16) -> Result<Self> {
+        let candidates = cast_port_candidates(start, count);
+        let mut last_error = None;
+
+        for port in candidates {
+            match Self::start_lan(api.clone(), port).await {
+                Ok(bridge) => return Ok(bridge),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        tracing::warn!(
+            "cast ports {start}-{} unavailable: {}; falling back to an ephemeral port",
+            start.saturating_add(count.saturating_sub(1)),
+            last_error
+                .as_ref()
+                .map(|err| format!("{err:#}"))
+                .unwrap_or_else(|| "no candidate".to_string())
+        );
+        Self::start_lan(api, 0).await
+    }
+
     /// Port the bridge is actually listening on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Request counters for this bridge.
+    pub fn stats(&self) -> Arc<BridgeStats> {
+        Arc::clone(&self.stats)
     }
 
     /// Convenience: the URL to open for a given torrent file.
@@ -345,6 +428,20 @@ mod tests {
     #[test]
     fn bridge_disallows_torrent_creation() {
         assert!(!bridge_options().allow_create);
+    }
+
+    #[test]
+    fn cast_port_candidates_are_sequential() {
+        assert_eq!(cast_port_candidates(49200, 3), vec![49200, 49201, 49202]);
+    }
+
+    #[test]
+    fn cast_port_candidates_handle_zero_and_overflow() {
+        assert_eq!(cast_port_candidates(0, 10), vec![0]);
+        assert_eq!(
+            cast_port_candidates(u16::MAX - 1, 10),
+            vec![u16::MAX - 1, u16::MAX]
+        );
     }
 
     #[test]

@@ -266,3 +266,47 @@ jobs:
             target/release/kitsune
             target/release/kitsune.exe
           if-no-files-found: ignore
+
+  # A real renderer, not a mock. This is the only job that proves the cast
+  # path end-to-end: DIDL metadata, the LAN bridge URL, the renderer actually
+  # requesting bytes, and transport controls. Normal `cargo test` skips these
+  # because they spawn a daemon and bind sockets.
+  cast-e2e:
+    name: cast-e2e (linux, real renderer)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: cast-e2e
+
+      - name: Install renderer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ffmpeg \
+            gmediarender \
+            xvfb \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav \
+            gstreamer1.0-x
+
+      # If the distro's gmediarender lacks --gstout-videosink, it falls back to
+      # an X sink, so the job supplies a display even though the test is
+      # otherwise headless.
+      - name: Run cast end-to-end tests
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            cargo test -p kitsune-core \
+              --test cast_e2e --test dlna_stream \
+              -- --ignored --nocapture

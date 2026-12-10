@@ -6,6 +6,7 @@
 //! actually plays something.
 
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +15,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, RwLock};
 
 use crate::settings::SettingsStore;
-use crate::torrent::{api_for, EngineConfig, HttpBridge, RamBufferConfig, TorrentEngine, TorrentProgress};
+use crate::torrent::{
+    api_for, local_lan_interface, stream_url_for, BridgeStats, EngineConfig, HttpBridge,
+    RamBufferConfig, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+};
 
 use super::resolve_player;
 
@@ -147,6 +151,27 @@ pub struct PreparedStream {
     pub url: String,
     /// Set when space forced RAM against the reader's choice.
     pub ram_fallback: Option<RamFallbackReason>,
+}
+
+/// A LAN stream with the information needed to diagnose firewall problems.
+///
+/// The URL alone is not enough once a renderer can fail before it ever reaches
+/// us: the frontend also needs the address/port it should allow and a request
+/// counter it can poll to distinguish "still loading" from "blocked".
+#[derive(Debug, Clone)]
+pub struct CastStream {
+    pub url: String,
+    pub lan_ip: Ipv4Addr,
+    pub interface: Option<String>,
+    pub port: u16,
+    pub stats: Arc<BridgeStats>,
+}
+
+impl CastStream {
+    /// Snapshot for the UI, including platform-specific firewall commands.
+    pub fn network_info(&self) -> crate::cast::CastNetworkInfo {
+        crate::cast::network_info(self.port, self.lan_ip, self.interface.clone())
+    }
 }
 
 /// A live torrent session and its stream bridge.
@@ -621,9 +646,8 @@ impl PlayerState {
             return Ok(session.clone());
         }
 
-        let session = Arc::new(
-            Self::start_session(download_dir, download_bps, upload_bps, ram).await?,
-        );
+        let session =
+            Arc::new(Self::start_session(download_dir, download_bps, upload_bps, ram).await?);
         *guard = Some(session.clone());
         Ok(session)
     }
@@ -1220,30 +1244,63 @@ impl PlayerState {
         Ok(session.bridge.url_for(torrent_id, file_idx))
     }
 
-    /// The LAN-reachable URL for one file, starting the DLNA bridge on first
-    /// use.
+    /// A LAN-reachable stream plus its address, port and request counter,
+    /// starting the DLNA bridge on first use.
     ///
     /// The filename is optional only because most callers do not have one;
     /// when supplied it is appended to the URL so renderers see the correct
-    /// extension. The bridge binds `0.0.0.0` on an ephemeral port and is shut
-    /// down with the session.
+    /// extension. The bridge tries the configured fixed port range so a
+    /// firewall rule can be written once, and falls back to an ephemeral port
+    /// only when every candidate is occupied.
+    pub async fn cast_stream(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<CastStream> {
+        let (interface, lan_ip) =
+            local_lan_interface().context("failed to determine the LAN address for casting")?;
+        let settings = match self.inner.settings.as_ref() {
+            Some(store) => store.read(),
+            None => crate::settings::Settings::default(),
+        };
+        let start_port = settings.cast_port();
+        let count = if start_port == 0 { 1 } else { CAST_PORT_RANGE };
+        let session = self.session().await?;
+        let bridge = session
+            .cast_bridge
+            .get_or_try_init(|| async {
+                HttpBridge::start_lan_range(api_for(session.engine.session()), start_port, count)
+                    .await
+                    .context("failed to start the DLNA stream bridge")
+            })
+            .await?;
+
+        Ok(CastStream {
+            url: stream_url_for(
+                &lan_ip.to_string(),
+                bridge.port(),
+                torrent_id,
+                file_idx,
+                filename,
+            ),
+            lan_ip,
+            interface,
+            port: bridge.port(),
+            stats: bridge.stats(),
+        })
+    }
+
+    /// The LAN-reachable URL for one file, starting the DLNA bridge on first
+    /// use. Kept as the simple URL-only API for callers that do not need
+    /// reachability diagnostics.
     pub async fn cast_stream_url(
         &self,
         torrent_id: usize,
         file_idx: usize,
         filename: Option<&str>,
     ) -> Result<String> {
-        let session = self.session().await?;
-        let bridge = session
-            .cast_bridge
-            .get_or_try_init(|| async {
-                HttpBridge::start_lan(api_for(session.engine.session()), 0)
-                    .await
-                    .context("failed to start the DLNA stream bridge")
-            })
-            .await?;
-
-        bridge.lan_url_for(torrent_id, file_idx, filename)
+        Ok(self.cast_stream(torrent_id, file_idx, filename).await?.url)
     }
 
     /// Restrict the download to `file_idx`, warm both ends of it, and return
@@ -1274,7 +1331,11 @@ impl PlayerState {
     /// Every step is best-effort: a failure is logged and the URL is still
     /// returned, because the buffering UI can show a slow swarm but cannot
     /// recover from a hung command.
-    pub async fn prepare_stream(&self, torrent_id: usize, file_idx: usize) -> Result<PreparedStream> {
+    pub async fn prepare_stream(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+    ) -> Result<PreparedStream> {
         // Stage timing, logged at `info`: this function is the whole reason a
         // play can take a long time before mpv is even asked to open a URL, so
         // its stages must be attributable. The sample below is what a report
@@ -1335,7 +1396,9 @@ impl PlayerState {
                 // torrent librqbit already manages (it would keep the disk
                 // options AND the old id).
                 if let Err(err) = session.engine.remove_torrent(torrent_id).await {
-                    tracing::warn!("prepare_stream: could not drop disk torrent {torrent_id}: {err:#}");
+                    tracing::warn!(
+                        "prepare_stream: could not drop disk torrent {torrent_id}: {err:#}"
+                    );
                 }
                 self.forget_torrent(torrent_id);
 
@@ -1615,7 +1678,10 @@ async fn warm_stream(url: &str, length: Option<u64>) {
     // and the request is awaited so it must stay cheap.
     let head_at = std::time::Instant::now();
     let head_range = format!("bytes=0-{}", WARM_HEAD_BYTES.saturating_sub(1));
-    let head_client = match reqwest::Client::builder().timeout(WARM_HEAD_TIMEOUT).build() {
+    let head_client = match reqwest::Client::builder()
+        .timeout(WARM_HEAD_TIMEOUT)
+        .build()
+    {
         Ok(client) => client,
         Err(err) => {
             tracing::warn!("warm-up client unavailable, skipping warm-up: {err:#}");
