@@ -28,6 +28,9 @@ cxx-qt = "0.10"
 cxx-qt-lib = { version = "0.10", features = ["qt_gui", "qt_qml"] }
 # The async command runtime and the JSON boundary QML parses.
 tokio = { version = "1.53.1", features = ["rt-multi-thread"] }
+# updater.rs adds context to filesystem/process errors before they reach the
+# update card. The core crate already uses anyhow, so no new transitive dep.
+anyhow = "1.0.104"
 # `serde` for the `Serialize` bound in the generic JSON helper; `serde_json`
 # for the actual encoding.
 serde = { version = "1", features = ["derive"] }
