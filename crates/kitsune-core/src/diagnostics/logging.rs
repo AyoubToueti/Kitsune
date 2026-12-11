@@ -114,10 +114,7 @@ mod tests {
     #[test]
     fn log_dir_ends_with_kitsune_logs() {
         let dir = log_dir();
-        assert!(
-            dir.ends_with("kitsune/logs"),
-            "unexpected log dir: {dir:?}"
-        );
+        assert!(dir.ends_with("kitsune/logs"), "unexpected log dir: {dir:?}");
     }
 
     /// The path must be inside the log directory and carry the `kitsune.log`

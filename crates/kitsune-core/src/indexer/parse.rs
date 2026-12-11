@@ -215,8 +215,7 @@ pub fn is_pack(name: &str) -> bool {
 
     if is_match(&SEASON_PACK_WORDS, &normalized) {
         let without_season = SEASON_PACK_WORDS.replace_all(&normalized, " ");
-        return is_match(&RANGE_PATTERN, &without_season)
-            || !states_an_episode(&without_season);
+        return is_match(&RANGE_PATTERN, &without_season) || !states_an_episode(&without_season);
     }
 
     // A bare `S01` with no episode of its own is a season pack. The pattern
@@ -340,7 +339,9 @@ mod tests {
     #[test]
     fn a_bare_sxx_marker_is_a_pack() {
         // The naming the real GTO upload uses: a season and nothing else.
-        assert!(is_pack("GTO Great Teacher Onizuka S01 1080p NF WEB-DL -VARYG"));
+        assert!(is_pack(
+            "GTO Great Teacher Onizuka S01 1080p NF WEB-DL -VARYG"
+        ));
         assert!(is_pack("[Group] Show S02 [1080p]"));
         assert!(is_pack("[Group] Show S1 [720p]"));
     }
@@ -382,7 +383,10 @@ mod tests {
         // the bare-trailing-number pattern cannot tell a season from an episode.
         // That is exactly why `is_pack` strips the marker before deciding: the
         // pack verdict, not the parse, is what stops this being taken as episode 3.
-        assert_eq!(parse_release("[Group] Show Season 3 [1080p]").episode, Some(3));
+        assert_eq!(
+            parse_release("[Group] Show Season 3 [1080p]").episode,
+            Some(3)
+        );
         assert!(is_pack("[Group] Show Season 3 [1080p]"));
     }
 

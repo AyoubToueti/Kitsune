@@ -75,7 +75,10 @@ mod tests {
         ];
 
         for case in cases {
-            assert!(!case.to_string().trim().is_empty(), "empty display for {case:?}");
+            assert!(
+                !case.to_string().trim().is_empty(),
+                "empty display for {case:?}"
+            );
         }
     }
 

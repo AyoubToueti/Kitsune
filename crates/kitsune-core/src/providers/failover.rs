@@ -157,11 +157,7 @@ impl FailoverProvider {
     /// Building the fallback future eagerly is harmless -- a future does no
     /// work until polled -- and it keeps this helper free of any knowledge of
     /// which method is being called.
-    async fn with_fallback<T, PF, FF>(
-        &self,
-        primary: PF,
-        fallback: FF,
-    ) -> Result<T, ProviderError>
+    async fn with_fallback<T, PF, FF>(&self, primary: PF, fallback: FF) -> Result<T, ProviderError>
     where
         PF: std::future::Future<Output = Result<T, ProviderError>>,
         FF: std::future::Future<Output = Result<T, ProviderError>>,
@@ -238,10 +234,9 @@ impl AnimeProvider for FailoverProvider {
     async fn trending(&self, limit: u32) -> Result<Vec<Anime>, ProviderError> {
         let primary = self.primary_handle();
         let fallback = self.fallback_handle();
-        self.with_fallback(
-            async move { primary.trending(limit).await },
-            async move { fallback.trending(limit).await },
-        )
+        self.with_fallback(async move { primary.trending(limit).await }, async move {
+            fallback.trending(limit).await
+        })
         .await
     }
 
@@ -274,7 +269,8 @@ impl AnimeProvider for FailoverProvider {
         // A bare id carries no namespace, so the only safe reading is "it is
         // the primary's", which keeps this primary-only.
         let primary = self.primary_handle();
-        self.primary_only(async move { primary.by_id(id).await }).await
+        self.primary_only(async move { primary.by_id(id).await })
+            .await
     }
 
     async fn by_id_in(
@@ -370,10 +366,9 @@ impl AnimeProvider for FailoverProvider {
     async fn genres(&self) -> Result<Vec<String>, ProviderError> {
         let primary = self.primary_handle();
         let fallback = self.fallback_handle();
-        self.with_fallback(
-            async move { primary.genres().await },
-            async move { fallback.genres().await },
-        )
+        self.with_fallback(async move { primary.genres().await }, async move {
+            fallback.genres().await
+        })
         .await
     }
 
@@ -383,10 +378,9 @@ impl AnimeProvider for FailoverProvider {
         // filter simply disappears.
         let primary = self.primary_handle();
         let fallback = self.fallback_handle();
-        self.with_fallback(
-            async move { primary.tags().await },
-            async move { fallback.tags().await },
-        )
+        self.with_fallback(async move { primary.tags().await }, async move {
+            fallback.tags().await
+        })
         .await
     }
 
@@ -428,10 +422,9 @@ impl AnimeProvider for FailoverProvider {
         // would undo that -- the exact regression `CachedProvider` once caused.
         let primary = self.primary_handle();
         let fallback = self.fallback_handle();
-        self.with_fallback(
-            async move { primary.home_shelves().await },
-            async move { fallback.home_shelves().await },
-        )
+        self.with_fallback(async move { primary.home_shelves().await }, async move {
+            fallback.home_shelves().await
+        })
         .await
     }
 }
@@ -502,7 +495,11 @@ mod tests {
             Ok(Vec::new())
         }
 
-        async fn list(&self, _filter: ListFilter, _limit: u32) -> Result<Vec<Anime>, ProviderError> {
+        async fn list(
+            &self,
+            _filter: ListFilter,
+            _limit: u32,
+        ) -> Result<Vec<Anime>, ProviderError> {
             self.record()?;
             Ok(Vec::new())
         }
@@ -619,8 +616,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_healthy_primary_serves_the_read() {
-        let (provider, primary, fallback) =
-            wrap(Scripted::new(ProviderId::AniList, Ok(())), Scripted::new(ProviderId::Kitsu, Ok(())));
+        let (provider, primary, fallback) = wrap(
+            Scripted::new(ProviderId::AniList, Ok(())),
+            Scripted::new(ProviderId::Kitsu, Ok(())),
+        );
 
         provider.trending(5).await.unwrap();
 
@@ -660,7 +659,10 @@ mod tests {
             Scripted::new(ProviderId::Kitsu, Ok(())),
         );
 
-        provider.browse(BrowseQuery::default(), 1, 20).await.unwrap();
+        provider
+            .browse(BrowseQuery::default(), 1, 20)
+            .await
+            .unwrap();
 
         assert_eq!(fallback.calls(), 1);
     }
@@ -827,7 +829,9 @@ mod tests {
 
     #[test]
     fn only_availability_failures_are_classified_as_such() {
-        assert!(is_availability_failure(&ProviderError::Transport("x".into())));
+        assert!(is_availability_failure(&ProviderError::Transport(
+            "x".into()
+        )));
         assert!(is_availability_failure(&ProviderError::Status {
             status: 429,
             body: String::new()
@@ -927,10 +931,7 @@ mod tests {
             crate::providers::anilist::AniListProvider::with_endpoint(anilist.uri());
         let kitsu_provider = KitsuProvider::with_endpoint(kitsu.uri());
 
-        let provider = FailoverProvider::new(
-            Arc::new(anilist_provider),
-            Arc::new(kitsu_provider),
-        );
+        let provider = FailoverProvider::new(Arc::new(anilist_provider), Arc::new(kitsu_provider));
 
         let shelves = provider.home_shelves().await.expect("home must not fail");
 
@@ -965,10 +966,7 @@ mod tests {
             Scripted::new(ProviderId::Kitsu, Ok(())),
         );
 
-        provider
-            .by_id_in(ProviderId::Kitsu, 7442)
-            .await
-            .unwrap();
+        provider.by_id_in(ProviderId::Kitsu, 7442).await.unwrap();
 
         // The primary must NOT be asked: it would read 7442 as an AniList id
         // and return an unrelated work.
@@ -1030,7 +1028,10 @@ mod tests {
 
         provider.trending(1).await.unwrap();
         provider.list(ListFilter::TopRated, 1).await.unwrap();
-        provider.list_page(ListFilter::TopRated, 1, 1).await.unwrap();
+        provider
+            .list_page(ListFilter::TopRated, 1, 1)
+            .await
+            .unwrap();
         provider.by_id(1).await.unwrap();
         provider.by_id_with_entry(1).await.unwrap();
         provider.recommendations(1, 1, 1).await.unwrap();

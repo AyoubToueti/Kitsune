@@ -10,7 +10,7 @@ Canvas {
     id: icon
 
     // play | pause | stop | prev | next | rewind | forward |
-    // volume | mute | gear | fullscreen | exit-fullscreen | close |
+    // volume | mute | gear | cast | fullscreen | exit-fullscreen | close |
     // copy | download | spinner | info | chevron-right | chevron-left |
     // eye-off
     property string kind: "play"
@@ -130,6 +130,24 @@ Canvas {
             ctx.lineTo(w * 0.84, h * 0.64)
             ctx.moveTo(w * 0.84, h * 0.36)
             ctx.lineTo(w * 0.58, h * 0.64)
+            ctx.stroke()
+            break
+        case "cast":
+            // A screen with signal arcs in its lower-left corner.
+            ctx.beginPath()
+            ctx.moveTo(w * 0.22, h * 0.20)
+            ctx.lineTo(w * 0.84, h * 0.20)
+            ctx.lineTo(w * 0.84, h * 0.66)
+            ctx.lineTo(w * 0.54, h * 0.66)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(w * 0.20, h * 0.78, w * 0.06, -Math.PI / 2, 0)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(w * 0.20, h * 0.78, w * 0.20, -Math.PI / 2, 0)
+            ctx.stroke()
+            ctx.beginPath()
+            ctx.arc(w * 0.20, h * 0.78, w * 0.34, -Math.PI / 2, 0)
             ctx.stroke()
             break
         case "gear":

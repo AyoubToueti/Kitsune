@@ -165,9 +165,8 @@ mod tests {
 
     #[test]
     fn finds_xt_among_other_parameters() {
-        let uri = format!(
-            "magnet:?dn=Some+Release&xt=urn:btih:{HASH}&tr=udp%3A%2F%2Ftracker.test%3A80"
-        );
+        let uri =
+            format!("magnet:?dn=Some+Release&xt=urn:btih:{HASH}&tr=udp%3A%2F%2Ftracker.test%3A80");
         assert_eq!(parse_info_hash(&uri).unwrap(), HASH);
     }
 
@@ -191,10 +190,7 @@ mod tests {
     fn rejects_a_v2_hash() {
         // urn:btmh: is BitTorrent v2 and intentionally unsupported.
         let uri = format!("magnet:?xt=urn:btmh:{HASH}");
-        assert_eq!(
-            parse_info_hash(&uri),
-            Err(MagnetError::NotABitTorrentHash)
-        );
+        assert_eq!(parse_info_hash(&uri), Err(MagnetError::NotABitTorrentHash));
     }
 
     #[test]

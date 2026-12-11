@@ -339,7 +339,12 @@ impl RamStorage {
     /// A single call may cross a piece boundary (the final piece is short,
     /// and callers slice by file, not by piece), so every read and write
     /// walks spans instead of assuming one piece.
-    fn spans(&self, file_id: usize, offset: u64, len: usize) -> Result<Vec<(u32, u64, usize, usize)>> {
+    fn spans(
+        &self,
+        file_id: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<(u32, u64, usize, usize)>> {
         let file_off = self.file_offset(file_id)?;
         let dpl = u64::from(self.lengths.default_piece_length());
         if dpl == 0 {
@@ -373,11 +378,7 @@ impl RamStorage {
 }
 
 impl TorrentStorage for RamStorage {
-    fn init(
-        &mut self,
-        _shared: &ManagedTorrentShared,
-        metadata: &TorrentMetadata,
-    ) -> Result<()> {
+    fn init(&mut self, _shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> Result<()> {
         // Nothing to open: the pool entry was registered at create() time.
         // Keep the lengths in sync in case metadata re-resolved.
         self.lengths = *metadata.lengths();
@@ -394,23 +395,24 @@ impl TorrentStorage for RamStorage {
                 // never arrived is normal -- the initial hash check reads
                 // every piece of an empty buffer, and librqbit's stream poll
                 // probes ahead of the download.
-                let was_evicted = g
-                    .torrents
-                    .get_mut(&self.torrent_key)
-                    .is_some_and(|t| {
-                        let evicted = t.ghosts.contains(&piece);
-                        if evicted {
-                            // Count EVERY miss: the reader may hit the same
-                            // dropped region repeatedly (mpv retries), and
-                            // each one is a playback-visible event.
-                            t.ghost_reads += 1;
-                        }
-                        evicted
-                    });
+                let was_evicted = g.torrents.get_mut(&self.torrent_key).is_some_and(|t| {
+                    let evicted = t.ghosts.contains(&piece);
+                    if evicted {
+                        // Count EVERY miss: the reader may hit the same
+                        // dropped region repeatedly (mpv retries), and
+                        // each one is a playback-visible event.
+                        t.ghost_reads += 1;
+                    }
+                    evicted
+                });
                 return Err(anyhow!(
                     "RAM buffer: piece {piece} of torrent {} is not resident{}",
                     self.torrent_key,
-                    if was_evicted { " (evicted)" } else { " (never downloaded)" }
+                    if was_evicted {
+                        " (evicted)"
+                    } else {
+                        " (never downloaded)"
+                    }
                 ));
             };
 
@@ -459,10 +461,7 @@ impl TorrentStorage for RamStorage {
                 }
             }
 
-            let entry = g
-                .pieces
-                .get_mut(&key)
-                .expect("piece was just inserted");
+            let entry = g.pieces.get_mut(&key).expect("piece was just inserted");
             let within_usz = within as usize;
             let end = within_usz + len;
             if end > entry.data.len() {
@@ -550,10 +549,7 @@ impl RamStorage {
         let read_grace = Duration::from_millis(self.pool.read_grace_ms.load(Ordering::Relaxed));
         while g.stored_bytes + incoming > limit {
             let now = Instant::now();
-            let candidates = g
-                .pieces
-                .iter()
-                .filter(|((_, piece), _)| *piece != avoid);
+            let candidates = g.pieces.iter().filter(|((_, piece), _)| *piece != avoid);
 
             // Tier 1: never read, and has sat unread long enough to be
             // abandoned preload rather than a live look-ahead.
@@ -570,7 +566,8 @@ impl RamStorage {
                     candidates
                         .clone()
                         .filter(|(_, e)| {
-                            e.read_at.is_some_and(|r| now.duration_since(r) > read_grace)
+                            e.read_at
+                                .is_some_and(|r| now.duration_since(r) > read_grace)
                         })
                         .min_by_key(|(_, e)| e.last_use)
                         .map(|(k, _)| *k)
@@ -787,7 +784,9 @@ mod tests {
         storage.pwrite_all(0, (PIECE as u64) - 2, &payload).unwrap();
 
         let mut head = [0u8; 2];
-        storage.pread_exact(0, (PIECE as u64) - 2, &mut head).unwrap();
+        storage
+            .pread_exact(0, (PIECE as u64) - 2, &mut head)
+            .unwrap();
         assert_eq!(&head, &payload[..2]);
 
         let mut tail = [0u8; 2];
@@ -852,7 +851,11 @@ mod tests {
         let stats = pool.stats();
         assert_eq!(stats.stored_bytes, cap, "pool should sit exactly at cap");
         assert_eq!(stats.peak_bytes, cap);
-        assert!(stats.evictions >= 7, "expected evictions, got {}", stats.evictions);
+        assert!(
+            stats.evictions >= 7,
+            "expected evictions, got {}",
+            stats.evictions
+        );
     }
 
     #[test]
@@ -898,9 +901,14 @@ mod tests {
             .unwrap();
 
         let mut probe = [0u8; 4];
-        assert!(storage.pread_exact(0, 0, &mut probe).is_err(), "oldest write evicted");
+        assert!(
+            storage.pread_exact(0, 0, &mut probe).is_err(),
+            "oldest write evicted"
+        );
         storage.pread_exact(0, PIECE as u64, &mut probe).unwrap();
-        storage.pread_exact(0, 2 * PIECE as u64, &mut probe).unwrap();
+        storage
+            .pread_exact(0, 2 * PIECE as u64, &mut probe)
+            .unwrap();
     }
 
     #[test]
@@ -931,9 +939,14 @@ mod tests {
             .unwrap();
 
         let mut probe = [0u8; 4];
-        assert!(storage.pread_exact(0, 0, &mut probe).is_err(), "stale preload evicted");
+        assert!(
+            storage.pread_exact(0, 0, &mut probe).is_err(),
+            "stale preload evicted"
+        );
         storage.pread_exact(0, PIECE as u64, &mut probe).unwrap();
-        storage.pread_exact(0, 2 * PIECE as u64, &mut probe).unwrap();
+        storage
+            .pread_exact(0, 2 * PIECE as u64, &mut probe)
+            .unwrap();
     }
 
     #[test]
@@ -997,10 +1010,17 @@ mod tests {
             .pwrite_all(0, 3 * PIECE as u64, &fill(PIECE as usize, 4))
             .unwrap();
 
-        assert!(storage.pread_exact(0, 0, &mut probe).is_err(), "stale read evicted");
+        assert!(
+            storage.pread_exact(0, 0, &mut probe).is_err(),
+            "stale read evicted"
+        );
         storage.pread_exact(0, PIECE as u64, &mut probe).unwrap();
-        storage.pread_exact(0, 2 * PIECE as u64, &mut probe).unwrap();
-        storage.pread_exact(0, 3 * PIECE as u64, &mut probe).unwrap();
+        storage
+            .pread_exact(0, 2 * PIECE as u64, &mut probe)
+            .unwrap();
+        storage
+            .pread_exact(0, 3 * PIECE as u64, &mut probe)
+            .unwrap();
     }
 
     #[test]
@@ -1011,7 +1031,9 @@ mod tests {
         // The registry entry a real torrent gets from the factory; ghost
         // accounting is per registered torrent.
         let info_hash = [3u8; 20];
-        pool.lock().by_info_hash.insert(info_hash, storage.torrent_key);
+        pool.lock()
+            .by_info_hash
+            .insert(info_hash, storage.torrent_key);
         pool.lock().torrents.insert(
             storage.torrent_key,
             TorrentEntry {
@@ -1066,9 +1088,7 @@ mod tests {
 
         // Registration happens in the factory; simulate one entry.
         let info_hash = [9u8; 20];
-        pool.lock()
-            .by_info_hash
-            .insert(info_hash, 42);
+        pool.lock().by_info_hash.insert(info_hash, 42);
         pool.lock().torrents.insert(
             42,
             TorrentEntry {
@@ -1132,7 +1152,10 @@ mod tests {
     fn ram_buffer_config_clamps_mib() {
         assert_eq!(RamBufferConfig::from_mib(0).buffer_bytes, 48 * 1024 * 1024);
         assert_eq!(RamBufferConfig::from_mib(1).buffer_bytes, 48 * 1024 * 1024);
-        assert_eq!(RamBufferConfig::from_mib(256).buffer_bytes, 256 * 1024 * 1024);
+        assert_eq!(
+            RamBufferConfig::from_mib(256).buffer_bytes,
+            256 * 1024 * 1024
+        );
         assert_eq!(
             RamBufferConfig::from_mib(99999).buffer_bytes,
             4096 * 1024 * 1024

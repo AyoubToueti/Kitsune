@@ -15,8 +15,8 @@ pub mod watch_position;
 
 pub use last_release::{LastRelease, LastReleaseStore};
 pub use state::{
-    PlayerState, PreparedStream, RamFallbackReason, StreamingDecision, StreamingRestart,
-    TorrentFile, TorrentHandle,
+    CastStream, PlayerState, PreparedStream, RamFallbackReason, StreamingDecision,
+    StreamingRestart, TorrentFile, TorrentHandle,
 };
 pub use watch_position::{WatchPosition, WatchPositionStore};
 

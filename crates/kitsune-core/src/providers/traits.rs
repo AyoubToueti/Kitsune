@@ -147,8 +147,7 @@ pub trait AnimeProvider: Send + Sync {
     async fn by_id_with_entry(
         &self,
         id: i64,
-    ) -> Result<(Option<Anime>, Option<crate::providers::anilist::ListEntry>), ProviderError>
-    {
+    ) -> Result<(Option<Anime>, Option<crate::providers::anilist::ListEntry>), ProviderError> {
         Ok((self.by_id(id).await?, None))
     }
 
@@ -267,9 +266,7 @@ pub trait AnimeProvider: Send + Sync {
     async fn home_shelves(&self) -> Result<HomeShelves, ProviderError> {
         let trending = self.trending(HOME_TRENDING_LIMIT).await?;
         let top_airing = self.list(ListFilter::TopAiring, HOME_BLOCK_LIMIT).await?;
-        let most_popular = self
-            .list(ListFilter::MostPopular, HOME_BLOCK_LIMIT)
-            .await?;
+        let most_popular = self.list(ListFilter::MostPopular, HOME_BLOCK_LIMIT).await?;
         let top_rated = self.list(ListFilter::TopRated, HOME_BLOCK_LIMIT).await?;
         let latest_completed = self
             .list(ListFilter::LatestCompleted, HOME_BLOCK_LIMIT)

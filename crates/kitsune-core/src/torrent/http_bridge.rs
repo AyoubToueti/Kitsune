@@ -14,13 +14,16 @@
 //! directly, so the HTTP surface never needs to mutate state. That keeps
 //! torrent creation off the network even though the API would allow it.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
 use librqbit::Api;
 use librqbit_dualstack_sockets::TcpListener;
+use tokio::net::TcpListener as TokioTcpListener;
 use tokio::task::JoinHandle;
 
 /// Port the stream server listens on by default.
@@ -29,9 +32,24 @@ use tokio::task::JoinHandle;
 /// the same URLs, and so the number is not a new invention to remember.
 pub const DEFAULT_STREAM_PORT: u16 = 3030;
 
+/// First port tried for the LAN/DLNA cast bridge.
+///
+/// A fixed range (rather than an ephemeral port) lets a firewall rule keep
+/// working across restarts. The UI always shows the port that was actually
+/// bound, so a fallback is visible rather than silent.
+pub const DEFAULT_CAST_PORT: u16 = 49200;
+
+/// How many consecutive ports the cast bridge tries before falling back.
+pub const CAST_PORT_RANGE: u16 = 10;
+
 /// Address the bridge binds to. Loopback only, never `0.0.0.0`.
 pub fn bind_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+/// Address the LAN/DLNA bridge binds to.
+pub fn lan_bind_addr(port: u16) -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], port))
 }
 
 /// Build the URL a player should open for one file of one torrent.
@@ -39,7 +57,103 @@ pub fn bind_addr(port: u16) -> SocketAddr {
 /// Pure so the path shape can be asserted without starting a server; the
 /// route is owned by librqbit and must match exactly.
 pub fn stream_url(port: u16, torrent_id: usize, file_idx: usize) -> String {
-    format!("http://127.0.0.1:{port}/torrents/{torrent_id}/stream/{file_idx}")
+    stream_url_for("127.0.0.1", port, torrent_id, file_idx, None)
+}
+
+/// Build a stream URL for a specific host and optional filename.
+///
+/// The filename is reduced to its basename and percent-encoded as one path
+/// segment, so extension-sensitive renderers still see `.mkv`/`.mp4`.
+pub fn stream_url_for(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    filename: Option<&str>,
+) -> String {
+    let mut url = format!("http://{host}:{port}/torrents/{torrent_id}/stream/{file_idx}");
+
+    if let Some(filename) = filename {
+        let basename = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+        if !basename.is_empty() {
+            url.push('/');
+            url.push_str(&encode_path_segment(basename));
+        }
+    }
+
+    url
+}
+
+/// Build a LAN-reachable stream URL for this machine.
+pub fn lan_stream_url(
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    filename: Option<&str>,
+) -> Result<String> {
+    let ip = super::lan::local_lan_ipv4()?;
+    Ok(stream_url_for(
+        &ip.to_string(),
+        port,
+        torrent_id,
+        file_idx,
+        filename,
+    ))
+}
+
+/// The ports a cast attempt should try, skipping the ephemeral sentinel and
+/// avoiding overflow at the top of the u16 range.
+pub fn cast_port_candidates(start: u16, count: u16) -> Vec<u16> {
+    if start == 0 {
+        return vec![0];
+    }
+
+    let mut ports = Vec::with_capacity(usize::from(count));
+    for offset in 0..count {
+        let Some(port) = start.checked_add(offset) else {
+            break;
+        };
+        ports.push(port);
+    }
+    ports
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+
+    encoded
+}
+
+/// Content type for a filename, pinned for the containers DLNA renderers see.
+pub fn mime_type_for_filename(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    match extension.as_str() {
+        "mkv" => "video/x-matroska",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ogv" | "ogg" => "video/ogg",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Options for the bridge server.
@@ -59,9 +173,28 @@ pub fn bridge_options() -> HttpApiOptions {
     }
 }
 
+/// Counters exposed by the LAN bridge so a frontend can tell whether the
+/// renderer ever reached us. This is the firewall check: no request after a
+/// cast means the renderer could not connect, not that it rejected the file.
+#[derive(Debug, Default)]
+pub struct BridgeStats {
+    stream_requests: AtomicU64,
+}
+
+impl BridgeStats {
+    pub fn stream_requests(&self) -> u64 {
+        self.stream_requests.load(Ordering::Relaxed)
+    }
+
+    pub fn note_stream_request(&self) {
+        self.stream_requests.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// A running bridge server.
 pub struct HttpBridge {
     port: u16,
+    stats: Arc<BridgeStats>,
     task: JoinHandle<()>,
 }
 
@@ -87,6 +220,7 @@ impl HttpBridge {
         let server = HttpApi::new(api, Some(bridge_options()))
             // No UPnP router: nothing outside this machine should reach it.
             .make_http_api_and_run(listener, None);
+        let stats = Arc::new(BridgeStats::default());
 
         // A failure here would otherwise vanish silently, so log it rather
         // than dropping the error.
@@ -98,8 +232,66 @@ impl HttpBridge {
 
         Ok(Self {
             port: bound_port,
+            stats,
             task,
         })
+    }
+
+    /// Bind the DLNA-aware LAN listener and start serving.
+    pub async fn start_on(api: Api, addr: SocketAddr) -> Result<Self> {
+        let listener = TokioTcpListener::bind(addr)
+            .await
+            .with_context(|| format!("failed to bind DLNA stream server on {addr}"))?;
+        let bound_port = listener
+            .local_addr()
+            .context("failed to read DLNA stream server address")?
+            .port();
+        let stats = Arc::new(BridgeStats::default());
+        let app = super::dlna_server::router(api, Arc::clone(&stats));
+
+        let task = tokio::spawn(async move {
+            if let Err(err) = axum::serve(listener, app).await {
+                tracing::error!("DLNA stream server stopped: {err:#}");
+            }
+        });
+
+        Ok(Self {
+            port: bound_port,
+            stats,
+            task,
+        })
+    }
+
+    /// Bind the DLNA-aware stream server to `0.0.0.0`.
+    pub async fn start_lan(api: Api, port: u16) -> Result<Self> {
+        Self::start_on(api, lan_bind_addr(port)).await
+    }
+
+    /// Try a fixed range of LAN ports, then fall back to an ephemeral port.
+    ///
+    /// The range is what makes a firewall rule durable. Falling back keeps
+    /// casting working when every port is occupied, and the caller exposes the
+    /// actual port so the reader can update the rule.
+    pub async fn start_lan_range(api: Api, start: u16, count: u16) -> Result<Self> {
+        let candidates = cast_port_candidates(start, count);
+        let mut last_error = None;
+
+        for port in candidates {
+            match Self::start_lan(api.clone(), port).await {
+                Ok(bridge) => return Ok(bridge),
+                Err(err) => last_error = Some(err),
+            }
+        }
+
+        tracing::warn!(
+            "cast ports {start}-{} unavailable: {}; falling back to an ephemeral port",
+            start.saturating_add(count.saturating_sub(1)),
+            last_error
+                .as_ref()
+                .map(|err| format!("{err:#}"))
+                .unwrap_or_else(|| "no candidate".to_string())
+        );
+        Self::start_lan(api, 0).await
     }
 
     /// Port the bridge is actually listening on.
@@ -107,9 +299,24 @@ impl HttpBridge {
         self.port
     }
 
+    /// Request counters for this bridge.
+    pub fn stats(&self) -> Arc<BridgeStats> {
+        Arc::clone(&self.stats)
+    }
+
     /// Convenience: the URL to open for a given torrent file.
     pub fn url_for(&self, torrent_id: usize, file_idx: usize) -> String {
         stream_url(self.port, torrent_id, file_idx)
+    }
+
+    /// Convenience: a LAN-reachable URL for a given torrent file.
+    pub fn lan_url_for(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<String> {
+        lan_stream_url(self.port, torrent_id, file_idx, filename)
     }
 
     /// Stop serving.
@@ -152,9 +359,53 @@ mod tests {
     }
 
     #[test]
+    fn stream_url_for_includes_an_encoded_filename() {
+        assert_eq!(
+            stream_url_for("192.168.1.50", 3030, 7, 3, Some("Show - 01 [1080p].mkv")),
+            "http://192.168.1.50:3030/torrents/7/stream/3/Show%20-%2001%20%5B1080p%5D.mkv"
+        );
+    }
+
+    #[test]
+    fn stream_url_for_reduces_the_filename_to_its_basename() {
+        assert_eq!(
+            stream_url_for("10.0.0.2", 8080, 1, 0, Some("../episode.mkv")),
+            "http://10.0.0.2:8080/torrents/1/stream/0/episode.mkv"
+        );
+    }
+
+    #[test]
+    fn stream_url_for_encodes_unicode_filenames() {
+        assert_eq!(
+            stream_url_for("10.0.0.2", 8080, 1, 0, Some("épisode.mkv")),
+            "http://10.0.0.2:8080/torrents/1/stream/0/%C3%A9pisode.mkv"
+        );
+    }
+
+    #[test]
+    fn mime_types_cover_common_video_containers() {
+        assert_eq!(mime_type_for_filename("a.MKV"), "video/x-matroska");
+        assert_eq!(mime_type_for_filename("a.mp4"), "video/mp4");
+        assert_eq!(mime_type_for_filename("a.m4v"), "video/mp4");
+        assert_eq!(mime_type_for_filename("a.webm"), "video/webm");
+        assert_eq!(mime_type_for_filename("a.ts"), "video/mp2t");
+        assert_eq!(
+            mime_type_for_filename("a.unknown"),
+            "application/octet-stream"
+        );
+    }
+
+    #[test]
     fn bind_addr_is_loopback_only() {
         let addr = bind_addr(3030);
         assert!(addr.ip().is_loopback(), "must not bind a public interface");
+        assert_eq!(addr.port(), 3030);
+    }
+
+    #[test]
+    fn lan_bind_addr_is_the_wildcard_address() {
+        let addr = lan_bind_addr(3030);
+        assert!(addr.ip().is_unspecified(), "the LAN bridge binds 0.0.0.0");
         assert_eq!(addr.port(), 3030);
     }
 
@@ -177,6 +428,20 @@ mod tests {
     #[test]
     fn bridge_disallows_torrent_creation() {
         assert!(!bridge_options().allow_create);
+    }
+
+    #[test]
+    fn cast_port_candidates_are_sequential() {
+        assert_eq!(cast_port_candidates(49200, 3), vec![49200, 49201, 49202]);
+    }
+
+    #[test]
+    fn cast_port_candidates_handle_zero_and_overflow() {
+        assert_eq!(cast_port_candidates(0, 10), vec![0]);
+        assert_eq!(
+            cast_port_candidates(u16::MAX - 1, 10),
+            vec![u16::MAX - 1, u16::MAX]
+        );
     }
 
     #[test]

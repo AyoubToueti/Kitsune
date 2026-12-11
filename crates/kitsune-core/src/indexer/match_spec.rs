@@ -68,11 +68,7 @@ impl EpisodeRequest {
     /// A release that states both numbers and agrees with neither is still
     /// rejected, so this widens what counts as a match without letting a
     /// genuinely different episode through.
-    pub fn anime_in_season_with_absolute(
-        episode: u32,
-        absolute_episode: u32,
-        season: u32,
-    ) -> Self {
+    pub fn anime_in_season_with_absolute(episode: u32, absolute_episode: u32, season: u32) -> Self {
         Self {
             episode,
             absolute_episode: Some(absolute_episode),
@@ -246,7 +242,10 @@ mod tests {
         // same episode number.
         let release = release_named("[G] Show S02E05 [1080p]");
         let request = EpisodeRequest::anime_in_season(5, 1);
-        assert_eq!(matches(&release, &request), Err(MatchRejection::WrongSeason));
+        assert_eq!(
+            matches(&release, &request),
+            Err(MatchRejection::WrongSeason)
+        );
     }
 
     #[test]
@@ -274,7 +273,10 @@ mod tests {
         // different episode through.
         let release = release_named("[G] Show - 14 [1080p]");
         let request = EpisodeRequest::anime_in_season_with_absolute(1, 13, 2);
-        assert_eq!(matches(&release, &request), Err(MatchRejection::WrongEpisode));
+        assert_eq!(
+            matches(&release, &request),
+            Err(MatchRejection::WrongEpisode)
+        );
     }
 
     #[test]
@@ -303,7 +305,10 @@ mod tests {
             absolute_episode: Some(5),
             season: Some(4),
         };
-        assert_eq!(matches(&release, &request), Err(MatchRejection::WrongSeason));
+        assert_eq!(
+            matches(&release, &request),
+            Err(MatchRejection::WrongSeason)
+        );
     }
 
     #[test]

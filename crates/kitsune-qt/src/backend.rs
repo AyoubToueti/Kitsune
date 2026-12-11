@@ -262,6 +262,75 @@ pub mod qobject {
         #[cxx_name = "releaseTorrent"]
         fn release_torrent(self: Pin<&mut Self>, torrent_id: i64);
 
+        /// Search the LAN for DLNA media renderers.
+        ///
+        /// Emits `castDevicesReady` with a JSON array of
+        /// `{ name, udn, deviceType, location }`, or `castDiscoveryFailed`.
+        #[qinvokable]
+        #[cxx_name = "discoverCastDevices"]
+        fn discover_cast_devices(self: Pin<&mut Self>);
+
+        /// Firewall and discovery help for the configured cast port range.
+        ///
+        /// Emits `castHelpReady` with `{ lanIp, interface, portStart,
+        /// portEnd, help }`. Does not start the bridge, so it is safe to call
+        /// before any device has been found or any cast has started.
+        #[qinvokable]
+        #[cxx_name = "getCastHelp"]
+        fn get_cast_help(self: Pin<&mut Self>);
+
+        /// Cast one file of a torrent to a renderer at `location`.
+        ///
+        /// `request_json` carries `{ location, torrentId, fileIdx, title,
+        /// filename, durationSecs, sizeBytes, startPositionSecs }`. The
+        /// duration and size populate the DIDL metadata that some renderers
+        /// (BubbleUPnP) use instead of probing the stream. `startPositionSecs`
+        /// is applied with a Seek after Play so the TV continues where the
+        /// local player stopped.
+        #[qinvokable]
+        #[cxx_name = "startCast"]
+        fn start_cast(self: Pin<&mut Self>, request_json: QString);
+
+        /// Stop the active cast, querying the renderer's position first so
+        /// QML can resume libmpv at the same timestamp.
+        #[qinvokable]
+        #[cxx_name = "stopCast"]
+        fn stop_cast(self: Pin<&mut Self>);
+
+        /// Resume playback on the active renderer.
+        #[qinvokable]
+        #[cxx_name = "castPlay"]
+        fn cast_play(self: Pin<&mut Self>);
+
+        /// Pause playback on the active renderer.
+        #[qinvokable]
+        #[cxx_name = "castPause"]
+        fn cast_pause(self: Pin<&mut Self>);
+
+        /// Seek the active renderer to an absolute position in seconds.
+        #[qinvokable]
+        #[cxx_name = "castSeek"]
+        fn cast_seek(self: Pin<&mut Self>, position_secs: f64);
+
+        /// Set the active renderer's master volume (0..100).
+        #[qinvokable]
+        #[cxx_name = "castSetVolume"]
+        fn cast_set_volume(self: Pin<&mut Self>, volume: i32);
+
+        /// Mute or unmute the active renderer.
+        #[qinvokable]
+        #[cxx_name = "castSetMuted"]
+        fn cast_set_muted(self: Pin<&mut Self>, muted: bool);
+
+        /// Ask for one renderer status snapshot.
+        ///
+        /// Emits `castStatusReady` with `{ positionSecs, durationSecs,
+        /// paused, state, lastKnownPositionSecs }`. QML polls this every
+        /// second while the casting overlay is visible.
+        #[qinvokable]
+        #[cxx_name = "getCastStatus"]
+        fn get_cast_status(self: Pin<&mut Self>);
+
         /// Probe a set of releases for swarm health.
         ///
         /// `releases_json` is a JSON `Release[]`, the exact list a search just
@@ -910,6 +979,66 @@ pub mod qobject {
         #[cxx_name = "streamUrlFailed"]
         fn stream_url_failed(self: Pin<&mut Self>, message: QString);
 
+        /// Renderers found on the LAN, as a JSON array.
+        #[qsignal]
+        #[cxx_name = "castDevicesReady"]
+        fn cast_devices_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Renderer discovery failed (no network, no usable LAN address, ...).
+        #[qsignal]
+        #[cxx_name = "castDiscoveryFailed"]
+        fn cast_discovery_failed(self: Pin<&mut Self>, message: QString);
+
+        /// Pre-cast firewall and discovery help as JSON.
+        #[qsignal]
+        #[cxx_name = "castHelpReady"]
+        fn cast_help_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Casting started. `name` is the renderer's friendly name.
+        #[qsignal]
+        #[cxx_name = "castStarted"]
+        fn cast_started(self: Pin<&mut Self>, name: QString);
+
+        /// The cast bridge is listening. `json` carries
+        /// `{ lanIp, interface, port, testUrl, help }` so the UI can show the
+        /// exact address and firewall instructions.
+        #[qsignal]
+        #[cxx_name = "castNetworkReady"]
+        fn cast_network_ready(self: Pin<&mut Self>, json: QString);
+
+        /// The renderer fetched the stream, so the firewall is not blocking it.
+        #[qsignal]
+        #[cxx_name = "castReachable"]
+        fn cast_reachable(self: Pin<&mut Self>);
+
+        /// The renderer has not reached the bridge yet. `json` carries the same
+        /// network/firewall information as `castNetworkReady`.
+        #[qsignal]
+        #[cxx_name = "castUnreachable"]
+        fn cast_unreachable(self: Pin<&mut Self>, json: QString);
+
+        /// One serialized snapshot of the renderer's transport and position.
+        #[qsignal]
+        #[cxx_name = "castStatusReady"]
+        fn cast_status_ready(self: Pin<&mut Self>, json: QString);
+
+        /// A play/pause/seek action failed, or the initial seek was rejected.
+        #[qsignal]
+        #[cxx_name = "castControlFailed"]
+        fn cast_control_failed(self: Pin<&mut Self>, message: QString);
+
+        /// Casting could not start or stop.
+        #[qsignal]
+        #[cxx_name = "castFailed"]
+        fn cast_failed(self: Pin<&mut Self>, message: QString);
+
+        /// The active cast was stopped. `position_secs` is the renderer's last
+        /// reported position, or the last cached/seeked position when the
+        /// renderer resets its clock during Stop.
+        #[qsignal]
+        #[cxx_name = "castStopped"]
+        fn cast_stopped(self: Pin<&mut Self>, position_secs: f64);
+
         /// The play fell back to RAM because the disk was too full.
         ///
         /// Emitted just before `streamUrlReady`, so the watch modal can show a
@@ -1036,7 +1165,7 @@ pub mod qobject {
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use cxx_qt::{CxxQtType, Threading};
@@ -1044,6 +1173,7 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
+use kitsune_core::cast::{CastManager, CastSession, MediaDetails};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -1062,6 +1192,7 @@ use kitsune_core::providers::{
     AniListProvider, AnimeProvider, CachedProvider, FailoverProvider, KitsuProvider,
 };
 use kitsune_core::settings::{MetadataSource, Settings, SettingsStore};
+use kitsune_core::torrent::mime_type_for_filename;
 use kitsune_core::types::{
     BrowseQuery, EpisodeInfo, ListFilter, ListStatus, ProviderId, RecommendationRating, Release,
     ReleasePreference, Title,
@@ -1069,6 +1200,63 @@ use kitsune_core::types::{
 
 /// The default page size, mirroring `commands::DEFAULT_LIMIT` in the Tauri app.
 const DEFAULT_LIMIT: u32 = 20;
+
+/// A renderer we have started, remembered so transport commands and
+/// `stopCast` can reach it again without resolving the description URL.
+#[derive(Clone)]
+struct ActiveCast {
+    location: String,
+    name: String,
+    session: Arc<CastSession>,
+}
+
+fn active_cast_session(
+    slot: &Arc<std::sync::Mutex<Option<ActiveCast>>>,
+) -> Option<Arc<CastSession>> {
+    slot.lock()
+        .ok()
+        .and_then(|active| active.as_ref().map(|cast| Arc::clone(&cast.session)))
+}
+
+/// One snapshot of the renderer state QML's HUD needs.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CastStatusJson {
+    position_secs: f64,
+    duration_secs: f64,
+    paused: bool,
+    state: String,
+    last_known_position_secs: f64,
+}
+
+/// One row of the JSON handed to QML after discovery.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CastDeviceJson {
+    name: String,
+    udn: String,
+    device_type: String,
+    location: String,
+}
+
+/// A cast request from QML.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CastRequest {
+    location: String,
+    torrent_id: i64,
+    file_idx: i64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    duration_secs: i64,
+    #[serde(default)]
+    size_bytes: i64,
+    #[serde(default)]
+    start_position_secs: i64,
+}
 
 /// The Rust half of `Backend`.
 ///
@@ -1106,6 +1294,15 @@ pub struct BackendRust {
     /// the first playback. Shares the settings store so the reader's download
     /// directory and player preferences are honoured.
     player: Arc<PlayerState>,
+    /// The renderer currently receiving a cast, if any.
+    ///
+    /// Shared behind a mutex because discovery/start/stop run on tokio workers
+    /// while the Qt thread may ask for the active state at any moment.
+    active_cast: Arc<std::sync::Mutex<Option<ActiveCast>>>,
+    /// Bumped by every start/stop so an in-flight start can tell it was
+    /// superseded (the popup closed, another device was picked) and stop the
+    /// renderer it just started instead of reviving a stale cast.
+    cast_epoch: Arc<AtomicU64>,
     /// The work the reader most recently opened, for the Continue Watching
     /// sort and the resume disc.
     last_played: Arc<LastPlayedStore>,
@@ -1239,6 +1436,8 @@ impl Default for BackendRust {
             kitsu,
             tokens,
             player: Arc::new(PlayerState::with_settings(settings.clone())),
+            active_cast: Arc::new(std::sync::Mutex::new(None)),
+            cast_epoch: Arc::new(AtomicU64::new(0)),
             settings,
             indexers: Arc::new(IndexerRegistry::new()),
             releases: Arc::new(ReleaseCache::new()),
@@ -2429,7 +2628,11 @@ impl qobject::Backend {
                     }
                     let json = payload.to_string();
                     let _ = qt_thread.queue(move |qobject| {
-                        qobject.episodes_ready(id, QString::from(namespace_str), QString::from(&json))
+                        qobject.episodes_ready(
+                            id,
+                            QString::from(namespace_str),
+                            QString::from(&json),
+                        )
                     });
                 }
                 Err(err) => {
@@ -2851,6 +3054,451 @@ impl qobject::Backend {
             if let Err(err) = player.release_torrent(id).await {
                 tracing::warn!("failed to release torrent {id}: {err:#}");
             }
+        });
+    }
+
+    fn discover_cast_devices(self: Pin<&mut Self>) {
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+
+        runtime.spawn(async move {
+            match CastManager::new()
+                .discover_devices(std::time::Duration::from_secs(5))
+                .await
+            {
+                Ok(devices) => {
+                    let rows: Vec<CastDeviceJson> = devices
+                        .into_iter()
+                        .map(|device| CastDeviceJson {
+                            name: device.friendly_name,
+                            udn: device.udn,
+                            device_type: device.device_type,
+                            location: device.location,
+                        })
+                        .collect();
+                    let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_devices_ready(QString::from(&json)));
+                }
+                Err(err) => {
+                    tracing::warn!("cast discovery failed: {err:#}");
+                    let message = err.to_string();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.cast_discovery_failed(QString::from(&message))
+                    });
+                }
+            }
+        });
+    }
+
+    fn get_cast_help(self: Pin<&mut Self>) {
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let start_port = self.rust().settings.read().cast_port();
+
+        runtime.spawn(async move {
+            let (interface, lan_ip) = match kitsune_core::torrent::local_lan_interface() {
+                Ok((interface, ip)) => (interface, Some(ip)),
+                Err(err) => {
+                    tracing::warn!("cast help: no LAN interface: {err:#}");
+                    (None, None)
+                }
+            };
+            let info = kitsune_core::cast::cast_help_info(
+                start_port,
+                kitsune_core::torrent::CAST_PORT_RANGE,
+                lan_ip,
+                interface,
+            );
+            let json = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
+            let _ = qt_thread.queue(move |qobject| qobject.cast_help_ready(QString::from(&json)));
+        });
+    }
+
+    fn start_cast(self: Pin<&mut Self>, request_json: QString) {
+        let request: CastRequest = match serde_json::from_str(&request_json.to_string()) {
+            Ok(request) => request,
+            Err(err) => {
+                self.cast_failed(QString::from(&format!("Invalid cast request: {err}")));
+                return;
+            }
+        };
+
+        let CastRequest {
+            location,
+            torrent_id,
+            file_idx,
+            title,
+            filename,
+            duration_secs,
+            size_bytes,
+            start_position_secs,
+        } = request;
+        let mut title = title;
+        let mut filename = filename;
+
+        if location.trim().is_empty() || torrent_id < 0 || file_idx < 0 {
+            self.cast_failed(QString::from(
+                "Casting needs a renderer and a torrent that is already playing",
+            ));
+            return;
+        }
+
+        if title.trim().is_empty() {
+            title = filename.clone();
+        }
+        if filename.trim().is_empty() {
+            filename = title.clone();
+        }
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let player = Arc::clone(&self.rust().player);
+        let active_cast = Arc::clone(&self.rust().active_cast);
+        let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+
+        runtime.spawn(async move {
+            let result: std::result::Result<
+                (
+                    String,
+                    kitsune_core::player::CastStream,
+                    kitsune_core::cast::CastSession,
+                    u64,
+                    Option<String>,
+                ),
+                String,
+            > = async {
+                let stream = player
+                    .cast_stream(
+                        torrent_id as usize,
+                        file_idx as usize,
+                        Some(filename.as_str()),
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                // Record the counter before the renderer is told the URL. The
+                // bridge is reused for the whole session, so stale requests
+                // from a previous cast must not count as reachability.
+                let requests_before_cast = stream.stats.stream_requests();
+
+                let manager = CastManager::new();
+                let device = manager
+                    .device_from_location(&location)
+                    .await
+                    .map_err(|err| err.to_string())?;
+
+                let details = MediaDetails {
+                    duration_secs: (duration_secs > 0).then_some(duration_secs as u64),
+                    size_bytes: (size_bytes > 0).then_some(size_bytes as u64),
+                    bitrate_bps: None,
+                };
+                let session = manager
+                    .cast_url(
+                        &device,
+                        &stream.url,
+                        &title,
+                        mime_type_for_filename(&filename),
+                        &details,
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+
+                let mut start_warning = None;
+                if start_position_secs > 0 {
+                    if let Err(err) = session.seek_when_ready(start_position_secs as u64).await {
+                        tracing::warn!(
+                            "cast started but could not seek to {start_position_secs}s: {err:#}"
+                        );
+                        start_warning = Some(format!("The TV rejected the start position: {err}"));
+                    }
+                }
+
+                let name = session.device().friendly_name.clone();
+                Ok((name, stream, session, requests_before_cast, start_warning))
+            }
+            .await;
+
+            match result {
+                Ok((name, stream, session, requests_before_cast, start_warning))
+                    if cast_epoch.load(Ordering::SeqCst) == token =>
+                {
+                    let session = Arc::new(session);
+                    if let Ok(mut slot) = active_cast.lock() {
+                        *slot = Some(ActiveCast {
+                            location,
+                            name: name.clone(),
+                            session: Arc::clone(&session),
+                        });
+                    }
+
+                    let network_json = serde_json::to_string(&stream.network_info())
+                        .unwrap_or_else(|_| "{}".to_string());
+                    tracing::info!("cast started on {name}");
+                    let started_name = name.clone();
+                    let started_json = network_json.clone();
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_started(QString::from(&started_name)));
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.cast_network_ready(QString::from(&started_json))
+                    });
+                    if let Some(warning) = start_warning {
+                        let _ = qt_thread.queue(move |qobject| {
+                            qobject.cast_control_failed(QString::from(&warning))
+                        });
+                    }
+
+                    // Watch the bridge's request counter instead of trying to
+                    // inspect the OS firewall: the renderer's first fetch is
+                    // the only proof that matters, and it works the same on
+                    // every platform. Warn once if nothing arrives, then keep
+                    // watching so the reader can fix the rule and recover
+                    // without restarting the cast.
+                    let monitor_thread = qt_thread.clone();
+                    let monitor_epoch = Arc::clone(&cast_epoch);
+                    let stats = Arc::clone(&stream.stats);
+                    tokio::spawn(async move {
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+                        let mut warned = false;
+                        loop {
+                            if monitor_epoch.load(Ordering::SeqCst) != token {
+                                break;
+                            }
+                            if stats.stream_requests() > requests_before_cast {
+                                let _ = monitor_thread.queue(|qobject| qobject.cast_reachable());
+                                break;
+                            }
+                            if !warned && tokio::time::Instant::now() >= deadline {
+                                warned = true;
+                                let help = network_json.clone();
+                                let _ = monitor_thread.queue(move |qobject| {
+                                    qobject.cast_unreachable(QString::from(&help))
+                                });
+                            }
+                            let wait = if warned {
+                                std::time::Duration::from_secs(2)
+                            } else {
+                                std::time::Duration::from_millis(500)
+                            };
+                            tokio::time::sleep(wait).await;
+                        }
+                    });
+                }
+                Ok((name, _stream, session, _requests_before_cast, _warning)) => {
+                    tracing::info!("cast start superseded before it finished: {name}");
+                    if let Err(err) = session.stop().await {
+                        tracing::warn!("failed to stop superseded cast: {err:#}");
+                    }
+                }
+                Err(message) => {
+                    tracing::warn!("cast start failed: {message}");
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_failed(QString::from(&message)));
+                }
+            }
+        });
+    }
+
+    fn stop_cast(self: Pin<&mut Self>) {
+        let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let active = self
+            .rust()
+            .active_cast
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        let Some(active) = active else {
+            self.cast_stopped(-1.0);
+            return;
+        };
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let active_cast = Arc::clone(&self.rust().active_cast);
+        let location = active.location.clone();
+        let name = active.name.clone();
+        let session = Arc::clone(&active.session);
+
+        runtime.spawn(async move {
+            // The core reads the renderer clock and sends Stop in one
+            // serialized action, falling back to the last polled/seeked
+            // position if the renderer resets RelTime to zero on Stop.
+            let result = session.stop_and_report().await;
+
+            match result {
+                Ok(position_secs) => {
+                    let position = position_secs as f64;
+                    let still_current = cast_epoch.load(Ordering::SeqCst) == token;
+                    if still_current {
+                        if let Ok(mut slot) = active_cast.lock() {
+                            let matches = slot
+                                .as_ref()
+                                .map(|cast| cast.location == location)
+                                .unwrap_or(false);
+                            if matches {
+                                *slot = None;
+                            }
+                        }
+                        tracing::info!("cast stopped on {name} at {position}s");
+                        let _ = qt_thread.queue(move |qobject| qobject.cast_stopped(position));
+                    }
+                }
+                Err(err) => {
+                    if cast_epoch.load(Ordering::SeqCst) == token {
+                        let message = err.to_string();
+                        tracing::warn!("cast stop failed: {message}");
+                        let _ = qt_thread
+                            .queue(move |qobject| qobject.cast_failed(QString::from(&message)));
+                    }
+                }
+            }
+        });
+    }
+
+    fn cast_play(self: Pin<&mut Self>) {
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let name = session.device().friendly_name.clone();
+        runtime.spawn(async move {
+            tracing::info!("cast play on {name}");
+            if let Err(err) = session.play().await {
+                let message = format!("Play failed on {name}: {err}");
+                tracing::warn!("{message}");
+                let _ = qt_thread
+                    .queue(move |qobject| qobject.cast_control_failed(QString::from(&message)));
+            } else {
+                tracing::info!("cast play accepted on {name}");
+            }
+        });
+    }
+
+    fn cast_pause(self: Pin<&mut Self>) {
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let name = session.device().friendly_name.clone();
+        runtime.spawn(async move {
+            tracing::info!("cast pause on {name}");
+            if let Err(err) = session.pause().await {
+                let message = format!("Pause failed on {name}: {err}");
+                tracing::warn!("{message}");
+                let _ = qt_thread
+                    .queue(move |qobject| qobject.cast_control_failed(QString::from(&message)));
+            } else {
+                tracing::info!("cast pause accepted on {name}");
+            }
+        });
+    }
+
+    fn cast_seek(self: Pin<&mut Self>, position_secs: f64) {
+        if !position_secs.is_finite() || position_secs < 0.0 {
+            return;
+        }
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let name = session.device().friendly_name.clone();
+        let target = position_secs.round() as u64;
+        runtime.spawn(async move {
+            tracing::info!("cast seek to {target}s on {name}");
+            if let Err(err) = session.seek_when_ready(target).await {
+                let message = format!("Seek to {target}s failed on {name}: {err}");
+                tracing::warn!("{message}");
+                let _ = qt_thread
+                    .queue(move |qobject| qobject.cast_control_failed(QString::from(&message)));
+            } else {
+                tracing::info!("cast seek to {target}s accepted on {name}");
+            }
+        });
+    }
+
+    fn cast_set_volume(self: Pin<&mut Self>, volume: i32) {
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let volume = volume.clamp(0, 100) as u8;
+        runtime.spawn(async move {
+            if let Err(err) = session.set_volume(volume).await {
+                let message = err.to_string();
+                let _ = qt_thread
+                    .queue(move |qobject| qobject.cast_control_failed(QString::from(&message)));
+            }
+        });
+    }
+
+    fn cast_set_muted(self: Pin<&mut Self>, muted: bool) {
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        runtime.spawn(async move {
+            if let Err(err) = session.set_mute(muted).await {
+                let message = err.to_string();
+                let _ = qt_thread
+                    .queue(move |qobject| qobject.cast_control_failed(QString::from(&message)));
+            }
+        });
+    }
+
+    fn get_cast_status(self: Pin<&mut Self>) {
+        let Some(session) = active_cast_session(&self.rust().active_cast) else {
+            return;
+        };
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        runtime.spawn(async move {
+            let snapshot = session.snapshot().await;
+            let position_secs = snapshot
+                .position_secs
+                .map(|secs| secs as f64)
+                .unwrap_or(-1.0);
+            let duration_secs = snapshot
+                .duration_secs
+                .filter(|secs| *secs > 0)
+                .map(|secs| secs as f64)
+                .unwrap_or_else(|| {
+                    let cached = session.last_known_duration_secs();
+                    if cached > 0 {
+                        cached as f64
+                    } else {
+                        -1.0
+                    }
+                });
+            let state = snapshot.state;
+            let paused = if state.is_empty() {
+                session.is_paused()
+            } else {
+                state.contains("PAUSED")
+            };
+            let status = CastStatusJson {
+                position_secs,
+                duration_secs,
+                paused,
+                state,
+                last_known_position_secs: snapshot.last_known_position_secs as f64,
+            };
+            tracing::debug!(
+                "cast status: state={} pos={} dur={} last={}",
+                status.state,
+                status.position_secs,
+                status.duration_secs,
+                status.last_known_position_secs,
+            );
+            let json = serde_json::to_string(&status).unwrap_or_else(|_| "{}".to_string());
+            let _ = qt_thread.queue(move |qobject| qobject.cast_status_ready(QString::from(&json)));
         });
     }
 
@@ -4369,9 +5017,7 @@ impl qobject::Backend {
             .find(|record| record.id == record_id)
             .map(|record| record.file_idx)
             .unwrap_or_default();
-        tracing::info!(
-            "download {record_id} (file {file_idx}): file priority set to {priority:?}"
-        );
+        tracing::info!("download {record_id} (file {file_idx}): file priority set to {priority:?}");
 
         let records = group_records(&store.read_all(), &group_key);
         let runtime = Arc::clone(&self.rust().runtime);
@@ -5324,18 +5970,16 @@ impl qobject::Backend {
             let _ = qt_thread.queue(move |qobject| match result {
                 Ok(outcome) => {
                     let (applied, message) = match outcome {
-                        StreamingRestart::Applied => (
-                            true,
-                            "Streaming mode applied. The next play uses it.",
-                        ),
+                        StreamingRestart::Applied => {
+                            (true, "Streaming mode applied. The next play uses it.")
+                        }
                         StreamingRestart::Busy => (
                             false,
                             "Something is playing. The new mode takes effect on the next launch.",
                         ),
-                        StreamingRestart::NothingToDo => (
-                            true,
-                            "Streaming mode will apply to the next play.",
-                        ),
+                        StreamingRestart::NothingToDo => {
+                            (true, "Streaming mode will apply to the next play.")
+                        }
                     };
                     qobject.streaming_mode_applied(applied, QString::from(message));
                 }
@@ -5478,10 +6122,7 @@ impl qobject::Backend {
             let local = self.rust().downloads.as_ref().and_then(|store| {
                 local_episode_file(&store.read_all(), anime_id, &provider, episode)
             });
-            let remembered = self
-                .rust()
-                .last_releases
-                .read(&provider, anime_id, episode);
+            let remembered = self.rust().last_releases.read(&provider, anime_id, episode);
             resolve_resume(local, remembered.as_ref())
         };
 

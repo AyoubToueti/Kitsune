@@ -105,7 +105,7 @@ where
 #[cfg(unix)]
 mod backend {
     use super::deliver;
-    use zbus::{Connection, interface};
+    use zbus::{interface, Connection};
 
     /// The well-known bus name. Only one process can own it at a time, which is
     /// exactly the "am I the first instance" question.

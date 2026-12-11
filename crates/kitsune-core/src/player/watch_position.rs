@@ -155,8 +155,8 @@ impl WatchPositionStore {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
 
-        let json = serde_json::to_string_pretty(stored)
-            .context("failed to encode watch positions")?;
+        let json =
+            serde_json::to_string_pretty(stored).context("failed to encode watch positions")?;
 
         let temp = self.path.with_extension("json.tmp");
         std::fs::write(&temp, json)

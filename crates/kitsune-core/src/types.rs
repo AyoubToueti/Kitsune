@@ -954,7 +954,7 @@ mod tests {
         Anime {
             id: 21,
             provider: ProviderId::AniList,
-                id_mal: Some(21),
+            id_mal: Some(21),
             title: Title {
                 romaji: Some("One Piece".into()),
                 english: Some("One Piece".into()),

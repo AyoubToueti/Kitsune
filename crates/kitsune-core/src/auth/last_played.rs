@@ -111,12 +111,7 @@ impl LastPlayedStore {
     ///
     /// `provider` is the id's namespace, stored alongside it so a resume asks
     /// the source that issued the id rather than assuming AniList.
-    pub fn write(
-        &self,
-        anime_id: i64,
-        provider: Option<&str>,
-        episode: Option<u32>,
-    ) -> Result<()> {
+    pub fn write(&self, anime_id: i64, provider: Option<&str>, episode: Option<u32>) -> Result<()> {
         self.write_bytes(&Stored {
             anime_id: Some(anime_id),
             provider: provider.map(str::to_string),
@@ -132,8 +127,9 @@ impl LastPlayedStore {
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err)
-                .with_context(|| format!("failed to remove {}", self.path.display())),
+            Err(err) => {
+                Err(err).with_context(|| format!("failed to remove {}", self.path.display()))
+            }
         }
     }
 
@@ -151,8 +147,7 @@ impl LastPlayedStore {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("failed to create {}", dir.display()))?;
 
-        let json =
-            serde_json::to_string_pretty(stored).context("failed to encode last-played")?;
+        let json = serde_json::to_string_pretty(stored).context("failed to encode last-played")?;
 
         let temp = self.path.with_extension("json.tmp");
         std::fs::write(&temp, json)
@@ -234,7 +229,9 @@ mod tests {
     fn writing_creates_missing_directories() {
         let (_dir, store) = store();
 
-        store.write(21, Some("anilist"), Some(1)).expect("write should create parents");
+        store
+            .write(21, Some("anilist"), Some(1))
+            .expect("write should create parents");
 
         assert!(store.path().exists());
     }

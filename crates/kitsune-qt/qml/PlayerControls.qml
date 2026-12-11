@@ -31,6 +31,45 @@ Item {
     property int fileIdx: -1
     property var files: []
 
+    // Casting state. The backend owns the actual renderer session; these
+    // properties only mirror it for the popup and the cast button.
+    property bool castActive: false
+    property bool castDiscovering: false
+    property bool castBusy: false
+    property string castDeviceName: ""
+    property string castPendingName: ""
+    property string castError: ""
+    property string castWarning: ""
+    property bool castReachable: false
+    property string castLanIp: ""
+    property int castPort: 0
+    property string castTestUrl: ""
+    property string castHelpSummary: ""
+    property var castHelpCommands: []
+    property string castManualLocation: ""
+    property var castDevices: []
+    // Live renderer state, refreshed by `getCastStatus()` while a cast is up.
+    // These keep the HUD and the overlay reading from one source of truth.
+    property bool castConnecting: false
+    property real castPosition: 0
+    property real castDuration: 0
+    property bool castPaused: false
+    property int castVolume: 100
+    property bool castMuted: false
+    property bool castVolumeSupported: true
+    property bool castStatusPending: false
+    property real castDisplayPosition: 0
+    property real castClockAnchor: 0
+    property double castClockStartedAt: 0
+    property double castStatusGuardUntil: 0
+    // The local position saved when the cast began, used if the TV never
+    // reports a clock. `castResumeOnStop` distinguishes "Stop Casting" from
+    // teardown: navigation must not resurrect a local player it just closed.
+    property real castStartPosition: 0
+    property real castLastPosition: 0
+    property bool castResumeOnStop: false
+    property bool castLocalStopped: false
+
     signal openSettings()
     signal toggleFullscreen()
     signal triggerOSD(string icon, string label)
@@ -48,7 +87,381 @@ Item {
     readonly property bool hovered: barHover.hovered
     HoverHandler { id: barHover }
 
+    Timer {
+        id: castPoll
+        interval: 1000
+        repeat: true
+        running: bar.castActive
+        triggeredOnStart: true
+        onTriggered: {
+            if (bar.backend !== null && !bar.castStatusPending) {
+                bar.castStatusPending = true
+                bar.backend.getCastStatus()
+            }
+        }
+    }
+
+    Timer {
+        id: castClock
+        interval: 250
+        repeat: true
+        running: bar.castActive
+        triggeredOnStart: true
+        onTriggered: bar.tickCastClock()
+    }
+
+    Timer {
+        id: castErrorClear
+        interval: 8000
+        repeat: false
+        onTriggered: if (bar.castActive || bar.castConnecting) bar.castError = ""
+    }
+
+    Popup {
+        id: castPopup
+        readonly property real btnLeftInBar: castButton.mapToItem(bar, 0, 0).x
+        y: -height - 10
+        x: Math.min(0, (bar.width - 8) - btnLeftInBar - width)
+        width: 340
+        height: Math.min(castColumn.implicitHeight + 24, 560)
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        background: Rectangle {
+            radius: 12
+            color: Theme.surfaceRaised
+            border.width: 1
+            border.color: Theme.borderSubtle
+        }
+        padding: 12
+
+        contentItem: Flickable {
+            id: castFlick
+            width: 316
+            contentWidth: width
+            contentHeight: castColumn.implicitHeight
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+        Column {
+            id: castColumn
+            width: parent.width
+            spacing: 8
+
+            Text {
+                text: "Cast"
+                color: Theme.ink
+                font.pixelSize: 12
+                font.bold: true
+            }
+
+            Rectangle {
+                visible: bar.castActive
+                width: castColumn.width
+                height: 58
+                radius: 8
+                color: Theme.surfaceSunken
+
+                Column {
+                    anchors.left: parent.left
+                    anchors.leftMargin: 10
+                    anchors.right: castStopText.left
+                    anchors.rightMargin: 8
+                    anchors.verticalCenter: parent.verticalCenter
+                    Text {
+                        width: parent.width
+                        text: bar.castDeviceName
+                        color: Theme.ink
+                        font.pixelSize: 12
+                        font.bold: true
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        width: parent.width
+                        text: bar.castReachable
+                              ? "Renderer connected"
+                              : (bar.castWarning.length > 0
+                                 ? "Waiting for the renderer (firewall?)"
+                                 : "Waiting for the renderer...")
+                        color: bar.castReachable
+                               ? Theme.accent
+                               : (bar.castWarning.length > 0 ? Theme.danger : Theme.inkMuted)
+                        font.pixelSize: 10
+                        elide: Text.ElideRight
+                    }
+                }
+
+                Text {
+                    id: castStopText
+                    anchors.right: parent.right
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "Stop"
+                    color: castStopMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                    font.pixelSize: 11
+                    font.bold: true
+
+                    MouseArea {
+                        id: castStopMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        enabled: !bar.castBusy
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.stopCast()
+                    }
+                }
+            }
+
+            Text {
+                visible: bar.castError.length > 0
+                width: castColumn.width
+                text: bar.castError
+                color: Theme.danger
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+
+            Text {
+                visible: bar.castWarning.length > 0
+                width: castColumn.width
+                text: bar.castWarning
+                color: Theme.danger
+                font.pixelSize: 10
+                wrapMode: Text.WordWrap
+            }
+
+            Text {
+                visible: bar.castWarning.length > 0 && bar.castHelpCommands.length > 0
+                text: "Firewall help"
+                color: castHelpMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                font.pixelSize: 10
+                font.bold: true
+
+                MouseArea {
+                    id: castHelpMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: bar.openCastHelpWithNetwork()
+                }
+            }
+
+            Column {
+                visible: bar.castActive && bar.castWarning.length > 0
+                         && bar.castTestUrl.length > 0
+                width: castColumn.width
+                spacing: 3
+
+                Text {
+                    text: "Bridge: " + bar.castLanIp + ":" + bar.castPort
+                    color: Theme.inkMuted
+                    font.pixelSize: 10
+                }
+                TextEdit {
+                    width: castColumn.width
+                    text: bar.castTestUrl
+                    readOnly: true
+                    selectByMouse: true
+                    wrapMode: TextEdit.WrapAnywhere
+                    color: Theme.ink
+                    font.pixelSize: 9
+                    font.family: "monospace"
+                    height: contentHeight
+                }
+                Text {
+                    text: "Open this URL from the renderer's network to test the firewall."
+                    color: Theme.inkFaint
+                    font.pixelSize: 9
+                    wrapMode: Text.WordWrap
+                    width: parent.width
+                }
+            }
+
+            Text {
+                visible: bar.castDiscovering
+                text: "Searching for renderers..."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+            }
+
+            Text {
+                visible: bar.castBusy && !bar.castDiscovering
+                text: bar.castActive ? "Stopping..." : "Connecting..."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+            }
+
+            Text {
+                visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
+                         && bar.castDevices.length === 0 && bar.castError.length === 0
+                width: castColumn.width
+                text: "No DLNA renderers found. Keep the renderer open on the same network and refresh."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+
+            Column {
+                id: castDeviceColumn
+                visible: !bar.castActive
+                width: castColumn.width
+                spacing: 2
+
+                Repeater {
+                    model: bar.castDevices
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: castDeviceColumn.width
+                        height: 38
+                        radius: 6
+                        color: castRowMouse.containsMouse ? Theme.glassFillHover : "transparent"
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 8
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.name
+                            color: Theme.ink
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: castRowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: !bar.castBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.startCast(modelData.location,
+                                                     modelData.name || "")
+                        }
+                    }
+                }
+            }
+
+            Column {
+                visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
+                width: castColumn.width
+                spacing: 5
+
+                Text {
+                    text: "OR CONNECT BY URL"
+                    color: Theme.inkFaint
+                    font.pixelSize: 9
+                    font.bold: true
+                    font.letterSpacing: 1.0
+                }
+                Row {
+                    width: parent.width
+                    spacing: 6
+
+                    TextField {
+                        id: castManualField
+                        width: parent.width - castManualButton.width - 6
+                        height: 30
+                        color: Theme.ink
+                        placeholderText: "http://192.168.1.20:49152/description.xml"
+                        placeholderTextColor: Theme.inkFaint
+                        font.pixelSize: 10
+                        text: bar.castManualLocation
+                        onTextChanged: bar.castManualLocation = text
+                        onAccepted: bar.startManualCast()
+                        background: Rectangle {
+                            radius: 6; color: Theme.surface; border.width: 1
+                            border.color: castManualField.activeFocus
+                                          ? Theme.accent : Theme.borderSubtle
+                        }
+                    }
+                    Rectangle {
+                        id: castManualButton
+                        width: 64
+                        height: 30
+                        radius: 6
+                        color: castManualMouse.containsMouse ? Theme.surfaceHover : "transparent"
+                        border.width: 1
+                        border.color: castManualMouse.containsMouse ? Theme.accent : Theme.borderSubtle
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Connect"
+                            color: castManualMouse.containsMouse ? Theme.accent : Theme.ink
+                            font.pixelSize: 10
+                        }
+                        MouseArea {
+                            id: castManualMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.startManualCast()
+                        }
+                    }
+                }
+            }
+
+            Row {
+                visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
+                spacing: 14
+
+                Text {
+                    text: "Refresh"
+                    color: castRefreshMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                    font.pixelSize: 10
+                    font.bold: true
+
+                    MouseArea {
+                        id: castRefreshMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.discoverCasts()
+                    }
+                }
+
+                Text {
+                    visible: bar.castDevices.length === 0 || bar.castError.length > 0
+                    text: "No devices? Help"
+                    color: castNoDeviceHelpMouse.containsMouse
+                           ? Theme.accent : Theme.inkMuted
+                    font.pixelSize: 10
+                    font.bold: true
+
+                    MouseArea {
+                        id: castNoDeviceHelpMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.openCastHelp()
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    CastHelpPopup {
+        id: castHelpPopup
+        backend: bar.backend
+    }
+
+    function openCastHelp() {
+        castHelpPopup.openFor(null)
+    }
+
+    function openCastHelpWithNetwork() {
+        castHelpPopup.openFor({
+            lanIp: bar.castLanIp,
+            portStart: bar.castPort,
+            portEnd: bar.castPort,
+            testUrl: bar.castTestUrl,
+            summary: bar.castHelpSummary,
+            commands: bar.castHelpCommands
+        })
+    }
+
     readonly property bool chapterMenuOpen: chapterMenuPopup.visible
+    readonly property bool castMenuOpen: castPopup.visible
 
     function closeChapterMenu() { chapterMenuPopup.close() }
 
@@ -59,6 +472,165 @@ Item {
         }
         function onChapterListChanged() {
             bar.syncChapterList()
+        }
+    }
+
+    Connections {
+        target: bar.backend
+
+        function onCastDevicesReady(json) {
+            bar.castDiscovering = false
+            try {
+                bar.castDevices = JSON.parse(json) || []
+            } catch (e) {
+                bar.castDevices = []
+                bar.castError = "Could not read the renderer list"
+            }
+        }
+
+        function onCastDiscoveryFailed(message) {
+            bar.castDiscovering = false
+            bar.castDevices = []
+            bar.castError = message
+        }
+
+        function onCastStarted(name) {
+            bar.castBusy = false
+            bar.castConnecting = false
+            bar.castActive = true
+            bar.castDeviceName = name
+            bar.castError = ""
+            bar.castWarning = ""
+            bar.castReachable = false
+            bar.castPaused = false
+            castErrorClear.stop()
+            bar.castPosition = bar.castStartPosition
+            bar.castLastPosition = bar.castStartPosition
+            bar.syncCastClock(bar.castStartPosition)
+            // The renderer has the stream, so only one screen may play. Stop
+            // libmpv (not pause) to release the GPU/audio device; the start
+            // position is already on the renderer via `startCast`.
+            if (bar.player) {
+                bar.player.command(["stop"])
+                bar.castLocalStopped = true
+            }
+            bar.triggerOSD("cast", "Casting to " + name)
+        }
+
+        function onCastNetworkReady(json) {
+            try {
+                const info = JSON.parse(json) || {}
+                bar.castLanIp = info.lanIp || ""
+                bar.castPort = info.port || 0
+                bar.castTestUrl = info.testUrl || ""
+                bar.castHelpSummary = info.help && info.help.summary ? info.help.summary : ""
+                bar.castHelpCommands = info.help && info.help.commands
+                        ? info.help.commands : []
+            } catch (e) {
+                bar.castHelpCommands = []
+            }
+        }
+
+        function onCastReachable() {
+            bar.castReachable = true
+            bar.castWarning = ""
+        }
+
+        function onCastUnreachable(json) {
+            bar.castReachable = false
+            bar.castWarning = "The renderer has not requested the stream yet."
+            try {
+                const info = JSON.parse(json) || {}
+                bar.castLanIp = info.lanIp || bar.castLanIp
+                bar.castPort = info.port || bar.castPort
+                bar.castTestUrl = info.testUrl || bar.castTestUrl
+                bar.castHelpSummary = info.help && info.help.summary
+                        ? info.help.summary : bar.castHelpSummary
+                bar.castHelpCommands = info.help && info.help.commands
+                        ? info.help.commands : bar.castHelpCommands
+            } catch (e) {}
+        }
+
+        function onCastFailed(message) {
+            bar.castBusy = false
+            bar.castDiscovering = false
+            bar.castConnecting = false
+            bar.castStatusPending = false
+            bar.castError = message
+        }
+
+        function onCastStatusReady(json) {
+            bar.castStatusPending = false
+            try {
+                const status = JSON.parse(json) || {}
+                const stale = Date.now() < bar.castStatusGuardUntil
+                if (!stale
+                        && status.positionSecs !== undefined
+                        && status.positionSecs !== null
+                        && status.positionSecs >= 0) {
+                    bar.syncCastClock(status.positionSecs)
+                    if (status.positionSecs > 0 || bar.castLastPosition === 0)
+                        bar.castLastPosition = status.positionSecs
+                }
+                if (status.durationSecs !== undefined && status.durationSecs > 0)
+                    bar.castDuration = status.durationSecs
+                if (!stale)
+                    bar.castPaused = status.paused === true
+                bar.tickCastClock()
+            } catch (e) {
+                // A single malformed reply must not break the poll loop.
+            }
+        }
+
+        function onCastControlFailed(message) {
+            bar.castError = message
+            bar.triggerOSD("cast", "Cast control failed")
+            castErrorClear.restart()
+        }
+
+        function onCastStopped(positionSecs) {
+            const resumeAt = (positionSecs > 0)
+                            ? positionSecs
+                            : (bar.castLastPosition > 0
+                               ? bar.castLastPosition
+                               : (positionSecs >= 0 ? positionSecs : 0))
+            const shouldResume = bar.castResumeOnStop && bar.castLocalStopped
+            const url = bar.playingUrl
+
+            bar.castBusy = false
+            bar.castActive = false
+            bar.castConnecting = false
+            bar.castDeviceName = ""
+            bar.castPendingName = ""
+            bar.castError = ""
+            bar.castWarning = ""
+            bar.castReachable = false
+            bar.castTestUrl = ""
+            bar.castHelpSummary = ""
+            bar.castHelpCommands = []
+            bar.castPaused = false
+            bar.castDuration = 0
+            bar.castPosition = 0
+            bar.castLastPosition = 0
+            bar.castVolumeSupported = true
+            bar.castStatusPending = false
+            bar.castDisplayPosition = 0
+            bar.castClockAnchor = 0
+            bar.castClockStartedAt = 0
+            bar.castStatusGuardUntil = 0
+            bar.castResumeOnStop = false
+            bar.castLocalStopped = false
+            castErrorClear.stop()
+
+            if (shouldResume && bar.player !== null && url.length > 0) {
+                // Hand the renderer's clock back to libmpv in one loadfile so
+                // there is no visible black flash at 00:00 first.
+                bar.player.command(["loadfile", url, "replace",
+                                    "start=" + String(Math.max(0, resumeAt))])
+                bar.triggerOSD("play", "Resumed at " + bar.fmt(resumeAt))
+            } else {
+                bar.triggerOSD("cast", "Cast stopped")
+            }
         }
     }
 
@@ -103,12 +675,190 @@ Item {
         return ""
     }
 
-    function pos() { return bar.player !== null ? bar.player.position : 0 }
-    function dur() { return bar.player !== null ? bar.player.duration : 0 }
-    function isPaused() { return bar.player !== null ? bar.player.paused : true }
+    readonly property bool castViewActive: bar.castActive || bar.castConnecting
+
+    function syncCastClock(seconds) {
+        const value = Number(seconds)
+        if (!isFinite(value)) return
+        bar.castClockAnchor = Math.max(0, value)
+        bar.castClockStartedAt = Date.now()
+        bar.castDisplayPosition = bar.castClockAnchor
+    }
+
+    function tickCastClock() {
+        if (!bar.castActive) {
+            bar.castDisplayPosition = bar.castPosition
+            return
+        }
+        if (bar.castPaused || bar.castConnecting) {
+            bar.castDisplayPosition = bar.castPosition
+            bar.castClockAnchor = bar.castPosition
+            bar.castClockStartedAt = Date.now()
+            return
+        }
+        if (bar.castClockStartedAt <= 0) {
+            bar.syncCastClock(bar.castPosition)
+            return
+        }
+        var next = bar.castClockAnchor
+                 + (Date.now() - bar.castClockStartedAt) / 1000
+        if (bar.castDuration > 0)
+            next = Math.min(next, bar.castDuration)
+        bar.castDisplayPosition = next
+    }
+
+    function pos() {
+        if (bar.castViewActive) return bar.castDisplayPosition
+        return bar.player !== null ? bar.player.position : 0
+    }
+    function dur() {
+        if (bar.castViewActive) return bar.castDuration
+        return bar.player !== null ? bar.player.duration : 0
+    }
+    function isPaused() {
+        if (bar.castViewActive) return bar.castActive ? bar.castPaused : false
+        return bar.player !== null ? bar.player.paused : true
+    }
     function rate() { return bar.player !== null ? bar.player.speed : 1 }
-    function vol() { return bar.player !== null ? bar.player.volume : 100 }
-    function isMuted() { return bar.player !== null ? bar.player.muted : false }
+    function vol() {
+        if (bar.castViewActive) return bar.castVolume
+        return bar.player !== null ? bar.player.volume : 100
+    }
+    function isMuted() {
+        if (bar.castViewActive) return bar.castMuted
+        return bar.player !== null ? bar.player.muted : false
+    }
+
+    function seekTo(seconds) {
+        if (!isFinite(seconds)) return
+        if (bar.castConnecting) return
+        if (bar.castActive) {
+            bar.castPosition = Math.max(0, seconds)
+            bar.castLastPosition = bar.castPosition
+            // A paused seek briefly resumes on renderers that stop playback
+            // when Seek arrives while paused, so hide those status polls too.
+            bar.castStatusGuardUntil = Date.now() + (bar.castPaused ? 4000 : 2500)
+            bar.syncCastClock(bar.castPosition)
+            if (bar.backend !== null) bar.backend.castSeek(bar.castPosition)
+            return
+        }
+        if (bar.player !== null)
+            bar.player.command(["seek", String(seconds), "absolute"])
+    }
+
+    function seekBy(seconds) {
+        bar.seekTo(bar.pos() + seconds)
+    }
+
+    function toggleCastPlayback() {
+        if (!bar.castActive || bar.backend === null) return
+        if (bar.castPaused) {
+            bar.castPaused = false
+            bar.castStatusGuardUntil = Date.now() + 2500
+            bar.syncCastClock(bar.castPosition)
+            bar.backend.castPlay()
+        } else {
+            bar.castPaused = true
+            bar.castStatusGuardUntil = Date.now() + 2500
+            bar.castDisplayPosition = bar.castPosition
+            bar.backend.castPause()
+        }
+    }
+
+    function adjustCastVolume(delta) {
+        if (!bar.castActive || !bar.castVolumeSupported || bar.backend === null) return
+        const next = Math.max(0, Math.min(100, bar.castVolume + delta))
+        bar.castVolume = next
+        bar.backend.castSetVolume(next)
+        bar.triggerOSD("volume", Math.round(next) + "%")
+    }
+
+    function currentFile() {
+        if (!bar.files || bar.fileIdx < 0) return null
+        for (var i = 0; i < bar.files.length; i++) {
+            var file = bar.files[i]
+            if (!file) continue
+            if (file.idx === bar.fileIdx) return file
+        }
+        return bar.files[bar.fileIdx] || null
+    }
+
+    function openCastMenu() {
+        if (bar.torrentId < 0 || bar.backend === null) return
+        bar.castError = ""
+        bar.castWarning = ""
+        castPopup.open()
+        if (!bar.castActive && !bar.castDiscovering && !bar.castBusy) {
+            bar.discoverCasts()
+        }
+    }
+
+    function discoverCasts() {
+        if (bar.backend === null) return
+        bar.castDiscovering = true
+        bar.castBusy = false
+        bar.castDevices = []
+        bar.castError = ""
+        bar.backend.discoverCastDevices()
+    }
+
+    function startCast(location, name) {
+        if (bar.backend === null || location.length === 0) return
+        bar.castPendingName = (name !== undefined && String(name).length > 0)
+                            ? String(name) : ""
+        const file = bar.currentFile()
+        const filename = file && file.name ? file.name : "Kitsune stream"
+        const title = filename
+        const size = file && file.lengthBytes ? file.lengthBytes : 0
+        const rawDuration = bar.dur()
+        const duration = isFinite(rawDuration) && rawDuration > 0
+                       ? Math.round(rawDuration) : 0
+        const rawPosition = bar.pos()
+        const startPosition = isFinite(rawPosition) && rawPosition > 0
+                            ? Math.floor(rawPosition) : 0
+        bar.castBusy = true
+        bar.castConnecting = true
+        bar.castDiscovering = false
+        bar.castError = ""
+        bar.castWarning = ""
+        bar.castReachable = false
+        bar.castDeviceName = bar.castPendingName
+        bar.castStartPosition = startPosition
+        bar.castLastPosition = startPosition
+        bar.castPosition = startPosition
+        bar.castDuration = duration
+        bar.castPaused = false
+        bar.castVolumeSupported = true
+        bar.castLocalStopped = false
+        bar.castResumeOnStop = false
+        bar.castStatusGuardUntil = 0
+        bar.syncCastClock(startPosition)
+        bar.backend.startCast(JSON.stringify({
+            location: location,
+            torrentId: bar.torrentId,
+            fileIdx: bar.fileIdx,
+            title: title,
+            filename: filename,
+            durationSecs: duration,
+            sizeBytes: size,
+            startPositionSecs: startPosition
+        }))
+    }
+
+    function startManualCast() {
+        const location = bar.castManualLocation.trim()
+        if (location.length === 0) return
+        bar.startCast(location)
+    }
+
+    function stopCast(resume) {
+        if (bar.backend === null || (!bar.castActive && !bar.castBusy && !bar.castConnecting)) return
+        bar.castResumeOnStop = resume !== false
+        bar.castBusy = true
+        bar.castError = ""
+        bar.castWarning = ""
+        bar.backend.stopCast()
+    }
 
     function fmt(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -287,6 +1037,7 @@ Item {
     }
 
     function volReadout() {
+        if (bar.castActive && !bar.castVolumeSupported) return "\u2014"
         if (bar.isMuted()) return "Muted"
         return Math.round(bar.vol()) + "%"
     }
@@ -299,7 +1050,7 @@ Item {
         acceptedButtons: Qt.AllButtons
         onWheel: function (wheel) {
             wheel.accepted = true
-            if (!bar.player) return
+            if (!bar.player && !bar.castActive) return
             if (!bar.timelineOnly) {
                 const p = volControl.mapFromItem(bar, wheel.x, wheel.y)
                 if (p.x >= 0 && p.x <= volControl.width
@@ -309,7 +1060,7 @@ Item {
             const notches = wheel.angleDelta.y / 120
             if (notches === 0) return
             const step = notches * 5
-            bar.player.command(["seek", String(step), "relative"])
+            bar.seekBy(step)
             bar.triggerOSD(step > 0 ? "forward" : "rewind",
                            (step > 0 ? "+" : "") + Math.round(step) + "s")
         }
@@ -374,6 +1125,7 @@ Item {
                     Rectangle {
                         id: hoverTooltip
                         visible: (seek.hovering || seek.dragging) && bar.dur() > 0
+                                 && !bar.castActive
                         z: 30
                         x: Math.min(Math.max(0, (seek.width * (seek.dragging ? seek.dragFraction : seek.hoverFraction)) - width / 2), seek.width - width)
                         anchors.bottom: seek.top
@@ -621,9 +1373,7 @@ Item {
                         onReleased: {
                             seek.dragging = false
                             const d = bar.dur()
-                            if (bar.player !== null && d > 0) {
-                                bar.player.command(["seek", String(seek.dragFraction * d), "absolute"])
-                            }
+                            if (d > 0) bar.seekTo(seek.dragFraction * d)
                         }
                     }
                 }
@@ -863,7 +1613,13 @@ Item {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: if (bar.player) bar.player.command(["cycle", "pause"])
+                        onClicked: {
+                            if (bar.castActive) {
+                                bar.toggleCastPlayback()
+                            } else if (!bar.castConnecting && bar.player) {
+                                bar.player.command(["cycle", "pause"])
+                            }
+                        }
                     }
                 }
 
@@ -884,13 +1640,14 @@ Item {
                             icon: "rewind"
                             tip: "Jump back 5s"
                             onClicked: {
-                                if (bar.player) bar.player.command(["seek", "-5", "relative"])
+                                bar.seekBy(-5)
                                 bar.triggerOSD("rewind", "-5s")
                             }
                         }
                         PillButton {
                             icon: "prev"
                             tip: "Previous frame"
+                            visible: !bar.castActive
                             onClicked: {
                                 if (bar.player) bar.player.command(["frame-back-step"])
                                 bar.triggerOSD("prev", "Step Back")
@@ -899,6 +1656,7 @@ Item {
                         PillButton {
                             icon: "next"
                             tip: "Next frame"
+                            visible: !bar.castActive
                             onClicked: {
                                 if (bar.player) bar.player.command(["frame-step"])
                                 bar.triggerOSD("next", "Step Forward")
@@ -908,7 +1666,7 @@ Item {
                             icon: "forward"
                             tip: "Jump forward 5s"
                             onClicked: {
-                                if (bar.player) bar.player.command(["seek", "5", "relative"])
+                                bar.seekBy(5)
                                 bar.triggerOSD("forward", "+5s")
                             }
                         }
@@ -916,7 +1674,7 @@ Item {
                 }
 
                 Rectangle {
-                    visible: bar.chapterList.length > 0
+                    visible: bar.chapterList.length > 0 && !bar.castActive
                     height: 32
                     radius: 10
                     color: Theme.glassFillSubtle
@@ -953,6 +1711,7 @@ Item {
                 }
 
                 Rectangle {
+                    visible: !bar.castActive
                     height: 32
                     radius: 10
                     color: Theme.glassFillSubtle
@@ -985,7 +1744,7 @@ Item {
                 }
 
                 Rectangle {
-                    visible: bar.chapterList.length > 0
+                    visible: bar.chapterList.length > 0 && !bar.castActive
                     id: chapterMenuBtn
                     height: 32
                     radius: 8
@@ -1119,6 +1878,37 @@ Item {
                 }
 
                 Rectangle {
+                    id: stopCastControl
+                    visible: bar.castActive || bar.castConnecting
+                    height: 32
+                    radius: 10
+                    color: stopCastMouse.containsMouse
+                           ? Qt.rgba(0.78, 0.24, 0.30, 0.22)
+                           : Theme.glassFillSubtle
+                    border.width: 1
+                    border.color: stopCastMouse.containsMouse
+                                  ? Theme.healthRed : Theme.glassBorder
+                    implicitWidth: stopCastLabel.implicitWidth + 20
+
+                    Text {
+                        id: stopCastLabel
+                        anchors.centerIn: parent
+                        text: "Stop Casting"
+                        color: stopCastMouse.containsMouse ? Theme.healthRed : Theme.inkMuted
+                        font.pixelSize: 10
+                        font.bold: true
+                    }
+
+                    MouseArea {
+                        id: stopCastMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: bar.stopCast()
+                    }
+                }
+
+                Rectangle {
                     id: volControl
                     height: 32
                     radius: 10
@@ -1135,12 +1925,16 @@ Item {
                         PillButton {
                             icon: bar.isMuted() ? "mute" : "volume"
                             tip: bar.isMuted() ? "Unmute" : "Mute"
+                            enabled: !bar.castActive || bar.castVolumeSupported
                             onClicked: {
-                                if (bar.player) {
-                                    const nextMute = !bar.isMuted()
+                                const nextMute = !bar.isMuted()
+                                if (bar.castActive && bar.backend !== null) {
+                                    bar.castMuted = nextMute
+                                    bar.backend.castSetMuted(nextMute)
+                                } else if (bar.player) {
                                     bar.player.setProperty("mute", nextMute)
-                                    bar.triggerOSD(nextMute ? "mute" : "volume", nextMute ? "Muted" : Math.round(bar.vol()) + "%")
                                 }
+                                bar.triggerOSD(nextMute ? "mute" : "volume", nextMute ? "Muted" : Math.round(bar.vol()) + "%")
                             }
                         }
 
@@ -1148,17 +1942,21 @@ Item {
                             id: volSlider
                             Layout.preferredWidth: 52
                             implicitHeight: 18
+                            enabled: !bar.castActive || bar.castVolumeSupported
                             from: 0
-                            // Matches mpv's `volume-max`, raised to 200 in
-                            // mpvitem.cpp. Keep the two in step or the slider
-                            // offers a range mpv silently clamps away.
-                            to: 200
+                            // mpv allows 200; DLNA RenderingControl is 0..100.
+                            // Keep the slider honest for the active target.
+                            to: bar.castActive ? 100 : 200
                             value: bar.vol()
                             onMoved: {
-                                if (bar.player) {
+                                if (bar.castActive && bar.backend !== null) {
+                                    bar.castVolume = value
+                                    if (bar.castVolumeSupported)
+                                        bar.backend.castSetVolume(value)
+                                } else if (bar.player) {
                                     bar.player.setProperty("volume", value)
-                                    bar.triggerOSD(value <= 0 ? "mute" : "volume", Math.round(value) + "%")
                                 }
+                                bar.triggerOSD(value <= 0 ? "mute" : "volume", Math.round(value) + "%")
                             }
                         }
 
@@ -1171,6 +1969,16 @@ Item {
                             horizontalAlignment: Text.AlignRight
                         }
                     }
+                }
+
+                SquareButton {
+                    id: castButton
+                    icon: "cast"
+                    tip: bar.castConnecting ? "Connecting to " + bar.castDeviceName
+                       : (bar.castActive ? "Casting to " + bar.castDeviceName
+                                         : "Cast to device")
+                    opacity: bar.torrentId >= 0 ? 1.0 : 0.45
+                    onClicked: bar.openCastMenu()
                 }
 
                 SquareButton {

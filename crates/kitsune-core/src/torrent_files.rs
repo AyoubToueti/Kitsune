@@ -9,8 +9,8 @@
 //! into nothing, when the naming genuinely does not line up and the reader must
 //! pick by hand.
 
-use once_cell::sync::Lazy;
 use fancy_regex::Regex;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 use crate::player::state::TorrentFile;
@@ -53,11 +53,7 @@ pub fn match_number(files: &[TorrentFile], number: u32) -> Option<&TorrentFile> 
 /// running total (`Show - 13`) even though its own list starts at 1. It is 0 for
 /// an ordinary 1..N season, in which case the absolute attempt would repeat the
 /// relative one and is skipped.
-pub fn file_for_episode(
-    files: &[TorrentFile],
-    number: u32,
-    offset: u32,
-) -> Option<&TorrentFile> {
+pub fn file_for_episode(files: &[TorrentFile], number: u32, offset: u32) -> Option<&TorrentFile> {
     let direct = match_number(files, number);
     if direct.is_some() {
         return direct;
@@ -199,19 +195,13 @@ mod tests {
 
     #[test]
     fn a_batch_waits_for_a_pick() {
-        let files = vec![
-            file(0, "Show - 01.mkv", 100),
-            file(1, "Show - 02.mkv", 100),
-        ];
+        let files = vec![file(0, "Show - 01.mkv", 100), file(1, "Show - 02.mkv", 100)];
         assert!(first_target_file(&files).is_none());
     }
 
     #[test]
     fn a_single_video_starts_automatically() {
-        let files = vec![
-            file(0, "Show - 01.mkv", 100),
-            file(1, "Show - 01.srt", 1),
-        ];
+        let files = vec![file(0, "Show - 01.mkv", 100), file(1, "Show - 01.srt", 1)];
         assert_eq!(first_target_file(&files).map(|f| f.idx), Some(0));
     }
 

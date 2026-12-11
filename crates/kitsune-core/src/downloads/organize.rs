@@ -34,10 +34,7 @@ fn sanitize(component: &str) -> String {
         }
     }
     // Collapse runs of whitespace.
-    let collapsed: String = out
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
     // Windows refuses names that end in `.` or space.
     let trimmed = collapsed.trim().trim_end_matches('.');
     if trimmed.is_empty() {
@@ -172,10 +169,7 @@ mod tests {
     fn library_path_handles_missing_extension() {
         let dir = Path::new("/library");
         let path = library_path(dir, "Show", Some(1), Some(1), "ep", "");
-        assert_eq!(
-            path,
-            PathBuf::from("/library/Show/Season 1/Show - S01E01")
-        );
+        assert_eq!(path, PathBuf::from("/library/Show/Season 1/Show - S01E01"));
     }
 
     #[test]

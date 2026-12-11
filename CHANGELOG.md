@@ -2,6 +2,50 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.3.0 (2026-12-10)
+
+### Features
+
+**cast**
+
+- finish remote UI and paused-seek handling ([fd692c3](https://github.com/AyoubToueti/Kitsune/commit/fd692c37acb1e3810a7318cf822f4f98cf2a9075), 2026-12-10)
+- add a casting CLI example ([7bc803f](https://github.com/AyoubToueti/Kitsune/commit/7bc803f12ccc22f08ba7b11ddf1640ed50b91d1d), 2026-12-08)
+- add UPnP renderer discovery and playback ([b6c5518](https://github.com/AyoubToueti/Kitsune/commit/b6c5518f53581847b3b13e4db8819d32919d854c), 2026-12-08)
+
+**qt**
+
+- wire casting into the player backend ([572d193](https://github.com/AyoubToueti/Kitsune/commit/572d1939aef4260fb26f8c232008ea072a079b28), 2026-12-08)
+- add cast button and device picker ([a7e3d56](https://github.com/AyoubToueti/Kitsune/commit/a7e3d5667817a0a34570324b4f1e66750db7a2d8), 2026-12-08)
+
+**build**
+
+- enhance dev shell with ffmpeg, mesa, and gmrender-resurrect support ([bf2b7dc](https://github.com/AyoubToueti/Kitsune/commit/bf2b7dc6a74277390dae901cbbddae65dd46beae), 2026-12-08)
+
+**player**
+
+- expose LAN cast stream URLs ([15e5025](https://github.com/AyoubToueti/Kitsune/commit/15e50259398ce23ae9bbb56784c9c70549e2613e), 2026-12-08)
+
+**torrent**
+
+- add LAN stream bridge for DLNA renderers ([1badeee](https://github.com/AyoubToueti/Kitsune/commit/1badeee8b3a734a2b5c7ee88f9839f2b57a6e5df), 2026-12-08)
+
+<details>
+<summary>Maintenance (documentation, build, CI, tests, chores)</summary>
+
+### Tests
+
+**cast**
+
+- add DLNA stream and renderer smoke tests ([11f8c89](https://github.com/AyoubToueti/Kitsune/commit/11f8c89046f85b4c227fa7d6d5014af0d61d071f), 2026-12-08)
+
+### Style
+
+**general**
+
+- format workspace and tidy module layout ([41193cb](https://github.com/AyoubToueti/Kitsune/commit/41193cb8ef5eeacae3d65c5824ad16f2736da29d), 2026-12-10)
+
+</details>
+
 ## 1.2.0 (2026-11-26)
 
 ### Features

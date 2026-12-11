@@ -32,10 +32,7 @@ fn torrent_path() -> PathBuf {
 ///
 /// `only_files: Some(vec![])` is what the probe uses: no file selected, so
 /// nothing is fetched.
-async fn add_with_empty_selection(
-    session: &Arc<Session>,
-    path: &std::path::Path,
-) -> usize {
+async fn add_with_empty_selection(session: &Arc<Session>, path: &std::path::Path) -> usize {
     let add = AddTorrent::from_local_filename(path.to_str().expect("utf-8 path"))
         .expect("read torrent file");
 
@@ -55,10 +52,7 @@ async fn add_with_empty_selection(
 }
 
 /// Re-add the same torrent the way playback would: no file restriction.
-async fn add_for_playback(
-    session: &Arc<Session>,
-    path: &std::path::Path,
-) -> usize {
+async fn add_for_playback(session: &Arc<Session>, path: &std::path::Path) -> usize {
     let add = AddTorrent::from_local_filename(path.to_str().expect("utf-8 path"))
         .expect("read torrent file");
 

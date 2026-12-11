@@ -67,9 +67,18 @@ static RESOLUTION_PATTERNS: Lazy<Vec<(Regex, Resolution)>> = Lazy::new(|| {
 static SOURCE_PATTERNS: Lazy<Vec<(Regex, ReleaseSource)>> = Lazy::new(|| {
     vec![
         (Regex::new(r"(?i)\bremux\b").unwrap(), ReleaseSource::BluRay),
-        (Regex::new(r"(?i)\bblu-?ray\b").unwrap(), ReleaseSource::BluRay),
-        (Regex::new(r"(?i)\bbd-?rip\b").unwrap(), ReleaseSource::BdRip),
-        (Regex::new(r"(?i)\bbr-?rip\b").unwrap(), ReleaseSource::BrRip),
+        (
+            Regex::new(r"(?i)\bblu-?ray\b").unwrap(),
+            ReleaseSource::BluRay,
+        ),
+        (
+            Regex::new(r"(?i)\bbd-?rip\b").unwrap(),
+            ReleaseSource::BdRip,
+        ),
+        (
+            Regex::new(r"(?i)\bbr-?rip\b").unwrap(),
+            ReleaseSource::BrRip,
+        ),
         (
             Regex::new(r"(?i)\bweb-?dl\b|\bwebdl\b").unwrap(),
             ReleaseSource::WebDl,
@@ -79,10 +88,16 @@ static SOURCE_PATTERNS: Lazy<Vec<(Regex, ReleaseSource)>> = Lazy::new(|| {
             ReleaseSource::WebRip,
         ),
         (Regex::new(r"(?i)\bhdtv\b").unwrap(), ReleaseSource::Hdtv),
-        (Regex::new(r"(?i)\bdvd-?rip\b|\bdvd\b").unwrap(), ReleaseSource::Dvd),
+        (
+            Regex::new(r"(?i)\bdvd-?rip\b|\bdvd\b").unwrap(),
+            ReleaseSource::Dvd,
+        ),
         (Regex::new(r"(?i)\bpdtv\b").unwrap(), ReleaseSource::Pdtv),
         (Regex::new(r"(?i)\bdsr\b").unwrap(), ReleaseSource::Dsr),
-        (Regex::new(r"(?i)\btv-?rip\b").unwrap(), ReleaseSource::TvRip),
+        (
+            Regex::new(r"(?i)\btv-?rip\b").unwrap(),
+            ReleaseSource::TvRip,
+        ),
         (Regex::new(r"(?i)\bsdtv\b").unwrap(), ReleaseSource::Sdtv),
     ]
 });
@@ -91,8 +106,7 @@ static SOURCE_PATTERNS: Lazy<Vec<(Regex, ReleaseSource)>> = Lazy::new(|| {
 static REMUX: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\bremux\b").unwrap());
 
 /// `PROPER` and `REPACK` mark a corrected re-release.
-static REVISION: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)\b(?:proper|repack)\b").unwrap());
+static REVISION: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)\b(?:proper|repack)\b").unwrap());
 
 /// Detect the quality signals in a release name.
 ///
@@ -144,7 +158,10 @@ mod tests {
 
     #[test]
     fn detects_common_resolutions() {
-        assert_eq!(detect_resolution("[G] Show - 01 [1080p]"), Resolution::R1080p);
+        assert_eq!(
+            detect_resolution("[G] Show - 01 [1080p]"),
+            Resolution::R1080p
+        );
         assert_eq!(detect_resolution("[G] Show - 01 [720p]"), Resolution::R720p);
         assert_eq!(detect_resolution("[G] Show - 01 [480p]"), Resolution::R480p);
         assert_eq!(detect_resolution("[G] Show - 01 [360p]"), Resolution::R360p);
@@ -191,7 +208,10 @@ mod tests {
 
     #[test]
     fn unknown_source_is_reported_as_unknown() {
-        assert_eq!(detect_source("[G] Show - 01 [1080p]"), ReleaseSource::Unknown);
+        assert_eq!(
+            detect_source("[G] Show - 01 [1080p]"),
+            ReleaseSource::Unknown
+        );
     }
 
     #[test]

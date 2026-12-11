@@ -16,8 +16,8 @@
 //! matcher, the file matcher) keys off "which episode is this", so every entry
 //! carries an explicit number rather than relying on the title being parsed.
 
-use once_cell::sync::Lazy;
 use fancy_regex::Regex;
+use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 
 use crate::types::{Anime, EpisodeInfo, NextAiringEpisode};
@@ -176,11 +176,7 @@ pub fn aired_episodes(info: &[EpisodeInfo], now_unix: i64) -> Vec<EpisodeInfo> {
 ///
 /// See [`is_aired_on`] for why an undated record means "not out yet" on a work
 /// that is still airing and "already out" on one that has finished.
-pub fn aired_episodes_on(
-    info: &[EpisodeInfo],
-    now_unix: i64,
-    releasing: bool,
-) -> Vec<EpisodeInfo> {
+pub fn aired_episodes_on(info: &[EpisodeInfo], now_unix: i64, releasing: bool) -> Vec<EpisodeInfo> {
     info.iter()
         .filter(|entry| is_aired_on(entry.aired.as_deref(), now_unix, releasing))
         .cloned()
@@ -278,8 +274,7 @@ fn episodes_without_upcoming(
         // A releasing work's undated records are episodes that have not aired,
         // not episodes with a missing date. See `is_aired_on`.
         let releasing = status == Some("RELEASING");
-        let known =
-            episodes_from_info(&aired_episodes_on(info, now_unix, releasing), cover_image);
+        let known = episodes_from_info(&aired_episodes_on(info, now_unix, releasing), cover_image);
 
         // A catalogue that filtered down to NOTHING is not an answer. Kitsu
         // returns a record per planned episode with `airdate: null` until each
@@ -588,8 +583,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
     let day_of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
 
@@ -693,9 +687,7 @@ mod tests {
         // having actually aired. The undated rows are correctly dropped, and
         // the aired count draws the four that are watchable -- not twelve, and
         // not zero.
-        let catalogue: Vec<EpisodeInfo> = (1..=12)
-            .map(|number| info(number, None))
-            .collect();
+        let catalogue: Vec<EpisodeInfo> = (1..=12).map(|number| info(number, None)).collect();
 
         let next = NextAiringEpisode {
             episode: 5,
@@ -718,15 +710,9 @@ mod tests {
 
     #[test]
     fn the_same_catalogue_on_a_finished_work_still_shows() {
-        let catalogue: Vec<EpisodeInfo> = (1..=12)
-            .map(|number| info(number, None))
-            .collect();
+        let catalogue: Vec<EpisodeInfo> = (1..=12).map(|number| info(number, None)).collect();
 
-        let episodes = episodes_for(
-            &anime(Some("FINISHED"), Some(12)),
-            &catalogue,
-            now_unix(),
-        );
+        let episodes = episodes_for(&anime(Some("FINISHED"), Some(12)), &catalogue, now_unix());
 
         assert_eq!(episodes.len(), 12);
     }
@@ -1028,10 +1014,7 @@ mod tests {
     #[test]
     fn a_later_cour_numbering_is_not_padded() {
         // 13..14 with an announced total of 24: lowest != 1, so untouched.
-        let catalogue = vec![
-            info(13, Some("2000-01-01")),
-            info(14, Some("2000-01-01")),
-        ];
+        let catalogue = vec![info(13, Some("2000-01-01")), info(14, Some("2000-01-01"))];
         let episodes = episodes_for(&anime(Some("FINISHED"), Some(24)), &catalogue, now_unix());
         assert_eq!(episodes.len(), 2);
     }

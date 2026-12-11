@@ -66,6 +66,10 @@ runtime are bundled, so no separate install is needed.
   controls.
 - **External player** — hand a stream off to a local player such as
   [mpv](https://mpv.io).
+- **DLNA casting** — send the current episode to a TV, console, or other
+  DLNA/UPnP renderer on the same network. Includes direct description-URL
+  entry, a fixed port range for durable firewall rules, and in-app firewall
+  diagnostics.
 - **AniList sign-in** — OAuth via a `kitsune://` deep link, with the token
   persisted across restarts.
 
@@ -147,26 +151,104 @@ frontend dev server.
 
     cargo test -p kitsune-core --test smoke_stream -- --ignored --nocapture
 
+The casting end-to-end tests need `gmrender-resurrect` 0.3.1+ (for
+`--gstout-audiopipe`), `ffmpeg`, and the GStreamer plugins. CI builds the
+renderer from source on every change:
+
+    cargo test -p kitsune-core --test cast_e2e --test dlna_stream -- --ignored --nocapture
+
+## Casting to a DLNA renderer
+
+Open an episode, then use the cast button in the player controls. Kitsune
+searches the LAN for MediaRenderers and also accepts a direct device
+description URL (for example `http://192.168.1.20:49152/description.xml`).
+Playback starts on the TV at the local player's current timestamp. The local
+video is unloaded while casting and the player area becomes a focused
+remote-control overlay. The regular player bar is hidden; the overlay itself
+shows play/pause, 10-second seek buttons, a draggable timeline with
+elapsed/total time, and **Stop Casting**. Stopping a cast hands the TV's
+current timestamp back to libmpv, which resumes on this device. If the
+renderer resets its clock while stopping, Kitsune falls back to the last
+position it polled or seeked to instead of restarting at 00:00.
+
+Some renderers delegate video to another app. BubbleUPnP's Local Renderer, for
+example, uses its configured external video player: VLC accepts remote
+pause/seek, while MX Player does not reliably accept remote pause. When
+seeking while paused, Kitsune briefly resumes the renderer, seeks, then pauses
+again because some renderers stop playback if `Seek` arrives while paused.
+
+The cast bridge listens on the first free TCP port in **49200-49209**. Keeping
+a small fixed range means one firewall rule keeps working across restarts; if
+every port is busy, Kitsune falls back to a temporary port and shows the real
+one in the Cast menu. The starting port is configurable under
+**Settings → Casting**.
+
+### Firewall troubleshooting
+
+Kitsune does not change the firewall itself. If discovery finds no renderers,
+use **No devices? Help** beside Refresh in the player's Cast menu, or open
+**Settings → Casting → Cast help**. Both open the same dialog: it shows the
+configured LAN address, copyable firewall commands for your OS, an optional
+SSDP rule when discovery itself is blocked, and a **Search for devices** button
+so the change can be tested immediately. After a cast starts, the Cast menu
+also shows the live bridge address and a test URL when the renderer has not
+requested the stream.
+
+**Linux (ufw)**
+
+    sudo ufw allow 49200:49209/tcp
+    # or scope it to one interface:
+    sudo ufw allow in on wlan0 to any port 49200 proto tcp
+
+**Linux (firewalld)**
+
+    sudo firewall-cmd --permanent --add-port=49200-49209/tcp
+    sudo firewall-cmd --reload
+
+**Linux (nftables / NixOS)**
+
+    sudo nft add rule inet filter input tcp dport 49200-49209 accept
+
+For NixOS, add to `configuration.nix` and rebuild:
+
+    networking.firewall.allowedTCPPorts = [ 49200 49201 49202 49203 49204 49205 49206 49207 49208 49209 ];
+
+**Windows** (PowerShell as Administrator)
+
+    New-NetFirewallRule -DisplayName "Kitsune Casting" -Direction Inbound `
+      -Protocol TCP -LocalPort 49200-49209 -Profile Private -Action Allow
+
+**macOS**
+
+    sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "/Applications/Kitsune.app"
+    sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "/Applications/Kitsune.app"
+
+If the renderer still cannot connect, check that both devices are on the same
+Wi-Fi/LAN and that the network does not isolate clients (common on guest
+networks and some mesh setups). The Cast menu's test URL can be opened from a
+phone or another machine to confirm the bridge is reachable before blaming the
+renderer.
+
 ## Releasing
 
 The version lives in one place: `[workspace.package] version` in the root
 `Cargo.toml`. Both crates inherit it, and Cargo regenerates `Cargo.lock` from it.
 
     # bump it (also updates the two Cargo.lock entries)
-    node scripts/sync-version.mjs 1.2.0
+    node scripts/sync-version.mjs 1.3.0
 
 Generate the changelog for the release (the range defaults to the last tag; pass
 `HEAD` for the first release, which covers the full history):
 
-    node scripts/changelog.mjs --version 1.2.0
+    node scripts/changelog.mjs --version 1.3.0
 
 Commit the bump and changelog, merge the PR, then tag the merge commit and push
 the tag. The tag triggers `qt-release.yml`, which derives the installer version
 from it and drafts the GitHub release with the AppImage, `.deb`, `.rpm` and
 Windows installer attached:
 
-    git tag -a v1.2.0 -m "v1.2.0"
-    git push origin v1.2.0
+    git tag -a v1.3.0 -m "v1.3.0"
+    git push origin v1.3.0
 
 The tag **must** match the version; `qt-release.yml` derives the installer
 version from the tag name and fails if it cannot.

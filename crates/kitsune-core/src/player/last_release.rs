@@ -299,7 +299,15 @@ mod tests {
         let (_dir, store) = store();
 
         store
-            .write("anilist", 21, 1, "magnet:?xt=urn:btih:abc", None, 2, "ep1.mkv")
+            .write(
+                "anilist",
+                21,
+                1,
+                "magnet:?xt=urn:btih:abc",
+                None,
+                2,
+                "ep1.mkv",
+            )
             .expect("write");
 
         let read = store.read("anilist", 21, 1).expect("a release");
@@ -332,19 +340,33 @@ mod tests {
     fn episodes_of_one_work_are_kept_apart() {
         let (_dir, store) = store();
 
-        store.write("anilist", 21, 3, "magnet:ep3", None, 2, "ep3.mkv").expect("write");
-        store.write("anilist", 21, 6, "magnet:ep6", None, 5, "ep6.mkv").expect("write");
+        store
+            .write("anilist", 21, 3, "magnet:ep3", None, 2, "ep3.mkv")
+            .expect("write");
+        store
+            .write("anilist", 21, 6, "magnet:ep6", None, 5, "ep6.mkv")
+            .expect("write");
 
-        assert_eq!(store.read("anilist", 21, 3).expect("ep3").magnet, "magnet:ep3");
-        assert_eq!(store.read("anilist", 21, 6).expect("ep6").magnet, "magnet:ep6");
+        assert_eq!(
+            store.read("anilist", 21, 3).expect("ep3").magnet,
+            "magnet:ep3"
+        );
+        assert_eq!(
+            store.read("anilist", 21, 6).expect("ep6").magnet,
+            "magnet:ep6"
+        );
     }
 
     #[test]
     fn a_second_write_replaces_the_first_for_that_episode() {
         let (_dir, store) = store();
 
-        store.write("anilist", 21, 1, "magnet:a", None, 0, "a.mkv").expect("write");
-        store.write("anilist", 21, 1, "magnet:b", None, 1, "b.mkv").expect("write");
+        store
+            .write("anilist", 21, 1, "magnet:a", None, 0, "a.mkv")
+            .expect("write");
+        store
+            .write("anilist", 21, 1, "magnet:b", None, 1, "b.mkv")
+            .expect("write");
 
         let read = store.read("anilist", 21, 1).expect("a release");
         assert_eq!(read.magnet, "magnet:b");
@@ -355,10 +377,17 @@ mod tests {
     fn works_are_kept_apart() {
         let (_dir, store) = store();
 
-        store.write("anilist", 1, 1, "magnet:1", None, 0, "1.mkv").expect("write");
-        store.write("anilist", 2, 1, "magnet:2", None, 3, "2.mkv").expect("write");
+        store
+            .write("anilist", 1, 1, "magnet:1", None, 0, "1.mkv")
+            .expect("write");
+        store
+            .write("anilist", 2, 1, "magnet:2", None, 3, "2.mkv")
+            .expect("write");
 
-        assert_eq!(store.read("anilist", 1, 1).expect("work 1").magnet, "magnet:1");
+        assert_eq!(
+            store.read("anilist", 1, 1).expect("work 1").magnet,
+            "magnet:1"
+        );
         assert_eq!(store.read("anilist", 2, 1).expect("work 2").file_idx, 3);
     }
 
@@ -367,11 +396,21 @@ mod tests {
     fn namespaces_are_kept_apart() {
         let (_dir, store) = store();
 
-        store.write("anilist", 21, 1, "magnet:anilist", None, 0, "a.mkv").expect("write");
-        store.write("kitsu", 21, 1, "magnet:kitsu", None, 0, "k.mkv").expect("write");
+        store
+            .write("anilist", 21, 1, "magnet:anilist", None, 0, "a.mkv")
+            .expect("write");
+        store
+            .write("kitsu", 21, 1, "magnet:kitsu", None, 0, "k.mkv")
+            .expect("write");
 
-        assert_eq!(store.read("anilist", 21, 1).expect("anilist").magnet, "magnet:anilist");
-        assert_eq!(store.read("kitsu", 21, 1).expect("kitsu").magnet, "magnet:kitsu");
+        assert_eq!(
+            store.read("anilist", 21, 1).expect("anilist").magnet,
+            "magnet:anilist"
+        );
+        assert_eq!(
+            store.read("kitsu", 21, 1).expect("kitsu").magnet,
+            "magnet:kitsu"
+        );
     }
 
     /// An upgrade must not look like "resume forgot everything".
@@ -424,8 +463,12 @@ mod tests {
     fn clearing_one_episode_leaves_its_siblings() {
         let (_dir, store) = store();
 
-        store.write("anilist", 21, 1, "magnet:1", None, 0, "").expect("write");
-        store.write("anilist", 21, 2, "magnet:2", None, 0, "").expect("write");
+        store
+            .write("anilist", 21, 1, "magnet:1", None, 0, "")
+            .expect("write");
+        store
+            .write("anilist", 21, 2, "magnet:2", None, 0, "")
+            .expect("write");
 
         store.clear("anilist", 21, 1).expect("clear");
 
@@ -437,9 +480,15 @@ mod tests {
     fn clearing_a_work_removes_every_episode() {
         let (_dir, store) = store();
 
-        store.write("anilist", 21, 1, "magnet:1", None, 0, "").expect("write");
-        store.write("anilist", 21, 2, "magnet:2", None, 0, "").expect("write");
-        store.write("anilist", 22, 1, "magnet:other", None, 0, "").expect("write");
+        store
+            .write("anilist", 21, 1, "magnet:1", None, 0, "")
+            .expect("write");
+        store
+            .write("anilist", 21, 2, "magnet:2", None, 0, "")
+            .expect("write");
+        store
+            .write("anilist", 22, 1, "magnet:other", None, 0, "")
+            .expect("write");
 
         store.clear_work("anilist", 21).expect("clear");
 
@@ -453,7 +502,9 @@ mod tests {
         let (_dir, store) = store();
 
         for id in 0..(MAX_ENTRIES as i64 + 5) {
-            store.write("anilist", id, 1, "magnet:x", None, 0, "x.mkv").expect("write");
+            store
+                .write("anilist", id, 1, "magnet:x", None, 0, "x.mkv")
+                .expect("write");
         }
 
         assert_eq!(store.read_all().len(), MAX_ENTRIES);

@@ -62,7 +62,11 @@ impl SyncReport {
             self.failed,
             self.pulled,
             self.still_dirty,
-            if self.pull_skipped { " (pull skipped)" } else { "" },
+            if self.pull_skipped {
+                " (pull skipped)"
+            } else {
+                ""
+            },
         )
     }
 }
@@ -288,8 +292,11 @@ mod tests {
     use super::*;
 
     fn record(provider: ProviderId, media_id: i64, anilist_id: Option<i64>) -> MediaListRecord {
-        let mut entry =
-            MediaListRecord::new(super::super::test_anime(provider, media_id), ListStatus::Current, 1);
+        let mut entry = MediaListRecord::new(
+            super::super::test_anime(provider, media_id),
+            ListStatus::Current,
+            1,
+        );
         entry.anilist_id = anilist_id;
         entry
     }
@@ -495,15 +502,13 @@ mod change_tests {
         let mut existing = MediaListRecord::new(anime(21), ListStatus::Current, 1);
         existing.progress = 11;
 
-        let changed = local_change(
-            anime(21),
-            ListStatus::Completed,
-            None,
-            Some(existing),
-        );
+        let changed = local_change(anime(21), ListStatus::Completed, None, Some(existing));
 
         assert_eq!(changed.status, ListStatus::Completed);
-        assert_eq!(changed.progress, 11, "progress must survive a status change");
+        assert_eq!(
+            changed.progress, 11,
+            "progress must survive a status change"
+        );
         assert!(changed.dirty, "the change still needs pushing");
     }
 
@@ -513,12 +518,7 @@ mod change_tests {
         let mut existing = MediaListRecord::new(anime(21), ListStatus::Current, 1);
         existing.progress = 11;
 
-        let changed = local_change(
-            anime(21),
-            ListStatus::Current,
-            Some(12),
-            Some(existing),
-        );
+        let changed = local_change(anime(21), ListStatus::Current, Some(12), Some(existing));
 
         assert_eq!(changed.progress, 12);
     }
@@ -542,12 +542,7 @@ mod change_tests {
         existing.deleted = true;
         existing.dirty = true;
 
-        let changed = local_change(
-            anime(21),
-            ListStatus::Planning,
-            None,
-            Some(existing),
-        );
+        let changed = local_change(anime(21), ListStatus::Planning, None, Some(existing));
 
         assert!(!changed.deleted, "the tombstone must be cleared");
         assert!(changed.dirty);

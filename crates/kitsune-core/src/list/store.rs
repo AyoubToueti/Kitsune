@@ -116,11 +116,7 @@ impl MediaListRecord {
     ///
     /// `anime` is the card the reader clicked, snapshotted so the list page can
     /// render the row without a request.
-    pub fn new(
-        anime: Anime,
-        status: ListStatus,
-        now: i64,
-    ) -> Self {
+    pub fn new(anime: Anime, status: ListStatus, now: i64) -> Self {
         Self {
             provider: anime.provider,
             media_id: anime.id,
@@ -378,7 +374,11 @@ impl MediaListStore {
         // the match above checks both: a Kitsu-keyed row is only ever mentioned
         // by an AniList-keyed server entry through its resolved AniList id.
         for local in stored.entries {
-            if local.dirty && !merged.iter().any(|entry| find_local(std::slice::from_ref(&local), entry).is_some()) {
+            if local.dirty
+                && !merged
+                    .iter()
+                    .any(|entry| find_local(std::slice::from_ref(&local), entry).is_some())
+            {
                 kept_dirty += 1;
                 merged.push(local);
             }
@@ -882,7 +882,10 @@ mod tests {
         store.reconcile(vec![server]).expect("reconcile");
 
         assert_eq!(store.read_all().len(), 1);
-        assert_eq!(store.get(ProviderId::AniList, 7).unwrap().status, ListStatus::Planning);
+        assert_eq!(
+            store.get(ProviderId::AniList, 7).unwrap().status,
+            ListStatus::Planning
+        );
     }
 
     #[test]
@@ -992,9 +995,7 @@ mod tombstone_tests {
             .mark_deleted(ProviderId::AniList, 21)
             .expect("mark deleted");
 
-        store
-            .purge_deleted(ProviderId::AniList, 21)
-            .expect("purge");
+        store.purge_deleted(ProviderId::AniList, 21).expect("purge");
 
         assert!(store.read_all().is_empty(), "gone from disk entirely");
     }

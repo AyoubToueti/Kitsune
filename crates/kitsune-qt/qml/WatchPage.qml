@@ -26,7 +26,8 @@ Item {
         id: fullUiTimer
         interval: 3000
         onTriggered: {
-            if (playerBar.hovered || playerBar.chapterMenuOpen || headerHover.hovered) {
+            if (playerBar.hovered || playerBar.chapterMenuOpen
+                    || playerBar.castMenuOpen || headerHover.hovered) {
                 fullUiTimer.restart()
                 return
             }
@@ -48,7 +49,8 @@ Item {
 
     function seekRelative(seconds) {
         if (player && page.stage === "play") {
-            player.command(["seek", String(seconds), "relative"])
+            if (playerBar && playerBar.castActive) playerBar.seekBy(seconds)
+            else player.command(["seek", String(seconds), "relative"])
             watchOsd.trigger(seconds > 0 ? "forward" : "rewind", (seconds > 0 ? "+" : "") + seconds + "s")
             
             if (!page.fullUiVisible) {
@@ -79,6 +81,8 @@ Item {
     property var progress: null
     property bool paused: false
     property var titles: []
+    property string animeBanner: ""
+    property string animeTitle: ""
 
     function displayTitle(item) {
         return TitlePreference.title(item)
@@ -93,6 +97,8 @@ Item {
             const t = parsed.title || {}
             page.titles = JSON.parse(page.backend.titleForms(
                 t.userPreferred || "", t.english || "", t.romaji || ""))
+            page.animeBanner = parsed.bannerImage || parsed.coverImage || ""
+            page.animeTitle = t.userPreferred || t.english || t.romaji || ""
             page.search()
         }
 
@@ -196,12 +202,18 @@ Item {
     }
 
     function play(idx) {
+        if (playerBar && playerBar.castActive) playerBar.stopCast(false)
         if (torrentId < 0) return
         page.chosenIdx = idx
         backend.prepareStream(torrentId, idx)
     }
 
     function togglePause() {
+        if (playerBar && playerBar.castActive) {
+            playerBar.toggleCastPlayback()
+            return
+        }
+        if (playerBar && playerBar.castConnecting) return
         if (torrentId < 0 && page.stage !== "play") return
         if (player) {
             const willPause = !player.paused
@@ -221,6 +233,7 @@ Item {
     }
 
     function teardown() {
+        if (playerBar) playerBar.stopCast(false)
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
             backend.removeTorrent(torrentId)
@@ -257,6 +270,7 @@ Item {
         Keys.onLeftPressed: page.seekRelative(-5)
         Keys.onRightPressed: page.seekRelative(5)
         Keys.onUpPressed: {
+            if (playerBar && playerBar.castViewActive) return
             if (player) {
                 const next = Math.min(200, player.volume + 5)
                 player.setProperty("volume", String(Math.round(next)))
@@ -264,6 +278,7 @@ Item {
             }
         }
         Keys.onDownPressed: {
+            if (playerBar && playerBar.castViewActive) return
             if (player) {
                 const next = Math.max(0, player.volume - 5)
                 player.setProperty("volume", String(Math.round(next)))
@@ -285,6 +300,40 @@ Item {
                 anchors.fill: parent
             }
 
+            CastingOverlay {
+                anchors.fill: parent
+                z: 5
+                enabled: page.stage === "play"
+                         && (playerBar.castActive || playerBar.castConnecting)
+                visible: page.stage === "play"
+                         && (playerBar.castActive || playerBar.castConnecting)
+                banner: page.animeBanner
+                cover: ""
+                animeTitle: page.animeTitle.length > 0
+                           ? page.animeTitle
+                           : (page.titles.length > 0
+                              ? page.displayTitle(page.titles[0]) : "")
+                episodeTitle: {
+                    const parts = []
+                    if (page.episodeNumber > 0)
+                        parts.push("Episode " + page.episodeNumber)
+                    if (page.releaseTitle.length > 0) parts.push(page.releaseTitle)
+                    return parts.join(" \u00b7 ")
+                }
+                deviceName: playerBar.castDeviceName
+                connecting: playerBar.castConnecting
+                paused: playerBar.castActive && playerBar.castPaused
+                controllable: playerBar.castActive
+                position: playerBar.pos()
+                duration: playerBar.dur()
+                error: playerBar.castError
+                onTogglePlayback: playerBar.toggleCastPlayback()
+                onSeekTo: (seconds) => playerBar.seekTo(seconds)
+                onSeekBy: (delta) => playerBar.seekBy(delta)
+                onStopCast: playerBar.stopCast()
+                onCancelCast: playerBar.stopCast(false)
+            }
+
             MouseArea {
                 anchors.fill: parent
                 hoverEnabled: true
@@ -302,6 +351,11 @@ Item {
                     if (page.stage !== "play") return
                     const notches = wheel.angleDelta.y / 120
                     if (notches === 0) return
+
+                    if (playerBar && playerBar.castViewActive) {
+                        wheel.accepted = true
+                        return
+                    }
 
                     const next = Math.max(0, Math.min(200, player.volume + notches * 5))
                     player.setProperty("volume", String(Math.round(next)))
@@ -408,7 +462,9 @@ Item {
                 torrentStats: page.progress
                 fileIdx: page.chosenIdx
                 files: page.files
-                opacity: (page.stage === "play" && (page.fullUiVisible || page.seekOnlyVisible)) ? 1.0 : 0.0
+                opacity: (page.stage === "play"
+                          && !playerBar.castViewActive
+                          && (page.fullUiVisible || page.seekOnlyVisible)) ? 1.0 : 0.0
                 visible: opacity > 0.0
                 timelineOnly: page.peekLatched && !page.fullUiVisible
                 onVisibleChanged: if (!visible) page.peekLatched = false

@@ -148,11 +148,7 @@ impl KitsuProvider {
     /// collection endpoints, so asking would only add noise. Consequence:
     /// results carry no `id_mal`, and episode enrichment is unavailable for
     /// them until a detail lookup fills it in.
-    pub async fn anime_page(
-        &self,
-        query: &str,
-        limit: u32,
-    ) -> Result<Vec<Anime>, ProviderError> {
+    pub async fn anime_page(&self, query: &str, limit: u32) -> Result<Vec<Anime>, ProviderError> {
         let limit = clamp_limit(limit);
         let url = format!("{}/anime?{query}&page[limit]={limit}", self.endpoint);
 
@@ -267,10 +263,7 @@ impl KitsuProvider {
     ///
     /// Answered from Kitsu's OWN mapping table, so it works while AniList is
     /// unreachable -- though the push that follows still needs AniList.
-    pub async fn anilist_id_for_kitsu(
-        &self,
-        kitsu_id: i64,
-    ) -> Result<Option<i64>, ProviderError> {
+    pub async fn anilist_id_for_kitsu(&self, kitsu_id: i64) -> Result<Option<i64>, ProviderError> {
         let url = format!(
             "{}/anime/{kitsu_id}/mappings?filter[externalSite]={ANILIST_MAPPING_SITE}\
              &page[limit]=1",
@@ -405,12 +398,7 @@ impl KitsuProvider {
             }
 
             let before = all.len();
-            all.extend(
-                envelope
-                    .data
-                    .into_iter()
-                    .filter_map(map_kitsu_episode),
-            );
+            all.extend(envelope.data.into_iter().filter_map(map_kitsu_episode));
 
             // Stop on a short page, or when the guard trips. A page that added
             // nothing also stops: without that, a malformed `links.next` could
@@ -587,10 +575,7 @@ fn map_kitsu_episode(resource: EpisodeResource) -> Option<EpisodeInfo> {
         number,
         title: non_empty(attrs.canonical_title),
         aired: non_empty(attrs.airdate),
-        thumbnail: attrs
-            .thumbnail
-            .as_ref()
-            .and_then(|image| pick_image(image)),
+        thumbnail: attrs.thumbnail.as_ref().and_then(|image| pick_image(image)),
         filler: false,
         recap: false,
     })
@@ -807,7 +792,11 @@ fn map_anime(resource: &AnimeResource, included: &[MappingResource]) -> Anime {
     // reports no episodes. Kitsu spells this "upcoming" or "tba", both of
     // which `normalize_status` folds into `NOT_YET_RELEASED`.
     let unreleased = status.as_deref() == Some("NOT_YET_RELEASED");
-    let episode_count = if unreleased { None } else { attrs.episode_count };
+    let episode_count = if unreleased {
+        None
+    } else {
+        attrs.episode_count
+    };
 
     Anime {
         id: resource.id.parse().unwrap_or_default(),
@@ -1199,7 +1188,10 @@ fn browse_query(query: &BrowseQuery) -> String {
         // Kitsu takes categories as slugs. Lowercasing is the documented
         // mapping; a multi-word genre keeps its spaces, which urlencode
         // escapes.
-        parts.push(format!("filter[categories]={}", urlencode(&genre.to_lowercase())));
+        parts.push(format!(
+            "filter[categories]={}",
+            urlencode(&genre.to_lowercase())
+        ));
     }
 
     if let Some(format) = query.format {
@@ -1410,11 +1402,24 @@ mod tests {
         assert_eq!(anime.season_year, Some(2013));
         assert_eq!(anime.status.as_deref(), Some("FINISHED"));
         assert_eq!(anime.format.as_deref(), Some("TV"));
-        assert_eq!(anime.description.as_deref(), Some("Centuries ago, mankind was slaughtered."));
-        assert_eq!(anime.trailer.as_ref().map(|t| t.id.as_str()), Some("LHtdKWJdif4"));
-        assert_eq!(anime.trailer.as_ref().map(|t| t.site.as_str()), Some("youtube"));
+        assert_eq!(
+            anime.description.as_deref(),
+            Some("Centuries ago, mankind was slaughtered.")
+        );
+        assert_eq!(
+            anime.trailer.as_ref().map(|t| t.id.as_str()),
+            Some("LHtdKWJdif4")
+        );
+        assert_eq!(
+            anime.trailer.as_ref().map(|t| t.site.as_str()),
+            Some("youtube")
+        );
         assert!(anime.cover_image.as_deref().unwrap().ends_with("large.jpg"));
-        assert!(anime.banner_image.as_deref().unwrap().ends_with("large.jpg"));
+        assert!(anime
+            .banner_image
+            .as_deref()
+            .unwrap()
+            .ends_with("large.jpg"));
     }
 
     #[tokio::test]
@@ -1442,7 +1447,10 @@ mod tests {
         // A work with no `coverImage` has no banner at all. Reporting None is
         // what lets the caller fall back to the cover image.
         let mut json = anime_json("7442", false);
-        json["attributes"].as_object_mut().unwrap().remove("coverImage");
+        json["attributes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("coverImage");
 
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -2132,8 +2140,16 @@ mod tests {
     #[tokio::test]
     async fn by_id_in_ignores_namespaces_it_cannot_address() {
         let provider = KitsuProvider::with_endpoint("http://unused.invalid");
-        assert!(provider.by_id_in(ProviderId::Tmdb, 1).await.unwrap().is_none());
-        assert!(provider.by_id_in(ProviderId::Nyaa, 1).await.unwrap().is_none());
+        assert!(provider
+            .by_id_in(ProviderId::Tmdb, 1)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(provider
+            .by_id_in(ProviderId::Nyaa, 1)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -2171,13 +2187,22 @@ mod tests {
 
     #[test]
     fn status_vocabulary_matches_anilists() {
-        assert_eq!(normalize_status(Some("current")).as_deref(), Some("RELEASING"));
-        assert_eq!(normalize_status(Some("finished")).as_deref(), Some("FINISHED"));
+        assert_eq!(
+            normalize_status(Some("current")).as_deref(),
+            Some("RELEASING")
+        );
+        assert_eq!(
+            normalize_status(Some("finished")).as_deref(),
+            Some("FINISHED")
+        );
         assert_eq!(
             normalize_status(Some("upcoming")).as_deref(),
             Some("NOT_YET_RELEASED")
         );
-        assert_eq!(normalize_status(Some("tba")).as_deref(), Some("NOT_YET_RELEASED"));
+        assert_eq!(
+            normalize_status(Some("tba")).as_deref(),
+            Some("NOT_YET_RELEASED")
+        );
         assert_eq!(normalize_status(Some("weird")), None);
         assert_eq!(normalize_status(None), None);
     }

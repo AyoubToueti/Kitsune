@@ -261,9 +261,7 @@ fn apply(
     episode: Option<u32>,
 ) -> Option<String> {
     // A variant that already states its own season must not be given a second.
-    if variant.states_season
-        && matches!(pattern, Pattern::SeasonEpisode | Pattern::SeasonOnly)
-    {
+    if variant.states_season && matches!(pattern, Pattern::SeasonEpisode | Pattern::SeasonOnly) {
         return None;
     }
 
@@ -386,7 +384,10 @@ pub fn build_queries_in_mode(
 /// and `Show S01E01` would return the same set and only cost an extra request.
 fn push_unique(queries: &mut Vec<String>, candidate: String) {
     let key = candidate.to_lowercase();
-    if !queries.iter().any(|existing| existing.to_lowercase() == key) {
+    if !queries
+        .iter()
+        .any(|existing| existing.to_lowercase() == key)
+    {
         queries.push(candidate);
     }
 }
@@ -457,10 +458,7 @@ mod tests {
     #[test]
     fn split_season_ignores_a_marker_that_is_not_trailing() {
         // Out of scope by decision: only a trailing marker is recognised.
-        assert_eq!(
-            split_season("Show Season 3 Part 2").1,
-            None
-        );
+        assert_eq!(split_season("Show Season 3 Part 2").1, None);
     }
 
     #[test]
@@ -587,10 +585,7 @@ mod tests {
         // rides along with the rest of the title. The `Sxx` spelling is still
         // produced, which is the point: the season number is no longer lost.
         let built = build_queries(&titles(&["Show Season 4 Part 2"]), Some(3), MAX_QUERIES);
-        assert!(
-            built.iter().any(|q| q.contains("S04E03")),
-            "got {built:?}"
-        );
+        assert!(built.iter().any(|q| q.contains("S04E03")), "got {built:?}");
     }
 
     #[test]
@@ -615,7 +610,10 @@ mod tests {
     #[test]
     fn a_season_agnostic_spelling_is_also_searched() {
         let built = build_queries(&titles(&["Attack on Titan"]), Some(5), MAX_QUERIES);
-        assert!(built.contains(&"Attack on Titan 05".to_string()), "got {built:?}");
+        assert!(
+            built.contains(&"Attack on Titan 05".to_string()),
+            "got {built:?}"
+        );
     }
 
     #[test]
@@ -654,21 +652,14 @@ mod tests {
 
     #[test]
     fn a_title_level_search_scopes_to_the_stated_season() {
-        let built = build_queries(
-            &titles(&["Show Season 3"]),
-            None,
-            MAX_QUERIES,
-        );
+        let built = build_queries(&titles(&["Show Season 3"]), None, MAX_QUERIES);
         assert!(built.contains(&"Show S03".to_string()), "got {built:?}");
     }
 
     #[test]
     fn every_title_form_is_searched() {
         let built = build_queries(
-            &titles(&[
-                "Attack on Titan",
-                "Shingeki no Kyojin",
-            ]),
+            &titles(&["Attack on Titan", "Shingeki no Kyojin"]),
             Some(5),
             MAX_QUERIES,
         );
@@ -693,11 +684,7 @@ mod tests {
 
     #[test]
     fn duplicates_are_collapsed_case_insensitively() {
-        let built = build_queries(
-            &titles(&["Show", "show", "SHOW"]),
-            Some(1),
-            MAX_QUERIES,
-        );
+        let built = build_queries(&titles(&["Show", "show", "SHOW"]), Some(1), MAX_QUERIES);
 
         // The three forms are the same work spelled three ways, so they collapse
         // to one spelling per pattern -- three queries, not nine.
@@ -714,8 +701,14 @@ mod tests {
     #[test]
     fn the_sanitized_and_original_spellings_both_survive() {
         let built = build_queries(&titles(&["Re:Zero"]), Some(1), MAX_QUERIES);
-        assert!(built.contains(&"Re:Zero S01E01".to_string()), "got {built:?}");
-        assert!(built.contains(&"Re Zero S01E01".to_string()), "got {built:?}");
+        assert!(
+            built.contains(&"Re:Zero S01E01".to_string()),
+            "got {built:?}"
+        );
+        assert!(
+            built.contains(&"Re Zero S01E01".to_string()),
+            "got {built:?}"
+        );
     }
 
     #[test]

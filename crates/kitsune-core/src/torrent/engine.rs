@@ -360,10 +360,7 @@ pub fn ensure_download_dir(dir: &Path) -> Result<()> {
 /// to that value. It is a dev knob for scripts/dev/low-disk.sh's no-root
 /// mode: the refusal path can be exercised on a healthy disk without sudo.
 pub fn available_space(path: &Path) -> Option<u64> {
-    available_space_floor(
-        probe_available_space(path),
-        fake_available_bytes(),
-    )
+    available_space_floor(probe_available_space(path), fake_available_bytes())
 }
 
 /// The sysinfo walk: the free bytes of the volume with the longest mount
@@ -585,11 +582,7 @@ impl TorrentEngine {
     ///
     /// The file counterpart of [`Self::add_magnet_with_force`], for the
     /// fallback when the reader side-loaded a torrent instead of a magnet.
-    pub async fn add_torrent_file_with_force(
-        &self,
-        path: &Path,
-        force_ram: bool,
-    ) -> Result<usize> {
+    pub async fn add_torrent_file_with_force(&self, path: &Path, force_ram: bool) -> Result<usize> {
         self.add_torrent_file_with_options(path, self.playback_options_for(force_ram))
             .await
     }
@@ -1197,7 +1190,10 @@ mod tests {
     fn disk_mode_playback_options_have_no_storage_factory_or_selection() {
         let opts = playback_options(None);
         assert!(opts.storage_factory.is_none());
-        assert!(opts.only_files.is_none(), "disk playback keeps the historical whole-torrent selection");
+        assert!(
+            opts.only_files.is_none(),
+            "disk playback keeps the historical whole-torrent selection"
+        );
     }
 
     #[test]
@@ -1231,7 +1227,10 @@ mod tests {
         assert!(config.disable_dht);
         assert_eq!(config.listen_port, Some(4242));
         assert_eq!(config.initial_peers, peers);
-        assert_eq!(config.ram.as_ref().map(|r| r.buffer_bytes), Some(64 * 1024 * 1024));
+        assert_eq!(
+            config.ram.as_ref().map(|r| r.buffer_bytes),
+            Some(64 * 1024 * 1024)
+        );
 
         let opts = config.session_options();
         assert!(opts.dht.is_none(), "disable_dht must clear the DHT config");
@@ -1289,7 +1288,8 @@ mod tests {
     #[test]
     #[ignore = "needs scripts/dev/low-disk.sh's tmpfs mount (KITSUNE_LOWDISK_ROOT)"]
     fn tmpfs_mounts_are_visible_to_the_probe() {
-        let root = std::env::var("KITSUNE_LOWDISK_ROOT").unwrap_or_else(|_| "/tmp/kitsune-lowdisk".into());
+        let root =
+            std::env::var("KITSUNE_LOWDISK_ROOT").unwrap_or_else(|_| "/tmp/kitsune-lowdisk".into());
         let downloads = Path::new(&root).join("downloads");
         assert!(
             downloads.is_dir(),

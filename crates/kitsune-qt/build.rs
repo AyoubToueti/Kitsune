@@ -27,6 +27,8 @@ fn main() {
             .qml_file("qml/AvailabilityPopup.qml")
             .qml_file("qml/ActionButton.qml")
             .qml_file("qml/SettingsPopup.qml")
+            .qml_file("qml/CastHelpPopup.qml")
+            .qml_file("qml/CastingOverlay.qml")
             .qml_file("qml/EpisodeWatchModal.qml")
             .qml_file("qml/PlayerControls.qml")
             .qml_file("qml/PlayerSettings.qml")
@@ -136,7 +138,7 @@ fn main() {
     embed_windows_resources();
 }
 
-/// Sets the MSVC flag environment variable so that text assets, C++ files, 
+/// Sets the MSVC flag environment variable so that text assets, C++ files,
 /// and QML files compile using the UTF-8 character encoder on Windows.
 #[cfg(windows)]
 fn configure_msvc_utf8() {
@@ -192,16 +194,19 @@ fn resolve_mpv_include_dir() -> Option<std::path::PathBuf> {
     });
     let root = std::path::PathBuf::from(root);
     let include = root.join("include");
-    
+
     if !include.join("mpv").join("client.h").exists() {
-        panic!("MPV_DIR={} does not contain include/mpv/client.h", root.display());
+        panic!(
+            "MPV_DIR={} does not contain include/mpv/client.h",
+            root.display()
+        );
     }
     Some(include)
 }
 
 #[cfg(not(windows))]
 fn resolve_mpv_include_dir() -> Option<std::path::PathBuf> {
-    // On Unix, pkg-config handles it, but we can explicitly grab the include path 
+    // On Unix, pkg-config handles it, but we can explicitly grab the include path
     // if pkg-config provides it, otherwise rely on system defaults.
     pkg_config::Config::new()
         .probe("mpv")
@@ -219,7 +224,7 @@ fn resolve_mpv_include_dir() -> Option<std::path::PathBuf> {
 ///     paths Nix splits them across.
 ///   * Windows: there is no pkg-config in the default MSVC toolchain and the
 ///     libmpv builds available for Windows ship a bare `libmpv-2.dll`. The
-///     caller supplies a root directory in `MPV_DIR` containing `include/mpv/` 
+///     caller supplies a root directory in `MPV_DIR` containing `include/mpv/`
 ///     and `lib/mpv.lib`, and we point both the linker and the C++ compiler at
 ///     it.
 ///
@@ -257,7 +262,7 @@ fn link_libmpv() {
     });
     let root = std::path::PathBuf::from(root);
     let libdir = root.join("lib");
-    
+
     if !libdir.join("mpv.lib").exists() {
         panic!(
             "MPV_DIR={} does not contain lib/mpv.lib (see the dumpbin/lib recipe in \

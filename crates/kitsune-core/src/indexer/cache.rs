@@ -132,8 +132,11 @@ impl ReleaseCache {
     /// releases whose badge never arrives, since `probeDone` is what stops the
     /// UI waiting.
     pub fn store_probes(&self, releases: &[Release], outcomes: Vec<ProbeOutcome>) {
-        self.probes
-            .store(&probe_key(releases), outcomes, super::super::providers::cache::ttl::RELEASES);
+        self.probes.store(
+            &probe_key(releases),
+            outcomes,
+            super::super::providers::cache::ttl::RELEASES,
+        );
     }
 }
 
@@ -207,14 +210,26 @@ mod tests {
         let preference = ReleasePreference::default();
 
         cache
-            .search(&indexers, &request, &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request,
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
         let after_first = calls.load(Ordering::SeqCst);
         assert!(after_first > 0, "the first search must reach the indexer");
 
         cache
-            .search(&indexers, &request, &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request,
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
 
@@ -233,13 +248,25 @@ mod tests {
         let preference = ReleasePreference::default();
 
         cache
-            .search(&indexers, &request(5), &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request(5),
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
         let after_first = calls.load(Ordering::SeqCst);
 
         cache
-            .search(&indexers, &request(6), &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request(6),
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
 
@@ -261,14 +288,26 @@ mod tests {
         let preference = ReleasePreference::default();
 
         let first = cache
-            .search(&indexers, &request, &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request,
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
         assert!(first.is_empty());
         let after_first = calls.load(Ordering::SeqCst);
 
         cache
-            .search(&indexers, &request, &preference, Duration::from_secs(60), false)
+            .search(
+                &indexers,
+                &request,
+                &preference,
+                Duration::from_secs(60),
+                false,
+            )
             .await
             .unwrap();
 
@@ -334,7 +373,9 @@ mod tests {
             let request = request.clone();
             let preference = preference.clone();
             handles.push(tokio::spawn(async move {
-                cache.search(&indexers, &request, &preference, ttl, false).await
+                cache
+                    .search(&indexers, &request, &preference, ttl, false)
+                    .await
             }));
         }
         for handle in handles {

@@ -163,7 +163,6 @@ mod tests {
         }
     }
 
-
     #[test]
     fn preferred_resolution_outranks_everything_else() {
         let preference = ReleasePreference::default();
