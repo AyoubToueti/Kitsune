@@ -68,6 +68,8 @@ fn main() {
             .qml_file("qml/InlineRetry.qml")
             .qml_file("qml/LoadingMore.qml")
             .qml_file("qml/DragToStatus.qml")
+            .qml_file("qml/UpdateBanner.qml")
+            .qml_file("qml/UpdateDetailsDialog.qml")
             // These are `pragma Singleton`; the qmldir must mark them or QML
             // refuses to import them.
             .qml_file(QmlFile::from("qml/Theme.qml").singleton(true))
@@ -76,6 +78,7 @@ fn main() {
             .qml_file(QmlFile::from("qml/DragState.qml").singleton(true))
             .qml_file(QmlFile::from("qml/TitlePreference.qml").singleton(true))
             .qml_file(QmlFile::from("qml/SpeedTestStore.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/UpdateStore.qml").singleton(true))
             .qml_file(QmlFile::from("qml/DetailCache.qml").singleton(true)),
     )
     .files([
