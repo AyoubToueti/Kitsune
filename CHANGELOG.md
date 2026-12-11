@@ -2,6 +2,15 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.3.1 (2026-12-11)
+
+### Fixes
+
+**build**
+
+- add verification for bundled Qt in deb package and update paths in scripts Fixes #6 ([0ed28b9](https://github.com/AyoubToueti/Kitsune/commit/0ed28b93a23597796f1c27c4bd7cb8c40796d162), 2026-12-11)
+
+
 ## 1.3.0 (2026-12-10)
 
 ### Features
