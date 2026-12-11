@@ -90,9 +90,11 @@ in `packaging/`.
   `HKCU\Software\Classes\kitsune`, and writes an uninstaller.
 - **Linux** — `packaging/linux/build-appimage.sh` assembles an AppDir and runs
   `linuxdeploy --plugin qt`; `packaging/linux/nfpm.yaml` turns the same AppDir
-  into `.deb` and `.rpm`. The launcher script exports `QT_PLUGIN_PATH` and
-  `QML2_IMPORT_PATH` because the Qt tree is installed under
-  `/usr/lib/kitsune`, not beside the binary.
+  into `.deb` and `.rpm`. The binary is installed to `/usr/lib/kitsune/bin`
+  with the Qt libraries, plugins, and QML modules as siblings, so linuxdeploy's
+  `$ORIGIN/../lib` RUNPATH keeps pointing at the bundled Qt. The launcher
+  script exports `QT_PLUGIN_PATH` and `QML2_IMPORT_PATH` for the modules Qt
+  does not find relative to the binary.
 
 ## Notes
 

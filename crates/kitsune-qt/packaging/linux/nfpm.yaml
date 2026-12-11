@@ -25,20 +25,23 @@ license: MIT
 
 depends:
   # linuxdeploy bundles libmpv, ffmpeg, and the Qt runtime into dist/AppDir, and
-  # the binary's RUNPATH ($ORIGIN/../lib) finds them there. Only libc comes from
-  # the host. Debian names it libc6; Fedora/openSUSE name it glibc.
+  # the binary's RUNPATH ($ORIGIN/../lib) finds them after installation only
+  # because it is installed in bin/, beside the bundled lib/. Only libc comes
+  # from the host. Debian names it libc6; Fedora/openSUSE name it glibc.
   - ${SYS_LIBC}
 
 contents:
-  # The launcher goes on PATH; the real binary and its Qt tree live under
-  # /usr/lib/kitsune so the plugins and QML imports can sit next to it.
+  # The launcher goes on PATH; the real binary lives in bin/ under
+  # /usr/lib/kitsune, with the Qt libraries, plugins, and QML imports as
+  # siblings. This mirrors the AppDir's usr/bin + usr/lib layout, so the
+  # RUNPATH linuxdeploy baked in keeps resolving to the bundled Qt.
   - src: crates/kitsune-qt/packaging/linux/kitsune.sh
     dst: /usr/bin/kitsune
     file_info:
       mode: 0755
 
   - src: dist/AppDir/usr/bin/kitsune
-    dst: /usr/lib/kitsune/kitsune
+    dst: /usr/lib/kitsune/bin/kitsune
     file_info:
       mode: 0755
 
@@ -63,8 +66,8 @@ contents:
     type: tree
 
 # A wrapper is required because the Qt plugins and QML imports live under
-# /usr/lib/kitsune, not beside the binary -- Qt only searches relative to the
-# executable, so the paths must be exported.
+# /usr/lib/kitsune, one level above the binary -- Qt only searches the
+# compiled-in prefix for them, so the paths must be exported.
 scripts:
   postinstall: crates/kitsune-qt/packaging/linux/postinstall.sh
   preremove: crates/kitsune-qt/packaging/linux/preremove.sh

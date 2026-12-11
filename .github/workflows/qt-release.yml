@@ -110,6 +110,54 @@ jobs:
           SYS_LIBC=libc6 nfpm package -f crates/kitsune-qt/packaging/linux/nfpm.yaml -p deb
           SYS_LIBC=glibc nfpm package -f crates/kitsune-qt/packaging/linux/nfpm.yaml -p rpm
 
+      - name: Verify deb resolves bundled Qt
+        run: |
+          # The deb installs the binary to /usr/lib/kitsune/bin so that
+          # linuxdeploy's RUNPATH ($ORIGIN/../lib) points at the bundled Qt in
+          # /usr/lib/kitsune/lib. Installing it directly in /usr/lib/kitsune
+          # instead makes that path resolve to /usr/lib/lib, so the loader
+          # silently picks up the host's Qt and QML fails with a module version
+          # error on any machine that has a different Qt minor. Check layout
+          # and resolution here, not just that a package was produced.
+          set -euo pipefail
+
+          deb=$(find . -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb" || { echo "no .deb was produced" >&2; exit 1; }
+
+          root=/tmp/kitsune-deb
+          rm -rf "$root"
+          dpkg-deb -x "$deb" "$root"
+
+          bin="$root/usr/lib/kitsune/bin/kitsune"
+          test -x "$bin" || {
+            echo "error: $bin is missing or not executable" >&2
+            find "$root/usr/lib/kitsune" -maxdepth 2 -type f >&2 || true
+            exit 1
+          }
+
+          grep -q 'exec "$PREFIX/bin/kitsune"' "$root/usr/bin/kitsune" || {
+            echo "error: launcher does not exec /usr/lib/kitsune/bin/kitsune" >&2
+            exit 1
+          }
+
+          # ldd honours the binary's RUNPATH, so this proves the packaged Qt is
+          # found instead of the host's. Drop LD_LIBRARY_PATH so a stray value
+          # on the runner cannot mask a bad RUNPATH. ldd prints the RUNPATH
+          # literally, i.e. ".../kitsune/bin/../lib/...", so canonicalize it
+          # before comparing.
+          ldd_out=$(env -u LD_LIBRARY_PATH ldd "$bin" 2>&1 || true)
+          qtcore=$(printf '%s\n' "$ldd_out" | awk '/libQt6Core\.so\.6/{print $3}')
+          qtcore=$(readlink -f "$qtcore" 2>/dev/null || true)
+          libdir=$(readlink -f "$root/usr/lib/kitsune/lib")
+          case "$qtcore" in
+            "$libdir"/*) ;;
+            *)
+              echo "error: libQt6Core resolves outside the bundle: ${qtcore:-not found}" >&2
+              printf '%s\n' "$ldd_out" | grep Qt6Core >&2 || true
+              exit 1
+              ;;
+          esac
+
       - name: Collect artifacts
         run: |
           mkdir -p out
