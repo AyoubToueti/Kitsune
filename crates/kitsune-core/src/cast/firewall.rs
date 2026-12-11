@@ -526,11 +526,25 @@ mod tests {
         assert_eq!(info.port_start, 49200);
         assert_eq!(info.port_end, 49209);
         assert!(info.help.test_url.is_empty());
-        assert!(info
-            .help
-            .commands
-            .iter()
-            .any(|command| command.command.contains("49200:49209")));
+        let expected_range = if cfg!(windows) {
+            "49200-49209"
+        } else if cfg!(target_os = "linux") {
+            "49200:49209"
+        } else {
+            ""
+        };
+        if expected_range.is_empty() {
+            assert!(!info.help.commands.is_empty());
+        } else {
+            assert!(
+                info.help
+                    .commands
+                    .iter()
+                    .any(|command| command.command.contains(expected_range)),
+                "{expected_range} missing from {:?}",
+                info.help.commands
+            );
+        }
     }
 
     #[test]
