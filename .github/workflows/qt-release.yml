@@ -68,6 +68,7 @@ jobs:
             libgl1-mesa-dev \
             libxkbcommon-dev \
             libfuse2 \
+            xvfb \
             file
 
       - name: Point bindgen at libclang
@@ -165,6 +166,80 @@ jobs:
               exit 1
               ;;
           esac
+
+      - name: Smoke test AppImage
+        run: |
+          set -euo pipefail
+
+          appimage=$(find dist -maxdepth 1 -name '*.AppImage' -print -quit)
+          test -n "$appimage" || { echo "no AppImage was produced" >&2; exit 1; }
+          chmod +x "$appimage"
+
+          rm -f appimage-smoke.png
+          timeout 60s xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            env APPIMAGE_EXTRACT_AND_RUN=1 \
+                KITSUNE_SCREENSHOT="$PWD/appimage-smoke.png" \
+                KITSUNE_SCREENSHOT_DELAY_MS=4000 \
+                KITSUNE_UPDATE_API_BASE=http://127.0.0.1:9 \
+                "$appimage"
+
+          test -s appimage-smoke.png || {
+            echo "AppImage did not produce a screenshot" >&2
+            exit 1
+          }
+
+      - name: Smoke test deb install
+        run: |
+          set -euo pipefail
+
+          deb=$(find . -maxdepth 1 -name '*.deb' -print -quit)
+          test -n "$deb" || { echo "no .deb was produced" >&2; exit 1; }
+
+          sudo apt-get install -y "./$(basename "$deb")"
+
+          test -x /usr/bin/kitsune || {
+            echo "error: /usr/bin/kitsune was not installed" >&2
+            exit 1
+          }
+
+          rm -f deb-smoke.png
+          timeout 60s xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            env KITSUNE_SCREENSHOT="$PWD/deb-smoke.png" \
+                KITSUNE_SCREENSHOT_DELAY_MS=4000 \
+                KITSUNE_UPDATE_API_BASE=http://127.0.0.1:9 \
+                /usr/bin/kitsune
+
+          test -s deb-smoke.png || {
+            echo "installed .deb did not produce a screenshot" >&2
+            exit 1
+          }
+
+          sudo apt-get purge -y kitsune
+
+      - name: Smoke test rpm install
+        run: |
+          set -euo pipefail
+
+          rpm=$(find . -maxdepth 1 -name '*.rpm' -print -quit)
+          test -n "$rpm" || { echo "no .rpm was produced" >&2; exit 1; }
+
+          docker run --rm -v "$PWD:/work:ro" -w /work fedora:latest bash -lc '
+            set -euo pipefail
+            dnf install -y ./"$(basename "$1")"
+            test -x /usr/bin/kitsune
+            test -x /usr/lib/kitsune/bin/kitsune
+            rpm -q kitsune
+          ' bash "$rpm"
+
+      - name: Upload Linux package smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package-smoke
+          path: |
+            appimage-smoke.png
+            deb-smoke.png
+          if-no-files-found: ignore
 
       - name: Collect artifacts
         run: |
@@ -656,6 +731,41 @@ jobs:
             "crates\kitsune-qt\packaging\windows\kitsune-qt.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
           if (-not (Test-Path $out)) { throw "installer was not produced" }
+
+      - name: Smoke test installer
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem -Path "Kitsune_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $installer) { throw "installer not found" }
+
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "installer exited $($install.ExitCode)" }
+
+          $exe = Join-Path $env:LOCALAPPDATA "Programs\Kitsune\kitsune.exe"
+          if (-not (Test-Path $exe)) { throw "$exe was not installed" }
+
+          $shot = Join-Path $PWD "windows-smoke.png"
+          Remove-Item $shot -ErrorAction SilentlyContinue
+          $env:KITSUNE_SCREENSHOT = $shot
+          $env:KITSUNE_SCREENSHOT_DELAY_MS = "4000"
+          $env:KITSUNE_UPDATE_API_BASE = "http://127.0.0.1:9"
+
+          $app = Start-Process -FilePath $exe -PassThru
+          if (-not $app.WaitForExit(60000)) {
+            $app.Kill()
+            throw "installed app did not exit after the screenshot delay"
+          }
+          if ($app.ExitCode -ne 0) { throw "installed app exited $($app.ExitCode)" }
+          if (-not (Test-Path $shot)) { throw "installed app did not produce a screenshot" }
+          if ((Get-Item $shot).Length -lt 1024) { throw "installed app screenshot is empty" }
+
+      - name: Upload Windows install smoke
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-install-smoke
+          path: windows-smoke.png
+          if-no-files-found: ignore
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
