@@ -32,15 +32,23 @@ jobs:
       - name: Derive version
         id: ver
         run: |
-          # workflow_dispatch has no tag; fall back to the workspace version in
-          # the root Cargo.toml, which is the single source of truth.
+          # The compiled-in version comes from [workspace.package], while the
+          # release tag names the artifact. The updater compares the two, so a
+          # mismatch would ship a binary that cannot tell it is outdated.
+          workspace=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$workspace" ]; then echo "could not read [workspace.package] version"; exit 1; fi
+
           if [ "${{ github.ref_type }}" = "tag" ]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            version="${GITHUB_REF_NAME#v}"
+            if [ "$version" != "$workspace" ]; then
+              echo "error: tag v$version does not match workspace version $workspace" >&2
+              echo "bump [workspace.package] version before tagging" >&2
+              exit 1
+            fi
           else
-            v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
-            if [ -z "$v" ]; then echo "could not read [workspace.package] version"; exit 1; fi
-            echo "version=$v" >> "$GITHUB_OUTPUT"
+            version=$workspace
           fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -237,16 +245,21 @@ jobs:
         id: ver
         shell: pwsh
         run: |
+          # Single source of truth: [workspace.package] in the root Cargo.toml.
+          $section = (Get-Content Cargo.toml -Raw) -split '(?m)^\[' |
+            Where-Object { $_ -like 'workspace.package]*' } | Select-Object -First 1
+          $workspace = [regex]::Match($section, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $workspace) { throw "could not read [workspace.package] version" }
+
           if ("${{ github.ref_type }}" -eq "tag") {
-            "version=$("${{ github.ref_name }}".TrimStart('v'))" >> $env:GITHUB_OUTPUT
+            $version = "${{ github.ref_name }}".TrimStart('v')
+            if ($version -ne $workspace) {
+              throw "tag v$version does not match workspace version $workspace; bump [workspace.package] before tagging"
+            }
           } else {
-            # Single source of truth: [workspace.package] in the root Cargo.toml.
-            $section = (Get-Content Cargo.toml -Raw) -split '(?m)^\[' |
-              Where-Object { $_ -like 'workspace.package]*' } | Select-Object -First 1
-            $v = [regex]::Match($section, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-            if (-not $v) { throw "could not read [workspace.package] version" }
-            "version=$v" >> $env:GITHUB_OUTPUT
+            $version = $workspace
           }
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -701,3 +714,54 @@ jobs:
 
             Full changelog: [CHANGELOG.md](https://github.com/AyoubToueti/Kitsune/blob/main/CHANGELOG.md)
           files: "Kitsune_*_x64-setup.exe"
+
+  publish-manifest:
+    name: update manifest
+    # The updater refuses an unverified download, so the release is not usable
+    # in-app until both platform jobs have uploaded their installers.
+    needs: [build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: Check expected asset names
+        run: |
+          set -euo pipefail
+          ls -l out
+          # These names are what `select_asset` looks for. Fail here rather
+          # than publish a manifest the app cannot use.
+          find out -maxdepth 1 -name '*.AppImage' -print -quit | grep -q . || {
+            echo "error: no AppImage in the release artifacts" >&2
+            exit 1
+          }
+          find out -maxdepth 1 -name 'Kitsune_*_x64-setup.exe' -print -quit | grep -q . || {
+            echo "error: no Windows setup exe in the release artifacts" >&2
+            exit 1
+          }
+
+      - name: Generate SHA256SUMS
+        run: ./scripts/gen-update-manifest.sh out SHA256SUMS
+
+      - name: Show manifest
+        run: cat SHA256SUMS
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kitsune-update-manifest
+          path: SHA256SUMS
+          if-no-files-found: error
+
+      - name: Attach manifest to release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: SHA256SUMS
