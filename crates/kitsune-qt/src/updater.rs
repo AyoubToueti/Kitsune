@@ -45,6 +45,16 @@ fn install_appimage(download: &Path) -> Result<()> {
         .filter(|path| !path.as_os_str().is_empty())
         .context("APPIMAGE is not set, so there is no AppImage to replace")?;
 
+    install_appimage_at(&appimage, download, platcompat::restart_app_at)
+}
+
+/// The filesystem half of `install_appimage`, with the path and relaunch
+/// function injected so tests can run it without an actual AppImage launch.
+fn install_appimage_at(
+    appimage: &Path,
+    download: &Path,
+    restart: impl Fn(&str) -> bool,
+) -> Result<()> {
     let dir = appimage
         .parent()
         .context("the AppImage path has no parent directory")?;
@@ -76,7 +86,7 @@ fn install_appimage(download: &Path) -> Result<()> {
     // file is atomic on Linux, but the two-step below is what allows a
     // rollback if the new process cannot be started at all.
     let _ = std::fs::remove_file(&backup);
-    if let Err(err) = std::fs::rename(&appimage, &backup) {
+    if let Err(err) = std::fs::rename(appimage, &backup) {
         let _ = std::fs::remove_file(&staged);
         return Err(err).with_context(|| {
             format!(
@@ -86,8 +96,8 @@ fn install_appimage(download: &Path) -> Result<()> {
         });
     }
 
-    if let Err(err) = std::fs::rename(&staged, &appimage) {
-        let _ = std::fs::rename(&backup, &appimage);
+    if let Err(err) = std::fs::rename(&staged, appimage) {
+        let _ = std::fs::rename(&backup, appimage);
         let _ = std::fs::remove_file(&staged);
         return Err(err).with_context(|| {
             format!(
@@ -98,11 +108,11 @@ fn install_appimage(download: &Path) -> Result<()> {
     }
 
     let path = appimage.to_string_lossy().to_string();
-    if !platcompat::restart_app_at(&path) {
+    if !restart(&path) {
         // The new file is verified, but the launch failed. Restore the old
         // one so the reader is not left with an app that no longer starts.
-        let _ = std::fs::remove_file(&appimage);
-        let _ = std::fs::rename(&backup, &appimage);
+        let _ = std::fs::remove_file(appimage);
+        let _ = std::fs::rename(&backup, appimage);
         bail!("could not relaunch {path}; the previous AppImage was restored");
     }
 
@@ -155,4 +165,76 @@ fn install_windows(installer: &Path) -> Result<()> {
 #[cfg(not(windows))]
 fn install_windows(_installer: &Path) -> Result<()> {
     bail!("Windows installers are not supported on this platform")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::cell::Cell;
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn downloaded(path: PathBuf, install_kind: InstallKind) -> DownloadedUpdate {
+        DownloadedUpdate {
+            version: "9.9.9".to_string(),
+            asset_name: "Kitsune.AppImage".to_string(),
+            install_kind,
+            path,
+        }
+    }
+
+    #[test]
+    fn appimage_install_replaces_the_file_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let appimage = dir.path().join("Kitsune.AppImage");
+        let download = dir.path().join("download.AppImage");
+        std::fs::write(&appimage, b"old build").unwrap();
+        std::fs::write(&download, b"new build").unwrap();
+
+        let expected = appimage.to_string_lossy().into_owned();
+        let launched = Cell::new(None);
+        install_appimage_at(&appimage, &download, |path| {
+            launched.set(Some(path.to_string()));
+            true
+        })
+        .unwrap();
+
+        assert_eq!(launched.take().as_deref(), Some(expected.as_str()));
+        assert_eq!(std::fs::read(&appimage).unwrap(), b"new build");
+        assert_eq!(
+            std::fs::metadata(&appimage).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!dir.path().join(".Kitsune.AppImage.update").exists());
+        assert_eq!(
+            std::fs::read(dir.path().join(".Kitsune.AppImage.old")).unwrap(),
+            b"old build"
+        );
+        assert_eq!(std::fs::read(&download).unwrap(), b"new build");
+    }
+
+    #[test]
+    fn appimage_install_restores_the_old_file_when_relaunch_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let appimage = dir.path().join("Kitsune.AppImage");
+        let download = dir.path().join("download.AppImage");
+        std::fs::write(&appimage, b"old build").unwrap();
+        std::fs::write(&download, b"new build").unwrap();
+
+        let err = install_appimage_at(&appimage, &download, |_| false).unwrap_err();
+
+        assert!(err.to_string().contains("previous AppImage was restored"));
+        assert_eq!(std::fs::read(&appimage).unwrap(), b"old build");
+        assert!(!dir.path().join(".Kitsune.AppImage.update").exists());
+        assert!(!dir.path().join(".Kitsune.AppImage.old").exists());
+    }
+
+    #[test]
+    fn install_refuses_package_managed_and_unknown_builds() {
+        for install_kind in [InstallKind::PackageManaged, InstallKind::Unknown] {
+            let update = downloaded(PathBuf::from("/tmp/Kitsune"), install_kind);
+            let err = install(&update).unwrap_err();
+            assert!(err.to_string().contains("package manager"));
+        }
+    }
 }
