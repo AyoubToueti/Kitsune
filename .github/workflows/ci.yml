@@ -267,6 +267,16 @@ jobs:
             target/release/kitsune.exe
           if-no-files-found: ignore
 
+  update-manifest:
+    name: update manifest
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test SHA256SUMS generation
+        run: ./scripts/test-gen-update-manifest.sh
+
   # A real renderer, not a mock. This is the only job that proves the cast
   # path end-to-end: DIDL metadata, the LAN bridge URL, the renderer actually
   # requesting bytes, and transport controls. Normal `cargo test` skips these
