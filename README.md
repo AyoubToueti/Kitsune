@@ -251,7 +251,25 @@ Windows installer attached:
     git push origin v1.3.0
 
 The tag **must** match the version; `qt-release.yml` derives the installer
-version from the tag name and fails if it cannot.
+version from the tag name and fails if it does not.
+
+The release workflow also publishes a `SHA256SUMS` manifest after both platform
+builds finish. The in-app updater downloads the matching AppImage or Windows
+installer, verifies it against that manifest, and only then offers to install
+and restart. `.deb` and `.rpm` installs are package-manager owned, so the app
+opens the release page instead of replacing them.
+
+To exercise the update UI without cutting a release, serve a fake one:
+
+    node scripts/mock-update.mjs
+
+Then run Kitsune with the printed `KITSUNE_UPDATE_API_BASE` and
+`KITSUNE_UPDATE_INSTALL_KIND` values. The install-kind override also lets a
+`cargo run` build pretend to be an AppImage or a package-managed install; see
+the script header for the exact commands and the throttle-reset note. Clicking
+**Review update**, or Settings → **Release notes**, opens the release-details
+popup, and the mock release includes Markdown notes so the full flow can be
+exercised.
 
 ## Credits
 
