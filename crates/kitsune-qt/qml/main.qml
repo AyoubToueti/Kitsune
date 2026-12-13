@@ -31,6 +31,16 @@ Window {
         Component.onCompleted: backend.initDeepLinkNotify()
     }
 
+    // Give the first page a head start before asking GitHub anything. The
+    // backend also throttles this to once per day and keeps a failed silent
+    // check out of the UI.
+    Timer {
+        interval: 5000
+        running: true
+        repeat: false
+        onTriggered: UpdateStore.autoCheck()
+    }
+
     // A sign-in forwarded by a SECOND launch over D-Bus.
     //
     // The bus service cannot reach this object, so it parks the URL in a
@@ -99,6 +109,10 @@ Window {
     }
 
     function goBack() {
+        if (updateDetails.opened) {
+            updateDetails.close()
+            return
+        }
         if (watchModal.settingsOpen) {
             watchModal.settingsOpen = false
             return
@@ -359,6 +373,7 @@ Window {
             activeRoute: root.navRoute
             canGoBack: root.canGoBack
             canGoForward: root.canGoForward
+            updateAvailable: UpdateStore.available !== null
             onOpenHome: root.goHome()
             onGoBack: root.goBack()
             onGoForward: root.goForward()
@@ -441,6 +456,26 @@ Window {
         id: dragToStatus
         anchors.fill: parent
         visible: DragState.active || DragState.toastVisible
+    }
+
+    // A soft notice rather than a dialog: the reader can keep browsing, and
+    // "Later" hides it for this launch. Reviewing opens the details popup and
+    // dismisses the notice.
+    UpdateBanner {
+        id: updateBanner
+        anchors.top: parent.top
+        anchors.right: parent.right
+        anchors.topMargin: 88
+        anchors.rightMargin: 28
+        z: 60
+        onReviewRequested: {
+            UpdateStore.dismiss()
+            updateDetails.openForUpdate()
+        }
+    }
+
+    UpdateDetailsDialog {
+        id: updateDetails
     }
 
 
@@ -548,6 +583,10 @@ Window {
     SettingsPopup {
         id: settingsPopup
         backend: root.backend
+        onReleaseDetailsRequested: {
+            UpdateStore.dismiss()
+            updateDetails.openForUpdate()
+        }
     }
 
     EpisodeWatchModal {
@@ -570,6 +609,9 @@ Window {
 
     Component.onCompleted: {
         ListStatusStore.setBackend(root.backend)
+
+        // The update notice and the Settings card share one check/download.
+        UpdateStore.setBackend(root.backend)
 
         // The speed test is app-wide: the Settings card and the watch modal
         // share one measurement rather than each running its own.

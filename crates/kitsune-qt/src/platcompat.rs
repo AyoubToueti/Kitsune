@@ -25,6 +25,15 @@ mod ffi {
         /// keep the current window open instead of closing the app.
         #[rust_name = "restart_app"]
         fn kitsuneRestartApp() -> bool;
+
+        /// Relaunch an explicit path (the AppImage) and quit this instance.
+        #[rust_name = "restart_app_at"]
+        fn kitsuneRestartAppAt(path: &str) -> bool;
+
+        /// Quit without spawning a replacement.
+        #[allow(dead_code)]
+        #[rust_name = "quit_app"]
+        fn kitsuneQuitApp();
     }
 }
 
@@ -44,4 +53,15 @@ pub fn reset_numeric_locale() {
 /// the caller should stay running.
 pub fn restart_app() -> bool {
     ffi::restart_app()
+}
+
+/// Relaunch `path` detached, forwarding arguments, then quit.
+pub fn restart_app_at(path: &str) -> bool {
+    ffi::restart_app_at(path)
+}
+
+/// Quit the application without opening a replacement.
+#[cfg(windows)]
+pub fn quit_app() {
+    ffi::quit_app()
 }

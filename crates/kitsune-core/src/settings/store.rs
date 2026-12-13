@@ -157,6 +157,14 @@ pub struct Settings {
     /// written once and survive restarts. Read through [`Settings::cast_port`],
     /// which clamps hand-edited values; 0 asks for an ephemeral port.
     pub cast_port: u16,
+    /// Whether Kitsune quietly asks GitHub for a newer release at startup.
+    ///
+    /// The check is throttled to once every 24 hours by
+    /// [`crate::update::UpdateStateStore`], and a check never installs
+    /// anything: the reader still confirms the download and restart. A manual
+    /// "Check now" in Settings works whatever this says. Defaults to `true`
+    /// because an updater the reader has to discover is not an updater.
+    pub auto_check_updates: bool,
 }
 
 impl Default for Settings {
@@ -208,6 +216,9 @@ impl Default for Settings {
             // volume and break everything else on it.
             disk_reserve_mib: 2048,
             cast_port: crate::torrent::DEFAULT_CAST_PORT,
+            // On by default: a silent, throttled check is how the reader
+            // learns about security fixes without watching the Releases page.
+            auto_check_updates: true,
         }
     }
 }
@@ -436,6 +447,7 @@ mod tests {
             ram_buffer_mib: 128,
             disk_reserve_mib: 512,
             cast_port: 49300,
+            auto_check_updates: false,
         };
 
         store.write(&settings).expect("write");
@@ -620,5 +632,35 @@ mod tests {
 
         store.write(&settings).expect("write");
         assert_eq!(store.read().title_language(), "romaji");
+    }
+
+    #[test]
+    fn automatic_update_checks_default_to_on() {
+        assert!(Settings::default().auto_check_updates);
+    }
+
+    /// A file written before the updater existed must still parse, and must
+    /// opt in to the silent check rather than silently disabling it.
+    #[test]
+    fn a_legacy_file_without_update_settings_checks_by_default() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        let settings = store.read();
+        assert_eq!(settings.theme, "dark");
+        assert!(settings.auto_check_updates);
+    }
+
+    #[test]
+    fn automatic_update_checks_round_trip() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            auto_check_updates: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().auto_check_updates);
     }
 }

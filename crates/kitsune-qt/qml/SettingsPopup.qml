@@ -17,6 +17,8 @@ Popup {
     // Whether a token is stored, from `authStatus`.
     property bool signedIn: false
 
+    signal releaseDetailsRequested()
+
     // True while `onSettingsReady` is populating the controls from disk.
     //
     // Every control auto-saves on change now, and that population step writes
@@ -122,6 +124,7 @@ Popup {
                 ? s.resumeRewindSeconds : 20
             popup.binaryUnitsValue = s.useBinaryUnits === true
             popup.titleLanguageValue = s.titleLanguage || "english"
+            popup.autoCheckUpdatesValue = s.autoCheckUpdates !== false
             // Absent means "the default", which is RAM: an existing reader
             // must keep the behaviour they already have.
             popup.ramStreamingValue = s.ramStreaming !== false
@@ -183,6 +186,9 @@ Popup {
 
     // Whether the speed test reads in MiB/s rather than Mbps.
     property bool binaryUnitsValue: false
+
+    // Whether Kitsune quietly checks GitHub at startup.
+    property bool autoCheckUpdatesValue: true
 
     // Stream playback into RAM instead of writing pieces to disk.
     property bool ramStreamingValue: true
@@ -285,6 +291,7 @@ Popup {
         s.resumeBehavior = popup.resumeValue
         s.useBinaryUnits = popup.binaryUnitsValue
         s.titleLanguage = popup.titleLanguageValue
+        s.autoCheckUpdates = popup.autoCheckUpdatesValue
         s.ramStreaming = popup.ramStreamingValue
         s.ramBufferMib = Math.round(ramBufferBox.value)
         const castPort = parseInt(castPortField.text)
@@ -305,6 +312,96 @@ Popup {
     CastHelpPopup {
         id: castHelpPopup
         backend: popup.backend
+    }
+
+    // Installing closes and reopens the app, so make that explicit before the
+    // reader commits. The download is already verified by this point.
+    Popup {
+        id: installConfirm
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: 400
+        height: 190
+        modal: true
+        focus: true
+        padding: 18
+        closePolicy: Popup.CloseOnEscape
+
+        background: Rectangle {
+            radius: 14
+            color: Theme.surfaceRaised
+            border.width: 1
+            border.color: Theme.borderSubtle
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+
+            Text {
+                Layout.fillWidth: true
+                text: "Install " + (UpdateStore.available ? UpdateStore.available.version : "update") + "?"
+                color: Theme.ink
+                font.pixelSize: 16
+                font.bold: true
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Kitsune will close, install the verified update, and reopen. "
+                    + "Anything playing in the app will stop."
+                color: Theme.inkMuted
+                font.pixelSize: 11
+                wrapMode: Text.WordWrap
+            }
+            Item { Layout.fillHeight: true }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+
+                Item { Layout.fillWidth: true }
+
+                Rectangle {
+                    width: 90; height: 32; radius: 8
+                    color: cancelInstallMouse.containsMouse ? Theme.surfaceHover : "transparent"
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Cancel"
+                        color: Theme.ink
+                        font.pixelSize: 12
+                    }
+                    MouseArea {
+                        id: cancelInstallMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: installConfirm.close()
+                    }
+                }
+
+                Rectangle {
+                    width: 140; height: 32; radius: 8
+                    color: confirmInstallMouse.containsMouse ? Theme.accentHover : Theme.accent
+                    Text {
+                        anchors.centerIn: parent
+                        text: "Install & restart"
+                        color: "white"
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+                    MouseArea {
+                        id: confirmInstallMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            installConfirm.close()
+                            UpdateStore.install()
+                        }
+                    }
+                }
+            }
+        }
     }
 
     FolderDialog {
@@ -474,6 +571,256 @@ Popup {
                                     onClicked: popup.signedIn ? popup.disconnect() : popup.signIn()
                                 }
                             }
+                        }
+                    }
+                }
+
+                // ===== Updates =========================================
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 24
+                    Layout.rightMargin: 24
+                    implicitHeight: updateCol.implicitHeight + 28
+                    radius: 10
+                    color: "transparent"
+                    border.width: 1
+                    border.color: Theme.borderSubtle
+
+                    ColumnLayout {
+                        id: updateCol
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        anchors.margins: 14
+                        spacing: 10
+
+                        Text {
+                            text: "UPDATES"
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            font.bold: true
+                            font.letterSpacing: 1.2
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+
+                                Text {
+                                    text: "Kitsune " + (UpdateStore.currentVersion.length > 0
+                                        ? UpdateStore.currentVersion : "…")
+                                    color: Theme.ink
+                                    font.pixelSize: 13
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: "Downloads are SHA-256 verified before they can be installed."
+                                    color: Theme.inkFaint
+                                    font.pixelSize: 10
+                                    wrapMode: Text.WordWrap
+                                }
+                            }
+
+                            ThemedSwitch {
+                                checked: popup.autoCheckUpdatesValue
+                                onToggled: {
+                                    popup.autoCheckUpdatesValue = checked
+                                    popup.save()
+                                }
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Check for updates automatically at startup (at most once a day)."
+                            color: Theme.inkMuted
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: UpdateStore.statusText().length > 0
+                            text: UpdateStore.statusText()
+                            color: UpdateStore.error.length > 0 ? Theme.danger : Theme.inkMuted
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 8
+                            visible: UpdateStore.downloading
+
+                            readonly property real fraction: UpdateStore.percent() / 100
+
+                            Rectangle {
+                                anchors.fill: parent
+                                radius: 4
+                                color: Theme.surface
+                                border.width: 1
+                                border.color: Theme.borderSubtle
+                            }
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.bottom: parent.bottom
+                                width: Math.max(parent.height, parent.width * parent.fraction)
+                                radius: 4
+                                color: Theme.accent
+
+                                Behavior on width { NumberAnimation { duration: 180 } }
+                            }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: UpdateStore.downloading
+                            text: UpdateStore.downloadedText()
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            // Check now
+                            Rectangle {
+                                width: 100
+                                height: 30
+                                radius: 8
+                                color: checkUpdateMouse.containsMouse && !UpdateStore.checking
+                                    ? Theme.surfaceHover : "transparent"
+                                border.width: 1
+                                border.color: checkUpdateMouse.containsMouse && !UpdateStore.checking
+                                    ? Theme.accent : Theme.borderSubtle
+                                opacity: UpdateStore.checking || UpdateStore.downloading ? 0.5 : 1
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: UpdateStore.checking ? "Checking…" : "Check now"
+                                    color: Theme.ink
+                                    font.pixelSize: 11
+                                }
+                                MouseArea {
+                                    id: checkUpdateMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !UpdateStore.checking && !UpdateStore.downloading
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: UpdateStore.check()
+                                }
+                            }
+
+                            // Download the matching artifact
+                            Rectangle {
+                                width: 130
+                                height: 30
+                                radius: 8
+                                visible: UpdateStore.available !== null
+                                    && UpdateStore.canSelfInstall()
+                                    && !UpdateStore.downloaded
+                                color: downloadUpdateMouse.containsMouse && !UpdateStore.downloading
+                                    ? Theme.accentHover : Theme.accent
+                                opacity: UpdateStore.downloading ? 0.5 : 1
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: UpdateStore.downloading ? "Downloading…" : "Download update"
+                                    color: "white"
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: downloadUpdateMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !UpdateStore.downloading
+                                    cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                                    onClicked: UpdateStore.download()
+                                }
+                            }
+
+                            // Install + restart, only after verification
+                            Rectangle {
+                                width: 140
+                                height: 30
+                                radius: 8
+                                visible: UpdateStore.downloaded
+                                color: installUpdateMouse.containsMouse
+                                    ? Theme.accentHover : Theme.accent
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Install & restart"
+                                    color: "white"
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: installUpdateMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: installConfirm.open()
+                                }
+                            }
+
+                            // Release page, also the only path for deb/rpm
+                            Rectangle {
+                                width: 130
+                                height: 30
+                                radius: 8
+                                visible: UpdateStore.available !== null
+                                color: releasePageMouse.containsMouse
+                                    ? Theme.surfaceHover : "transparent"
+                                border.width: 1
+                                border.color: releasePageMouse.containsMouse
+                                    ? Theme.accent : Theme.borderSubtle
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Release notes"
+                                    color: Theme.ink
+                                    font.pixelSize: 11
+                                }
+                                MouseArea {
+                                    id: releasePageMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: popup.releaseDetailsRequested()
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: UpdateStore.available !== null
+                                && UpdateStore.canSelfInstall()
+                                && !UpdateStore.downloaded
+                            text: "Kitsune will download the new build and ask before restarting."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Text {
+                            Layout.fillWidth: true
+                            visible: UpdateStore.available !== null
+                                && !UpdateStore.canSelfInstall()
+                            text: "This installation is managed by your package manager. "
+                                + "Install the new release from the release page."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
                         }
                     }
                 }

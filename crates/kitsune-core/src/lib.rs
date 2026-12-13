@@ -23,3 +23,4 @@ pub mod settings;
 pub mod torrent;
 pub mod torrent_files;
 pub mod types;
+pub mod update;

@@ -26,6 +26,7 @@ mod netcache;
 mod platcompat;
 mod screenshot;
 mod single_instance;
+mod updater;
 
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QUrl};
 

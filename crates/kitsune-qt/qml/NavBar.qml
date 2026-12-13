@@ -26,6 +26,9 @@ Rectangle {
     // itself when the count is zero.
     property int downloadCount: 0
 
+    // Whether a newer release is waiting. The settings gear shows a dot.
+    property bool updateAvailable: false
+
     signal search(string term)
     signal openHome()
     signal openMyList()
@@ -640,6 +643,21 @@ Rectangle {
                 Behavior on rotation { NumberAnimation { duration: 250; easing.type: Easing.OutQuad } }
             }
 
+            Rectangle {
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.rightMargin: -2
+                anchors.topMargin: -2
+                width: 11
+                height: 11
+                radius: width / 2
+                visible: bar.updateAvailable
+                color: Theme.accent
+                border.width: 2
+                border.color: Theme.surfaceRaised
+                z: 2
+            }
+
             MouseArea {
                 id: settingsMouse
                 anchors.fill: parent
@@ -652,7 +670,7 @@ Rectangle {
             }
 
             ToolTip.visible: settingsMouse.containsMouse
-            ToolTip.text: "Settings"
+            ToolTip.text: bar.updateAvailable ? "Settings · update available" : "Settings"
             ToolTip.delay: 500
         }
     }

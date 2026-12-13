@@ -744,6 +744,62 @@ pub mod qobject {
         #[cxx_name = "restartFailed"]
         fn restart_failed(self: Pin<&mut Self>, message: QString);
 
+        // --- Updates ---------------------------------------------------------
+
+        /// This build's version, for the Settings footer.
+        #[qinvokable]
+        #[cxx_name = "appVersion"]
+        fn app_version(self: Pin<&mut Self>) -> QString;
+
+        /// Ask GitHub Releases for a newer build.
+        ///
+        /// `silent` is the startup path: it honours `autoCheckUpdates` and the
+        /// 24-hour throttle, and reports errors only to the log. A manual check
+        /// always reaches the network and always answers.
+        #[qinvokable]
+        #[cxx_name = "checkForUpdates"]
+        fn check_for_updates(self: Pin<&mut Self>, silent: bool);
+
+        /// Download the update found by the last check. Progress arrives on
+        /// `updateDownloadProgress`; verification happens before the
+        /// `updateDownloaded` signal.
+        #[qinvokable]
+        #[cxx_name = "downloadUpdate"]
+        fn download_update(self: Pin<&mut Self>);
+
+        /// Install the verified update and restart. `.deb`/`.rpm` installs
+        /// report that the release page must be used instead.
+        #[qinvokable]
+        #[cxx_name = "installUpdate"]
+        fn install_update(self: Pin<&mut Self>);
+
+        /// A newer release exists, as JSON `UpdateInfo`.
+        #[qsignal]
+        #[cxx_name = "updateAvailable"]
+        fn update_available(self: Pin<&mut Self>, json: QString);
+        /// A manual check found nothing newer.
+        #[qsignal]
+        #[cxx_name = "updateUpToDate"]
+        fn update_up_to_date(self: Pin<&mut Self>, current: QString);
+        #[qsignal]
+        #[cxx_name = "updateCheckFailed"]
+        fn update_check_failed(self: Pin<&mut Self>, message: QString);
+        /// `{ downloaded, total, percent }`.
+        #[qsignal]
+        #[cxx_name = "updateDownloadProgress"]
+        fn update_download_progress(self: Pin<&mut Self>, json: QString);
+        /// The download finished and its SHA-256 matched the release manifest.
+        /// `{ version, assetName, installKind }`.
+        #[qsignal]
+        #[cxx_name = "updateDownloaded"]
+        fn update_downloaded(self: Pin<&mut Self>, json: QString);
+        #[qsignal]
+        #[cxx_name = "updateDownloadFailed"]
+        fn update_download_failed(self: Pin<&mut Self>, message: QString);
+        #[qsignal]
+        #[cxx_name = "updateInstallFailed"]
+        fn update_install_failed(self: Pin<&mut Self>, message: QString);
+
         // --- Settings results -------------------------------------------------
 
         #[qsignal]
@@ -1197,9 +1253,20 @@ use kitsune_core::types::{
     BrowseQuery, EpisodeInfo, ListFilter, ListStatus, ProviderId, RecommendationRating, Release,
     ReleasePreference, Title,
 };
+use kitsune_core::update::{
+    CheckOutcome, DownloadedUpdate, UpdateInfo, UpdateProgress, UpdateStateStore, Updater,
+};
 
 /// The default page size, mirroring `commands::DEFAULT_LIMIT` in the Tauri app.
 const DEFAULT_LIMIT: u32 = 20;
+
+/// Unix seconds, for the update-check throttle.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
 
 /// A renderer we have started, remembered so transport commands and
 /// `stopCast` can reach it again without resolving the description URL.
@@ -1284,6 +1351,23 @@ pub struct BackendRust {
     tokens: Arc<TokenStore>,
     /// The reader's preferences, read and written by the Qt app.
     settings: Arc<SettingsStore>,
+    /// The GitHub Releases client. `None` only when its HTTP client could not
+    /// be built; update checks then report that instead of crashing startup.
+    updater: Option<Arc<Updater>>,
+    /// When the last successful check happened, so startup checks stay quiet
+    /// for a day without touching the settings file.
+    update_state: Arc<UpdateStateStore>,
+    /// The release the last check found, held backend-side so QML never
+    /// supplies a download URL.
+    available_update: Arc<std::sync::Mutex<Option<UpdateInfo>>>,
+    /// The verified download awaiting installation.
+    downloaded_update: Arc<std::sync::Mutex<Option<DownloadedUpdate>>>,
+    /// Guards against two checks or two downloads at once.
+    update_check_in_flight: Arc<AtomicBool>,
+    update_download_in_flight: Arc<AtomicBool>,
+    /// Set when a manual check arrives while a silent one is running, so the
+    /// running task still answers it instead of leaving a spinner stuck.
+    update_manual_waiting: Arc<AtomicBool>,
     /// The indexers a release search fans out to.
     indexers: Arc<IndexerRegistry>,
     /// A TTL cache in front of `search_all`, so reopening an episode serves
@@ -1452,6 +1536,27 @@ impl Default for BackendRust {
                     None
                 }
             },
+            updater: match Updater::new() {
+                Ok(updater) => {
+                    if updater.api_base() != kitsune_core::update::DEFAULT_API_BASE {
+                        tracing::info!(
+                            "update checks use the override API at {}",
+                            updater.api_base()
+                        );
+                    }
+                    Some(Arc::new(updater))
+                }
+                Err(err) => {
+                    tracing::warn!("update checks unavailable: {err:#}");
+                    None
+                }
+            },
+            update_state: Arc::new(UpdateStateStore::new()),
+            available_update: Arc::new(std::sync::Mutex::new(None)),
+            downloaded_update: Arc::new(std::sync::Mutex::new(None)),
+            update_check_in_flight: Arc::new(AtomicBool::new(false)),
+            update_download_in_flight: Arc::new(AtomicBool::new(false)),
+            update_manual_waiting: Arc::new(AtomicBool::new(false)),
             downloads_restore_started: Arc::new(AtomicBool::new(false)),
             downloads_restore_done: Arc::new(AtomicBool::new(false)),
             restoring_downloads: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -5958,6 +6063,209 @@ impl qobject::Backend {
         self.restart_failed(QString::from(
             "Could not restart automatically. Please close and reopen the app.",
         ));
+    }
+
+    // --- Updates ----------------------------------------------------------
+
+    fn app_version(self: Pin<&mut Self>) -> QString {
+        QString::from(kitsune_core::update::current_version())
+    }
+
+    fn check_for_updates(self: Pin<&mut Self>, silent: bool) {
+        let Some(updater) = self.rust().updater.clone() else {
+            if !silent {
+                self.update_check_failed(QString::from(
+                    "Update checks are unavailable: the HTTP client could not be built.",
+                ));
+            }
+            return;
+        };
+
+        let settings = self.rust().settings.read();
+        let state_store = Arc::clone(&self.rust().update_state);
+        if silent {
+            let now = unix_now();
+            if !settings.auto_check_updates || !state_store.read().is_due(now) {
+                return;
+            }
+        }
+
+        let in_flight = Arc::clone(&self.rust().update_check_in_flight);
+        let manual_waiting = Arc::clone(&self.rust().update_manual_waiting);
+        if in_flight.swap(true, Ordering::SeqCst) {
+            // A silent check may be running. Remember that a manual check is
+            // waiting so that task reports its result instead of staying mute.
+            if !silent {
+                manual_waiting.store(true, Ordering::SeqCst);
+            }
+            return;
+        }
+        if !silent {
+            manual_waiting.store(false, Ordering::SeqCst);
+        }
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let available = Arc::clone(&self.rust().available_update);
+        let downloaded = Arc::clone(&self.rust().downloaded_update);
+        let current = kitsune_core::update::current_version().to_string();
+
+        runtime.spawn(async move {
+            let result = updater.check(&current).await;
+
+            // A successful check resets the 24-hour clock even when there is
+            // no update. Failures do not, so a flaky network is retried next
+            // launch rather than silenced for a day.
+            if result.is_ok() {
+                let mut state = state_store.read();
+                state.record_check(unix_now());
+                if let Err(err) = state_store.write(&state) {
+                    tracing::warn!("could not record the update check: {err:#}");
+                }
+            }
+
+            // Open the gate before reading the waiter flag: a manual click in
+            // this window then starts its own check rather than being lost.
+            in_flight.store(false, Ordering::SeqCst);
+            let announce = !silent || manual_waiting.swap(false, Ordering::SeqCst);
+
+            match result {
+                Ok(CheckOutcome::Available(info)) => {
+                    if let Ok(mut slot) = available.lock() {
+                        *slot = Some(info.clone());
+                    }
+                    // A check invalidates any file downloaded for a previous
+                    // answer; the UI will offer the download again.
+                    if let Ok(mut slot) = downloaded.lock() {
+                        *slot = None;
+                    }
+                    let json = serde_json::to_string(&info).unwrap_or_else(|_| "null".into());
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.update_available(QString::from(&json)));
+                }
+                Ok(CheckOutcome::UpToDate { current }) => {
+                    if let Ok(mut slot) = available.lock() {
+                        *slot = None;
+                    }
+                    if let Ok(mut slot) = downloaded.lock() {
+                        *slot = None;
+                    }
+                    if announce {
+                        let _ = qt_thread.queue(move |qobject| {
+                            qobject.update_up_to_date(QString::from(&current))
+                        });
+                    }
+                }
+                Err(err) => {
+                    // The startup path stays quiet: a failed background check
+                    // is not something the reader can act on.
+                    tracing::warn!("update check failed: {err:#}");
+                    if announce {
+                        let message = format!("{err:#}");
+                        let _ = qt_thread.queue(move |qobject| {
+                            qobject.update_check_failed(QString::from(&message))
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn download_update(self: Pin<&mut Self>) {
+        let Some(updater) = self.rust().updater.clone() else {
+            self.update_download_failed(QString::from(
+                "Update downloads are unavailable: the HTTP client could not be built.",
+            ));
+            return;
+        };
+
+        let info = self
+            .rust()
+            .available_update
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(info) = info else {
+            self.update_download_failed(QString::from(
+                "No update is queued. Check for updates first.",
+            ));
+            return;
+        };
+
+        let in_flight = Arc::clone(&self.rust().update_download_in_flight);
+        if in_flight.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let downloaded = Arc::clone(&self.rust().downloaded_update);
+
+        runtime.spawn(async move {
+            let progress_thread = qt_thread.clone();
+            // One signal per percentage point. A chunk-level signal would be
+            // thousands of queued Qt events for a ~100 MB installer.
+            let mut last_percent = u32::MAX;
+            let result = updater
+                .download(&info, move |progress: UpdateProgress| {
+                    if progress.percent == last_percent {
+                        return;
+                    }
+                    last_percent = progress.percent;
+                    let json = serde_json::to_string(&progress).unwrap_or_default();
+                    let _ = progress_thread.queue(move |qobject| {
+                        qobject.update_download_progress(QString::from(&json))
+                    });
+                })
+                .await;
+
+            match result {
+                Ok(download) => {
+                    let json = serde_json::json!({
+                        "version": download.version,
+                        "assetName": download.asset_name,
+                        "installKind": download.install_kind.as_str(),
+                    })
+                    .to_string();
+                    if let Ok(mut slot) = downloaded.lock() {
+                        *slot = Some(download);
+                    }
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.update_downloaded(QString::from(&json)));
+                }
+                Err(err) => {
+                    tracing::warn!("update download failed: {err:#}");
+                    let message = format!("{err:#}");
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.update_download_failed(QString::from(&message))
+                    });
+                }
+            }
+
+            in_flight.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn install_update(self: Pin<&mut Self>) {
+        let download = self
+            .rust()
+            .downloaded_update
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        let Some(download) = download else {
+            self.update_install_failed(QString::from(
+                "No verified update is ready. Download it first.",
+            ));
+            return;
+        };
+
+        // On success the platform helper relaunches or quits this process, so
+        // there is deliberately no "installed" signal to paint: the window is
+        // already on its way out.
+        if let Err(err) = crate::updater::install(&download) {
+            self.update_install_failed(QString::from(&format!("{err:#}")));
+        }
     }
 
     fn apply_streaming_mode(self: Pin<&mut Self>) {

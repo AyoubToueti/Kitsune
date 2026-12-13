@@ -33,3 +33,14 @@ void kitsuneResetNumericLocale();
 // Rust's `Command` has no "detach from this process group" notion, and a child
 // that dies with its parent would close the window the reader asked to reopen.
 bool kitsuneRestartApp();
+
+// Spawn an explicit executable detached, forwarding this process's arguments,
+// then quit. Used after an AppImage replaces itself: inside an AppImage
+// `applicationFilePath()` points at the temporary mount, not at the AppImage
+// the reader actually launched, so restarting must name `$APPIMAGE` directly.
+// Returns false when the new process could not be started, and nothing is quit.
+bool kitsuneRestartAppAt(rust::Str path);
+
+// Quit without spawning anything. Used after a Windows installer helper has
+// been detached: the helper waits for this PID to exit before replacing files.
+void kitsuneQuitApp();

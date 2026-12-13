@@ -231,6 +231,91 @@ jobs:
       - name: Run tests
         run: cargo test -p kitsune-core -p kitsune-qt
 
+      - name: Test the Windows update helper
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "kitsune-update-helper"
+          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path $tmp | Out-Null
+
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "csc.exe not found" }
+
+          $installerSource = Join-Path $tmp "FakeInstaller.cs"
+          Set-Content -LiteralPath $installerSource -Encoding ascii -Value @(
+            'using System;',
+            'using System.IO;',
+            'public class FakeInstaller {',
+            '    public static int Main(string[] args) {',
+            '        File.WriteAllText(Environment.GetEnvironmentVariable("KITSUNE_TEST_INSTALLER_MARKER"), "ran");',
+            '        if (!File.Exists(Environment.GetEnvironmentVariable("KITSUNE_TEST_PARENT_MARKER"))) return 9;',
+            '        return int.Parse(Environment.GetEnvironmentVariable("KITSUNE_TEST_INSTALLER_EXIT"));',
+            '    }',
+            '}'
+          )
+          $installer = Join-Path $tmp "fake-installer.exe"
+          & $csc /nologo /target:exe "/out:$installer" $installerSource
+          if ($LASTEXITCODE -ne 0) { throw "failed to compile fake installer" }
+
+          $appSource = Join-Path $tmp "FakeApp.cs"
+          Set-Content -LiteralPath $appSource -Encoding ascii -Value @(
+            'using System;',
+            'using System.IO;',
+            'public class FakeApp {',
+            '    public static void Main(string[] args) {',
+            '        File.WriteAllText(Environment.GetEnvironmentVariable("KITSUNE_TEST_APP_MARKER"), "ran");',
+            '    }',
+            '}'
+          )
+          $app = Join-Path $tmp "fake-app.exe"
+          & $csc /nologo /target:exe "/out:$app" $appSource
+          if ($LASTEXITCODE -ne 0) { throw "failed to compile fake app" }
+
+          $parentMarker = Join-Path $tmp "parent-done.txt"
+          $installerMarker = Join-Path $tmp "installer-ran.txt"
+          $appMarker = Join-Path $tmp "app-ran.txt"
+          $env:KITSUNE_TEST_PARENT_MARKER = $parentMarker
+          $env:KITSUNE_TEST_INSTALLER_MARKER = $installerMarker
+          $env:KITSUNE_TEST_APP_MARKER = $appMarker
+          $env:KITSUNE_TEST_INSTALLER_EXIT = "0"
+
+          $escapedParentMarker = $parentMarker.Replace("'", "''")
+          $parentCommand = "Start-Sleep -Milliseconds 1500; Set-Content -LiteralPath '$escapedParentMarker' -Value done"
+          $parent = Start-Process -FilePath "powershell.exe" `
+            -ArgumentList @("-NoProfile", "-Command", $parentCommand) -PassThru
+
+          $helper = "crates\kitsune-qt\packaging\windows\apply-update.ps1"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper `
+            -ParentPid $parent.Id -Installer $installer -AppExe $app `
+            -LogPath (Join-Path $tmp "success.log")
+          if ($LASTEXITCODE -ne 0) { throw "update helper failed with exit $LASTEXITCODE" }
+          if ((Get-Content $installerMarker -Raw).Trim() -ne "ran") {
+            throw "fake installer did not run"
+          }
+          $deadline = (Get-Date).AddSeconds(5)
+          while (-not (Test-Path $appMarker) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+          }
+          if (-not (Test-Path $appMarker)) { throw "update helper did not relaunch the app" }
+
+          Remove-Item $installerMarker, $appMarker -Force
+          $env:KITSUNE_TEST_INSTALLER_EXIT = "7"
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper `
+            -ParentPid $parent.Id -Installer $installer -AppExe $app `
+            -LogPath (Join-Path $tmp "failure.log")
+          if ($LASTEXITCODE -ne 2) { throw "update helper did not report installer failure" }
+          $deadline = (Get-Date).AddSeconds(5)
+          while (-not (Test-Path $appMarker) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+          }
+          if (-not (Test-Path $appMarker)) { throw "update helper did not relaunch after a failed install" }
+          $log = Get-Content (Join-Path $tmp "failure.log") -Raw
+          if ($log -notmatch "installer exited 7") { throw "helper log does not record the installer exit code" }
+          if ($log -notmatch "update failed") { throw "helper log does not record the failed update" }
+          Write-Host "update helper success and failure paths passed"
+          exit 0
+
       # Not gated on warnings: the crate has pre-existing dead-code warnings
       # from the CXX-Qt bridge, and failing on those would hide real errors.
       - name: Clippy
@@ -266,6 +351,16 @@ jobs:
             target/release/kitsune
             target/release/kitsune.exe
           if-no-files-found: ignore
+
+  update-manifest:
+    name: update manifest
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test SHA256SUMS generation
+        run: ./scripts/test-gen-update-manifest.sh
 
   # A real renderer, not a mock. This is the only job that proves the cast
   # path end-to-end: DIDL metadata, the LAN bridge URL, the renderer actually
