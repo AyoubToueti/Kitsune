@@ -314,6 +314,7 @@ jobs:
           if ($log -notmatch "installer exited 7") { throw "helper log does not record the installer exit code" }
           if ($log -notmatch "update failed") { throw "helper log does not record the failed update" }
           Write-Host "update helper success and failure paths passed"
+          exit 0
 
       # Not gated on warnings: the crate has pre-existing dead-code warnings
       # from the CXX-Qt bridge, and failing on those would hide real errors.
