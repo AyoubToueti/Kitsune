@@ -43,5 +43,7 @@ strip = true
 # backoff-stalled peers on resume and stream-aware piece stealing that
 # prioritizes the piece the player is blocked on. Patches live in
 # patches/librqbit-streaming-fixes.patch; see vendor/librqbit/README.md.
+# rust_cast is patched to expose media tracks so Chromecast can load subtitles.
 [patch.crates-io]
 librqbit = { path = "vendor/librqbit" }
+rust_cast = { path = "vendor/rust_cast" }
