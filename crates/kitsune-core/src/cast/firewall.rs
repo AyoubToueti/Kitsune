@@ -175,6 +175,7 @@ pub fn firewall_help_range_for(
     };
     if include_discovery {
         commands.extend(ssdp_commands(os, interface, executable));
+        commands.extend(mdns_commands(os, interface, executable));
     }
 
     FirewallHelp {
@@ -351,6 +352,59 @@ fn ssdp_commands(
     }
 }
 
+fn mdns_commands(
+    os: &str,
+    interface: Option<&str>,
+    executable: Option<&str>,
+) -> Vec<FirewallCommand> {
+    let note = "Only needed when Chromecast discovery finds no devices. mDNS uses multicast 224.0.0.251:5353; Cast control then connects to the TV on TCP 8009.";
+    match os {
+        "linux" => {
+            let ufw = match interface {
+                Some(interface) => {
+                    format!("sudo ufw allow in on {interface} to any port 5353 proto udp")
+                }
+                None => "sudo ufw allow 5353/udp".to_string(),
+            };
+            vec![
+                FirewallCommand {
+                    label: "ufw (mDNS)".to_string(),
+                    command: ufw,
+                    note: note.to_string(),
+                },
+                FirewallCommand {
+                    label: "firewalld (mDNS)".to_string(),
+                    command: "sudo firewall-cmd --permanent --add-port=5353/udp && sudo firewall-cmd --reload".to_string(),
+                    note: note.to_string(),
+                },
+                FirewallCommand {
+                    label: "nftables (mDNS)".to_string(),
+                    command: "sudo nft add rule inet filter input udp dport 5353 accept".to_string(),
+                    note: note.to_string(),
+                },
+                FirewallCommand {
+                    label: "NixOS (mDNS)".to_string(),
+                    command: "networking.firewall.allowedUDPPorts = [ 5353 ];".to_string(),
+                    note: note.to_string(),
+                },
+            ]
+        }
+        "windows" => {
+            let program = executable
+                .map(|path| format!(" -Program \"{path}\""))
+                .unwrap_or_default();
+            vec![FirewallCommand {
+                label: "Windows Defender Firewall (mDNS)".to_string(),
+                command: format!(
+                    "New-NetFirewallRule -DisplayName \"Kitsune mDNS Discovery\" -Direction Inbound{program} -Protocol UDP -LocalPort 5353 -Profile Private -Action Allow"
+                ),
+                note: note.to_string(),
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn macos_commands(executable: Option<&str>) -> Vec<FirewallCommand> {
     let app = executable.unwrap_or("/Applications/Kitsune.app");
     vec![
@@ -499,6 +553,10 @@ mod tests {
             .commands
             .iter()
             .any(|command| command.command.contains("1900")));
+        assert!(help
+            .commands
+            .iter()
+            .any(|command| command.command.contains("5353")));
     }
 
     #[test]
