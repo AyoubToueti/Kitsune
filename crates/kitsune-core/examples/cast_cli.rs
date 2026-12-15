@@ -6,9 +6,10 @@ use kitsune_core::cast::{
     format_hms, parse_hms, CastLoadOptions, CastManager, CastProtocol, MediaDetails,
 };
 use kitsune_core::torrent::{
-    api_for, chromecast_mode, chromecast_stream_url_for, chromecast_subtitle_url_for,
-    find_external_subtitle, local_lan_interface, mime_type_for_filename, probe_url, stream_url_for,
-    ChromecastMode, EngineConfig, HttpBridge, TorrentEngine,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_mode, chromecast_stream_url_for,
+    chromecast_subtitle_url_for, collect_subtitle_tracks, extract_subtitle, local_lan_interface,
+    mime_type_for_filename, probe_url, resolve_subtitle_selection, stream_url_for, ChromecastMode,
+    EngineConfig, HttpBridge, SubtitleCacheKey, SubtitleSelection, SubtitleSource, TorrentEngine,
 };
 use kitsune_core::torrent_files::is_playable;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -92,49 +93,109 @@ async fn main() -> Result<()> {
     let local_url = stream_url_for("127.0.0.1", bridge.port(), id, file_idx, Some(&name));
 
     println!("Probing media...");
-    let (stream_url, subtitle_url, remux, duration_secs) = match device.protocol {
-        CastProtocol::Dlna => {
-            let duration_secs = probe_url(&local_url)
-                .await
-                .ok()
-                .and_then(|probe| probe.duration_secs);
-            (
-                bridge.lan_url_for(id, file_idx, Some(&name))?,
-                None,
-                false,
-                duration_secs,
-            )
-        }
-        CastProtocol::Chromecast => {
-            let (_, lan_ip) =
-                local_lan_interface().context("failed to determine the LAN address")?;
-            let host = lan_ip.to_string();
-            let probe = probe_url(&local_url).await.context("ffprobe failed")?;
-            let mode = chromecast_mode(&probe, &name).context("media is not Cast-compatible")?;
-            let external = find_external_subtitle(&files, file_idx, &name);
-            let subtitle_url = external.as_ref().map(|(subtitle_file_idx, _)| {
-                chromecast_subtitle_url_for(
-                    &host,
-                    bridge.port(),
-                    id,
-                    file_idx,
-                    0,
-                    *subtitle_file_idx,
+    let (stream_url, subtitle_url, subtitle_name, subtitle_language, remux, duration_secs) =
+        match device.protocol {
+            CastProtocol::Dlna => {
+                let duration_secs = probe_url(&local_url)
+                    .await
+                    .ok()
+                    .and_then(|probe| probe.duration_secs);
+                (
+                    bridge.lan_url_for(id, file_idx, Some(&name))?,
+                    None,
+                    None,
+                    None,
+                    false,
+                    duration_secs,
                 )
-            });
-            if probe.has_text_subtitle && subtitle_url.is_none() {
-                println!(
-                    "Embedded subtitles are skipped for Chromecast; add a matching external subtitle file."
-                );
             }
-            (
-                chromecast_stream_url_for(&host, bridge.port(), id, file_idx, 0),
-                subtitle_url,
-                mode == ChromecastMode::Remux,
-                probe.duration_secs,
-            )
-        }
-    };
+            CastProtocol::Chromecast => {
+                let (_, lan_ip) =
+                    local_lan_interface().context("failed to determine the LAN address")?;
+                let host = lan_ip.to_string();
+                let probe = probe_url(&local_url).await.context("ffprobe failed")?;
+                let mode =
+                    chromecast_mode(&probe, &name).context("media is not Cast-compatible")?;
+                let tracks = collect_subtitle_tracks(&probe, &files, file_idx, &name);
+                let selection = if tracks.is_empty() {
+                    SubtitleSelection::Off
+                } else {
+                    println!("Subtitle tracks:");
+                    for track in &tracks {
+                        println!("  {}  ({})", track.id, track.label);
+                    }
+                    println!("  off");
+                    let choice = prompt(&mut stdin, "Subtitle [auto]: ").await?;
+                    let choice = if choice.trim().is_empty() {
+                        "auto"
+                    } else {
+                        choice.trim()
+                    };
+                    SubtitleSelection::parse(choice)?
+                };
+                let selected = resolve_subtitle_selection(selection, &tracks)?;
+                let mut subtitle_url = None;
+                let mut subtitle_name = None;
+                let mut subtitle_language = None;
+                if let Some(track) = selected {
+                    let url = match track.source {
+                        SubtitleSource::Embedded => {
+                            let stream_index = track
+                                .stream_index
+                                .context("embedded subtitle has no stream index")?;
+                            println!("Subtitle will be converted on demand: {}", track.label);
+                            chromecast_embedded_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                id,
+                                file_idx,
+                                0,
+                                stream_index,
+                            )
+                        }
+                        SubtitleSource::External => {
+                            let subtitle_file_idx = track
+                                .file_idx
+                                .context("external subtitle has no file index")?;
+                            let cache_key = SubtitleCacheKey::External {
+                                torrent_id: id,
+                                video_file_id: file_idx,
+                                subtitle_file_idx,
+                            };
+                            let source = stream_url_for(
+                                "127.0.0.1",
+                                bridge.port(),
+                                id,
+                                subtitle_file_idx,
+                                None,
+                            );
+                            println!("Extracting {}...", track.label);
+                            let bytes = extract_subtitle(&source, 0, 0).await?;
+                            bridge.subtitle_cache().insert(cache_key, bytes);
+                            chromecast_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                id,
+                                file_idx,
+                                0,
+                                subtitle_file_idx,
+                            )
+                        }
+                    };
+                    subtitle_url = Some(url);
+                    subtitle_name = Some(track.label);
+                    subtitle_language = track.language;
+                }
+                (
+                    chromecast_stream_url_for(&host, bridge.port(), id, file_idx, 0),
+                    subtitle_url,
+                    subtitle_name,
+                    subtitle_language,
+                    mode == ChromecastMode::Remux,
+                    probe.duration_secs,
+                )
+            }
+        };
 
     let details = MediaDetails {
         duration_secs,
@@ -152,6 +213,8 @@ async fn main() -> Result<()> {
             CastLoadOptions {
                 start_position_secs: 0,
                 subtitle_url: subtitle_url.clone(),
+                subtitle_name: subtitle_name.clone(),
+                subtitle_language: subtitle_language.clone(),
                 remux,
             },
         )

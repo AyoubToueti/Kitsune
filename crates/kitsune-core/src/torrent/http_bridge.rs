@@ -129,6 +129,25 @@ pub fn chromecast_subtitle_url_for(
     url
 }
 
+pub fn chromecast_embedded_subtitle_url_for(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    video_file_idx: usize,
+    start_secs: u64,
+    stream_index: usize,
+) -> String {
+    let mut url =
+        format!("http://{host}:{port}/cast/chromecast/{torrent_id}/{video_file_idx}/subs.vtt");
+    let mut query = vec![format!("stream={stream_index}")];
+    if start_secs > 0 {
+        query.push(format!("start={start_secs}"));
+    }
+    url.push('?');
+    url.push_str(&query.join("&"));
+    url
+}
+
 /// Build a LAN-reachable stream URL for this machine.
 pub fn lan_stream_url(
     port: u16,
@@ -240,6 +259,7 @@ impl BridgeStats {
 pub struct HttpBridge {
     port: u16,
     stats: Arc<BridgeStats>,
+    subtitle_cache: Arc<super::cast_server::SubtitleCache>,
     task: JoinHandle<()>,
 }
 
@@ -278,6 +298,7 @@ impl HttpBridge {
         Ok(Self {
             port: bound_port,
             stats,
+            subtitle_cache: Arc::new(super::cast_server::SubtitleCache::default()),
             task,
         })
     }
@@ -292,7 +313,13 @@ impl HttpBridge {
             .context("failed to read cast stream server address")?
             .port();
         let stats = Arc::new(BridgeStats::default());
-        let app = super::cast_server::router(api, Arc::clone(&stats), bound_port);
+        let subtitle_cache = Arc::new(super::cast_server::SubtitleCache::default());
+        let app = super::cast_server::router(
+            api,
+            Arc::clone(&stats),
+            bound_port,
+            Arc::clone(&subtitle_cache),
+        );
 
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
@@ -303,6 +330,7 @@ impl HttpBridge {
         Ok(Self {
             port: bound_port,
             stats,
+            subtitle_cache,
             task,
         })
     }
@@ -347,6 +375,10 @@ impl HttpBridge {
     /// Request counters for this bridge.
     pub fn stats(&self) -> Arc<BridgeStats> {
         Arc::clone(&self.stats)
+    }
+
+    pub fn subtitle_cache(&self) -> Arc<super::cast_server::SubtitleCache> {
+        Arc::clone(&self.subtitle_cache)
     }
 
     /// Convenience: the URL to open for a given torrent file.
@@ -496,6 +528,10 @@ mod tests {
         assert_eq!(
             chromecast_subtitle_url_for("192.168.1.5", 49200, 7, 2, 0, 3),
             "http://192.168.1.5:49200/cast/chromecast/7/2/subs.vtt?file=3"
+        );
+        assert_eq!(
+            chromecast_embedded_subtitle_url_for("192.168.1.5", 49200, 7, 2, 0, 5),
+            "http://192.168.1.5:49200/cast/chromecast/7/2/subs.vtt?stream=5"
         );
     }
 

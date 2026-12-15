@@ -70,7 +70,7 @@ runtime are bundled, so no separate install is needed.
   Chromecast/Google Cast device on the same network. Includes direct URL entry,
   a fixed port range for durable firewall rules, and in-app firewall
   diagnostics. Chromecast streams are remuxed to fragmented MP4 with ffmpeg and
-  matching external subtitles are exposed as WebVTT.
+  embedded or matching external subtitles are exposed as WebVTT tracks.
 - **AniList sign-in** — OAuth via a `kitsune://` deep link, with the token
   persisted across restarts.
 
@@ -185,13 +185,16 @@ again because some renderers stop playback if `Seek` arrives while paused.
 Chromecast requires `ffmpeg`/`ffprobe` on the Kitsune machine. MP4 files with
 H.264 video and AAC audio (or no audio) are served directly; other containers
 or codecs are remuxed to fragmented MP4 without re-encoding video. Unsupported
-video codecs are reported instead of silently transcoding. Seeking a remuxed
-stream reloads it at the target timestamp, so it buffers from that point.
-A matching external `.srt`, `.vtt`, `.ass`, `.ssa` or `.sub` sidecar is exposed
-as a WebVTT track. Embedded text subtitles are skipped for Chromecast because
-extracting them reads the entire file through the streaming cache and can stall
-video playback. Bitmap subtitles are not supported, and some receivers do not
-render external tracks even though they accept them.
+video codecs are reported instead of silently transcoding. A remuxed stream
+starts from the beginning because the receiver cannot seek a chunked
+fragmented-MP4 response.
+The Cast menu lists embedded text subtitles and matching external `.srt`,
+`.vtt`, `.ass`, `.ssa` or `.sub` sidecars, with Automatic and Off choices.
+External sidecars are converted before the receiver loads the video; embedded
+tracks are converted to WebVTT with ffmpeg on demand when the receiver requests
+the subtitle URL, so video playback is not blocked while a cold torrent scans
+the file. Bitmap subtitles are not supported, and some receivers do not render
+subtitle tracks even though they accept them.
 
 The cast bridge listens on the first free TCP port in **49200-49209** for both
 protocols. Chromecast discovery uses mDNS on UDP 5353 (multicast), and Cast

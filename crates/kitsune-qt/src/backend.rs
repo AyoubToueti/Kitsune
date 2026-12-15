@@ -279,14 +279,25 @@ pub mod qobject {
         #[cxx_name = "getCastHelp"]
         fn get_cast_help(self: Pin<&mut Self>);
 
+        /// List subtitle tracks available for a torrent file.
+        ///
+        /// `request_json` carries `{ torrentId, fileIdx, filename }`. Emits
+        /// `castSubtitlesReady` with a JSON array of tracks, or
+        /// `castSubtitlesFailed`.
+        #[qinvokable]
+        #[cxx_name = "getCastSubtitles"]
+        fn get_cast_subtitles(self: Pin<&mut Self>, request_json: QString);
+
         /// Cast one file of a torrent to a device at `location`.
         ///
         /// `request_json` carries `{ location, torrentId, fileIdx, title,
-        /// filename, durationSecs, sizeBytes, startPositionSecs }`. The
-        /// duration and size populate the DIDL metadata that some renderers
-        /// (BubbleUPnP) use instead of probing the stream. `startPositionSecs`
-        /// is applied with a Seek after Play so the TV continues where the
-        /// local player stopped.
+        /// filename, durationSecs, sizeBytes, startPositionSecs,
+        /// subtitleTrack }`. `subtitleTrack` is an optional track id from
+        /// `castSubtitlesReady`; absent means auto. The duration and size
+        /// populate the DIDL metadata that some renderers (BubbleUPnP) use
+        /// instead of probing the stream. `startPositionSecs` is applied with
+        /// a Seek after Play so the TV continues where the local player
+        /// stopped.
         #[qinvokable]
         #[cxx_name = "startCast"]
         fn start_cast(self: Pin<&mut Self>, request_json: QString);
@@ -1050,6 +1061,16 @@ pub mod qobject {
         #[cxx_name = "castHelpReady"]
         fn cast_help_ready(self: Pin<&mut Self>, json: QString);
 
+        /// Subtitle tracks available for the selected file, as a JSON array.
+        #[qsignal]
+        #[cxx_name = "castSubtitlesReady"]
+        fn cast_subtitles_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Subtitle track discovery failed.
+        #[qsignal]
+        #[cxx_name = "castSubtitlesFailed"]
+        fn cast_subtitles_failed(self: Pin<&mut Self>, message: QString);
+
         /// Casting started. `name` is the renderer's friendly name.
         #[qsignal]
         #[cxx_name = "castStarted"]
@@ -1248,7 +1269,7 @@ use kitsune_core::providers::{
     AniListProvider, AnimeProvider, CachedProvider, FailoverProvider, KitsuProvider,
 };
 use kitsune_core::settings::{MetadataSource, Settings, SettingsStore};
-use kitsune_core::torrent::mime_type_for_filename;
+use kitsune_core::torrent::{mime_type_for_filename, SubtitleSelection};
 use kitsune_core::types::{
     BrowseQuery, EpisodeInfo, ListFilter, ListStatus, ProviderId, RecommendationRating, Release,
     ReleasePreference, Title,
@@ -1324,6 +1345,18 @@ struct CastRequest {
     size_bytes: i64,
     #[serde(default)]
     start_position_secs: i64,
+    #[serde(default)]
+    subtitle_track: Option<String>,
+}
+
+/// A subtitle-track listing request from QML.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CastSubtitlesRequest {
+    torrent_id: i64,
+    file_idx: i64,
+    #[serde(default)]
+    filename: String,
 }
 
 /// The Rust half of `Backend`.
@@ -3222,6 +3255,55 @@ impl qobject::Backend {
         });
     }
 
+    fn get_cast_subtitles(self: Pin<&mut Self>, request_json: QString) {
+        let request: CastSubtitlesRequest = match serde_json::from_str(&request_json.to_string()) {
+            Ok(request) => request,
+            Err(err) => {
+                self.cast_subtitles_failed(QString::from(&format!(
+                    "Invalid subtitle request: {err}"
+                )));
+                return;
+            }
+        };
+        if request.torrent_id < 0 || request.file_idx < 0 {
+            self.cast_subtitles_failed(QString::from(
+                "Subtitles need a torrent that is already playing",
+            ));
+            return;
+        }
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let player = Arc::clone(&self.rust().player);
+        runtime.spawn(async move {
+            let filename = request.filename;
+            let filename_arg = if filename.trim().is_empty() {
+                None
+            } else {
+                Some(filename.as_str())
+            };
+            match player
+                .cast_subtitle_tracks(
+                    request.torrent_id as usize,
+                    request.file_idx as usize,
+                    filename_arg,
+                )
+                .await
+            {
+                Ok(tracks) => {
+                    let json = serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".to_string());
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_subtitles_ready(QString::from(&json)));
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.cast_subtitles_failed(QString::from(&message))
+                    });
+                }
+            }
+        });
+    }
+
     fn start_cast(self: Pin<&mut Self>, request_json: QString) {
         let request: CastRequest = match serde_json::from_str(&request_json.to_string()) {
             Ok(request) => request,
@@ -3240,6 +3322,7 @@ impl qobject::Backend {
             duration_secs,
             size_bytes,
             start_position_secs,
+            subtitle_track,
         } = request;
         let mut title = title;
         let mut filename = filename;
@@ -3257,6 +3340,16 @@ impl qobject::Backend {
         if filename.trim().is_empty() {
             filename = title.clone();
         }
+        let subtitle_selection = match subtitle_track {
+            None => SubtitleSelection::Auto,
+            Some(value) => match SubtitleSelection::parse(&value) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.cast_failed(QString::from(&format!("Invalid subtitle choice: {err:#}")));
+                    return;
+                }
+            },
+        };
 
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
@@ -3288,19 +3381,21 @@ impl qobject::Backend {
                     device.friendly_name
                 );
                 let stream = player
-                    .cast_stream_for(
+                    .cast_stream_with_subtitle(
                         device.protocol,
                         torrent_id as usize,
                         file_idx as usize,
                         Some(filename.as_str()),
+                        subtitle_selection,
                     )
                     .await
                     .map_err(|err| err.to_string())?;
                 tracing::info!(
-                    "cast: stream ready url={} remux={} subtitle={} duration={:?}",
+                    "cast: stream ready url={} remux={} subtitle={} subtitle_name={:?} duration={:?}",
                     stream.url,
                     !stream.direct_play,
                     stream.subtitle_url.is_some(),
+                    stream.subtitle_name,
                     stream.duration_secs
                 );
                 // Record the counter before the renderer is told the URL. The
@@ -3331,6 +3426,8 @@ impl qobject::Backend {
                         CastLoadOptions {
                             start_position_secs: start_position_secs.max(0) as u64,
                             subtitle_url: stream.subtitle_url.clone(),
+                            subtitle_name: stream.subtitle_name.clone(),
+                            subtitle_language: stream.subtitle_language.clone(),
                             remux: !stream.direct_play,
                         },
                     )

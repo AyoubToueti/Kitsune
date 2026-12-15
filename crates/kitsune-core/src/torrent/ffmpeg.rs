@@ -6,14 +6,80 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use futures_util::stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use super::http_bridge::{stream_url_for, with_start_param};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+const SUBTITLE_EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
 const COPY_BUF_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleSource {
+    Embedded,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedSubtitle {
+    pub stream_index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+    pub forced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleTrack {
+    pub id: String,
+    pub label: String,
+    pub language: Option<String>,
+    pub source: SubtitleSource,
+    pub stream_index: Option<usize>,
+    pub file_idx: Option<usize>,
+    pub default: bool,
+    pub forced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleSelection {
+    Auto,
+    Off,
+    Embedded { stream_index: usize },
+    External { file_idx: usize },
+}
+
+impl SubtitleSelection {
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "off" | "none" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            _ => {
+                if let Some(stream) = value.strip_prefix("embedded:") {
+                    return Ok(Self::Embedded {
+                        stream_index: stream
+                            .parse()
+                            .with_context(|| format!("invalid embedded subtitle id {value:?}"))?,
+                    });
+                }
+                if let Some(file) = value.strip_prefix("external:") {
+                    return Ok(Self::External {
+                        file_idx: file
+                            .parse()
+                            .with_context(|| format!("invalid external subtitle id {value:?}"))?,
+                    });
+                }
+                bail!("unknown subtitle selection {value:?}")
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaProbe {
@@ -22,6 +88,7 @@ pub struct MediaProbe {
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
     pub has_text_subtitle: bool,
+    pub subtitle_streams: Vec<EmbeddedSubtitle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,8 +107,28 @@ struct ProbeOutput {
 #[derive(Debug, Deserialize)]
 struct ProbeStream {
     #[serde(default)]
+    index: usize,
+    #[serde(default)]
     codec_type: String,
     codec_name: Option<String>,
+    #[serde(default)]
+    tags: ProbeTags,
+    #[serde(default)]
+    disposition: ProbeDisposition,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProbeTags {
+    language: Option<String>,
+    title: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProbeDisposition {
+    #[serde(default, rename = "default")]
+    is_default: u8,
+    #[serde(default)]
+    forced: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,16 +154,36 @@ pub fn parse_probe_json(json: &str) -> Result<MediaProbe> {
         .iter()
         .find(|stream| stream.codec_type == "audio")
         .and_then(|stream| stream.codec_name.clone());
-    let first_subtitle = output
+    let subtitle_streams = output
         .streams
         .iter()
-        .find(|stream| stream.codec_type == "subtitle");
-    let has_text_subtitle = first_subtitle.is_some_and(|stream| {
-        matches!(
-            stream.codec_name.as_deref(),
-            Some("subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text")
-        )
-    });
+        .filter_map(|stream| {
+            if stream.codec_type != "subtitle" {
+                return None;
+            }
+            let codec = stream.codec_name.as_deref()?;
+            if !is_text_subtitle_codec(codec) {
+                return None;
+            }
+            Some(EmbeddedSubtitle {
+                stream_index: stream.index,
+                codec: codec.to_string(),
+                language: stream
+                    .tags
+                    .language
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                title: stream
+                    .tags
+                    .title
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                default: stream.disposition.is_default != 0,
+                forced: stream.disposition.forced != 0,
+            })
+        })
+        .collect::<Vec<_>>();
+    let has_text_subtitle = !subtitle_streams.is_empty();
 
     Ok(MediaProbe {
         format_name: format.format_name,
@@ -88,7 +195,15 @@ pub fn parse_probe_json(json: &str) -> Result<MediaProbe> {
         video_codec,
         audio_codec,
         has_text_subtitle,
+        subtitle_streams,
     })
+}
+
+fn is_text_subtitle_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text"
+    )
 }
 
 fn format_contains(format_name: &str, wanted: &str) -> bool {
@@ -138,7 +253,7 @@ pub async fn probe_url(url: &str) -> Result<MediaProbe> {
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,codec_name:format=format_name,duration",
+                "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default,forced:format=format_name,duration",
                 "-of",
                 "json",
                 url,
@@ -191,7 +306,7 @@ pub fn remux_args(source_url: &str, start_secs: u64) -> Vec<String> {
     args
 }
 
-pub fn subtitle_args(source_url: &str, start_secs: u64) -> Vec<String> {
+pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: u64) -> Vec<String> {
     let mut args = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into()];
     args.push("error".into());
     if start_secs > 0 {
@@ -202,7 +317,9 @@ pub fn subtitle_args(source_url: &str, start_secs: u64) -> Vec<String> {
         "-i".into(),
         source_url.to_string(),
         "-map".into(),
-        "0:s:0".into(),
+        format!("0:{stream_index}"),
+        "-c:s".into(),
+        "webvtt".into(),
         "-f".into(),
         "webvtt".into(),
         "pipe:1".into(),
@@ -215,6 +332,16 @@ pub fn find_external_subtitle(
     video_file_idx: usize,
     video_name: &str,
 ) -> Option<(usize, String)> {
+    find_external_subtitles(files, video_file_idx, video_name)
+        .into_iter()
+        .next()
+}
+
+pub fn find_external_subtitles(
+    files: &[(usize, String, u64)],
+    video_file_idx: usize,
+    video_name: &str,
+) -> Vec<(usize, String)> {
     let video_stem = Path::new(video_name)
         .file_stem()
         .and_then(|stem| stem.to_str())
@@ -224,7 +351,7 @@ pub fn find_external_subtitle(
     files
         .iter()
         .filter(|(idx, name, _)| *idx != video_file_idx && is_subtitle_file(name))
-        .find(|(_, name, _)| {
+        .filter(|(_, name, _)| {
             let Some(stem) = Path::new(name)
                 .file_stem()
                 .and_then(|stem| stem.to_str())
@@ -241,6 +368,172 @@ pub fn find_external_subtitle(
                 })
         })
         .map(|(idx, name, _)| (*idx, name.clone()))
+        .collect()
+}
+
+pub fn collect_subtitle_tracks(
+    probe: &MediaProbe,
+    files: &[(usize, String, u64)],
+    video_file_idx: usize,
+    video_name: &str,
+) -> Vec<SubtitleTrack> {
+    let mut tracks = Vec::new();
+
+    for (ordinal, subtitle) in probe.subtitle_streams.iter().enumerate() {
+        let language = subtitle
+            .language
+            .as_deref()
+            .map(bcp47_language)
+            .filter(|value| !value.is_empty());
+        let name = subtitle
+            .title
+            .clone()
+            .or_else(|| language.as_deref().map(language_display))
+            .unwrap_or_else(|| format!("Subtitle {}", ordinal + 1));
+        let mut label = format!("{name} · {}", subtitle.codec.to_ascii_uppercase());
+        if subtitle.default {
+            label.push_str(" · default");
+        }
+        if subtitle.forced {
+            label.push_str(" · forced");
+        }
+        tracks.push(SubtitleTrack {
+            id: format!("embedded:{}", subtitle.stream_index),
+            label,
+            language,
+            source: SubtitleSource::Embedded,
+            stream_index: Some(subtitle.stream_index),
+            file_idx: None,
+            default: subtitle.default,
+            forced: subtitle.forced,
+        });
+    }
+
+    let external = find_external_subtitles(files, video_file_idx, video_name);
+    let external_count = external.len();
+    for (file_idx, name) in external {
+        let language = external_language(&name);
+        let display = language
+            .as_deref()
+            .map(language_display)
+            .unwrap_or_else(|| {
+                Path::new(&name)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(&name)
+                    .to_string()
+            });
+        let label = if language.is_some() {
+            format!("{display} · external · sidecar")
+        } else {
+            format!("{display} · external")
+        };
+        tracks.push(SubtitleTrack {
+            id: format!("external:{file_idx}"),
+            label,
+            language,
+            source: SubtitleSource::External,
+            stream_index: None,
+            file_idx: Some(file_idx),
+            default: tracks.is_empty() && external_count > 0,
+            forced: false,
+        });
+    }
+
+    tracks
+}
+
+pub fn default_subtitle_track(tracks: &[SubtitleTrack]) -> Option<&SubtitleTrack> {
+    tracks
+        .iter()
+        .find(|track| track.default)
+        .or_else(|| tracks.first())
+}
+
+pub fn resolve_subtitle_selection(
+    selection: SubtitleSelection,
+    tracks: &[SubtitleTrack],
+) -> Result<Option<SubtitleTrack>> {
+    match selection {
+        SubtitleSelection::Auto => Ok(default_subtitle_track(tracks).cloned()),
+        SubtitleSelection::Off => Ok(None),
+        SubtitleSelection::Embedded { stream_index } => {
+            let found = tracks
+                .iter()
+                .find(|track| {
+                    track.source == SubtitleSource::Embedded
+                        && track.stream_index == Some(stream_index)
+                })
+                .cloned();
+            if found.is_none() {
+                bail!("embedded subtitle stream {stream_index} is not available");
+            }
+            Ok(found)
+        }
+        SubtitleSelection::External { file_idx } => {
+            let found = tracks
+                .iter()
+                .find(|track| {
+                    track.source == SubtitleSource::External && track.file_idx == Some(file_idx)
+                })
+                .cloned();
+            if found.is_none() {
+                bail!("external subtitle file {file_idx} is not available");
+            }
+            Ok(found)
+        }
+    }
+}
+
+fn bcp47_language(code: &str) -> String {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "eng" | "en" => "en",
+        "jpn" | "ja" => "ja",
+        "fre" | "fra" | "fr" => "fr",
+        "ger" | "deu" | "de" => "de",
+        "spa" | "es" => "es",
+        "por" | "pt" => "pt",
+        "ita" | "it" => "it",
+        "rus" | "ru" => "ru",
+        "chi" | "zho" | "zh" => "zh",
+        "kor" | "ko" => "ko",
+        "ara" | "ar" => "ar",
+        "hin" | "hi" => "hi",
+        "und" => "und",
+        other => other,
+    }
+    .to_string()
+}
+
+fn language_display(code: &str) -> String {
+    match code {
+        "en" => "English",
+        "ja" => "Japanese",
+        "fr" => "French",
+        "de" => "German",
+        "es" => "Spanish",
+        "pt" => "Portuguese",
+        "it" => "Italian",
+        "ru" => "Russian",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        "ar" => "Arabic",
+        "hi" => "Hindi",
+        "und" => "Unknown",
+        other => other,
+    }
+    .to_string()
+}
+
+fn external_language(name: &str) -> Option<String> {
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let suffix = stem.rsplit(['.', '_', '-']).next()?;
+    if (2..=3).contains(&suffix.len()) && suffix.chars().all(|ch| ch.is_ascii_alphabetic()) {
+        let code = bcp47_language(suffix);
+        Some(code).filter(|code| !code.is_empty())
+    } else {
+        None
+    }
 }
 
 pub fn is_subtitle_file(name: &str) -> bool {
@@ -319,10 +612,42 @@ pub fn remux_body(source_url: &str, start_secs: u64) -> Result<Body> {
     spawn_process(command, "ffmpeg")
 }
 
-pub fn subtitle_body(source_url: &str, start_secs: u64) -> Result<Body> {
+pub fn subtitle_body(source_url: &str, stream_index: usize, start_secs: u64) -> Result<Body> {
     let mut command = Command::new("ffmpeg");
-    command.args(subtitle_args(source_url, start_secs));
+    command.args(subtitle_args(source_url, stream_index, start_secs));
     spawn_process(command, "ffmpeg")
+}
+
+pub async fn extract_subtitle(
+    source_url: &str,
+    stream_index: usize,
+    start_secs: u64,
+) -> Result<Vec<u8>> {
+    let output = tokio::time::timeout(
+        SUBTITLE_EXTRACT_TIMEOUT,
+        Command::new("ffmpeg")
+            .args(subtitle_args(source_url, stream_index, start_secs))
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("subtitle extraction timed out")?
+    .context("failed to run ffmpeg; install ffmpeg")?;
+
+    if !output.status.success() {
+        bail!(
+            "subtitle extraction failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    if !String::from_utf8_lossy(&output.stdout)
+        .trim_start()
+        .starts_with("WEBVTT")
+    {
+        bail!("subtitle extraction did not produce WebVTT");
+    }
+
+    Ok(output.stdout)
 }
 
 pub fn remux_url(source_url: &str, start_secs: u64) -> String {
@@ -414,11 +739,54 @@ mod tests {
     }
 
     #[test]
-    fn subtitle_args_map_the_first_subtitle_stream() {
-        let args = subtitle_args("http://127.0.0.1:1/a", 0);
+    fn subtitle_args_map_the_requested_stream() {
+        let args = subtitle_args("http://127.0.0.1:1/a", 3, 42);
         let joined = args.join(" ");
-        assert!(joined.contains("-map 0:s:0"));
+        assert!(joined.contains("-ss 42 -i http://127.0.0.1:1/a"));
+        assert!(joined.contains("-map 0:3"));
         assert!(joined.contains("-f webvtt pipe:1"));
+    }
+
+    #[test]
+    fn parses_embedded_subtitle_metadata_and_collects_tracks() {
+        let probe = parse_probe_json(
+            r#"{
+                "streams": [
+                    {"index":0,"codec_type":"video","codec_name":"h264"},
+                    {"index":2,"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"eng","title":"English Signs"},"disposition":{"default":1}},
+                    {"index":3,"codec_type":"subtitle","codec_name":"hdmv_pgs_subtitle","tags":{"language":"jpn"}}
+                ],
+                "format": {"format_name":"matroska,webm","duration":"60.0"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(probe.subtitle_streams.len(), 1);
+        assert_eq!(probe.subtitle_streams[0].stream_index, 2);
+        let files = vec![
+            (0, "Show/Episode 01.mkv".into(), 100),
+            (1, "Show/Episode 01.en.srt".into(), 10),
+        ];
+        let tracks = collect_subtitle_tracks(&probe, &files, 0, "Show/Episode 01.mkv");
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].id, "embedded:2");
+        assert_eq!(tracks[0].language.as_deref(), Some("en"));
+        assert!(tracks[0].default);
+        assert_eq!(tracks[1].id, "external:1");
+        assert_eq!(
+            resolve_subtitle_selection(SubtitleSelection::Embedded { stream_index: 2 }, &tracks)
+                .unwrap()
+                .unwrap()
+                .id,
+            "embedded:2"
+        );
+        assert!(resolve_subtitle_selection(
+            SubtitleSelection::Embedded { stream_index: 99 },
+            &tracks
+        )
+        .is_err());
+        assert!(resolve_subtitle_selection(SubtitleSelection::Off, &tracks)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

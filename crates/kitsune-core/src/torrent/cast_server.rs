@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use axum::routing::get;
 use axum::Router;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::Api;
+use parking_lot::RwLock;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -38,6 +40,36 @@ struct ChromecastPath {
 struct ChromecastQuery {
     start: Option<u64>,
     file: Option<usize>,
+    stream: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubtitleCacheKey {
+    Embedded {
+        torrent_id: usize,
+        video_file_id: usize,
+        stream_index: usize,
+    },
+    External {
+        torrent_id: usize,
+        video_file_id: usize,
+        subtitle_file_idx: usize,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct SubtitleCache {
+    entries: RwLock<HashMap<SubtitleCacheKey, Arc<[u8]>>>,
+}
+
+impl SubtitleCache {
+    pub fn insert(&self, key: SubtitleCacheKey, bytes: Vec<u8>) {
+        self.entries.write().insert(key, Arc::from(bytes));
+    }
+
+    pub fn get(&self, key: SubtitleCacheKey) -> Option<Arc<[u8]>> {
+        self.entries.read().get(&key).cloned()
+    }
 }
 
 #[derive(Clone)]
@@ -45,9 +77,15 @@ struct AppState {
     api: Api,
     stats: Arc<BridgeStats>,
     port: u16,
+    subtitle_cache: Arc<SubtitleCache>,
 }
 
-pub fn router(api: Api, stats: Arc<BridgeStats>, port: u16) -> Router {
+pub fn router(
+    api: Api,
+    stats: Arc<BridgeStats>,
+    port: u16,
+    subtitle_cache: Arc<SubtitleCache>,
+) -> Router {
     Router::new()
         .route("/", get(root))
         .route("/torrents/{id}/stream/{file_id}", get(stream).head(stream))
@@ -63,7 +101,12 @@ pub fn router(api: Api, stats: Arc<BridgeStats>, port: u16) -> Router {
             "/cast/chromecast/{id}/{file_id}/subs.vtt",
             get(chromecast_subtitle).head(chromecast_subtitle),
         )
-        .with_state(AppState { api, stats, port })
+        .with_state(AppState {
+            api,
+            stats,
+            port,
+            subtitle_cache,
+        })
 }
 
 async fn root() -> impl IntoResponse {
@@ -235,10 +278,22 @@ async fn chromecast_subtitle(
         )
             .into_response();
     };
-    let Some(subtitle_file_idx) = query.file else {
+    let key = if let Some(stream_index) = query.stream {
+        SubtitleCacheKey::Embedded {
+            torrent_id,
+            video_file_id: path.file_id,
+            stream_index,
+        }
+    } else if let Some(subtitle_file_idx) = query.file {
+        SubtitleCacheKey::External {
+            torrent_id,
+            video_file_id: path.file_id,
+            subtitle_file_idx,
+        }
+    } else {
         return (
             StatusCode::BAD_REQUEST,
-            "Chromecast subtitles require ?file=<subtitle_idx>; embedded extraction is disabled",
+            "Chromecast subtitles require ?stream=<embedded_idx> or ?file=<sidecar_idx>",
         )
             .into_response();
     };
@@ -258,21 +313,82 @@ async fn chromecast_subtitle(
         return (StatusCode::OK, response_headers).into_response();
     }
 
-    let source = ffmpeg::source_url(app.port, torrent_id, subtitle_file_idx);
     let start = query.start.unwrap_or(0);
+    if start == 0 {
+        if let Some(bytes) = app.subtitle_cache.get(key) {
+            tracing::info!(
+                stream = query.stream,
+                file = query.file,
+                bytes = bytes.len(),
+                "chromecast subtitle served from cache"
+            );
+            response_headers.insert(
+                header::CONTENT_LENGTH,
+                header_value(&bytes.len().to_string()),
+            );
+            return (StatusCode::OK, response_headers, Body::from(bytes.to_vec())).into_response();
+        }
+    }
+
+    let (source, stream_index) = match key {
+        SubtitleCacheKey::Embedded { stream_index, .. } => (
+            ffmpeg::source_url(app.port, torrent_id, path.file_id),
+            stream_index,
+        ),
+        SubtitleCacheKey::External {
+            subtitle_file_idx, ..
+        } => (
+            ffmpeg::source_url(app.port, torrent_id, subtitle_file_idx),
+            0,
+        ),
+    };
     tracing::info!(
-        file = subtitle_file_idx,
+        stream = query.stream,
+        file = query.file,
         start,
-        "chromecast subtitle request"
+        "chromecast subtitle conversion requested"
     );
 
-    match ffmpeg::subtitle_body(&source, start) {
-        Ok(body) => (StatusCode::OK, response_headers, body).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to extract subtitles: {err:#}"),
-        )
-            .into_response(),
+    if matches!(key, SubtitleCacheKey::Embedded { .. }) {
+        return match ffmpeg::subtitle_body(&source, stream_index, start) {
+            Ok(body) => (StatusCode::OK, response_headers, body).into_response(),
+            Err(err) => {
+                tracing::warn!(
+                    stream = query.stream,
+                    "chromecast embedded subtitle conversion failed: {err:#}"
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to extract subtitles: {err:#}"),
+                )
+                    .into_response()
+            }
+        };
+    }
+
+    match ffmpeg::extract_subtitle(&source, stream_index, start).await {
+        Ok(bytes) => {
+            if start == 0 {
+                app.subtitle_cache.insert(key, bytes.clone());
+            }
+            response_headers.insert(
+                header::CONTENT_LENGTH,
+                header_value(&bytes.len().to_string()),
+            );
+            (StatusCode::OK, response_headers, Body::from(bytes)).into_response()
+        }
+        Err(err) => {
+            tracing::warn!(
+                stream = query.stream,
+                file = query.file,
+                "chromecast subtitle extraction failed: {err:#}"
+            );
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to extract subtitles: {err:#}"),
+            )
+                .into_response()
+        }
     }
 }
 

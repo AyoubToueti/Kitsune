@@ -1,6 +1,6 @@
-//! Proves the Chromecast bridge routes: fragmented-MP4 remuxing, external
-//! WebVTT conversion, HEAD handling and `?start=` seek reloads. No Cast device
-//! is needed; ffmpeg and the torrent bridge are enough.
+//! Proves the Chromecast bridge routes: fragmented-MP4 remuxing, embedded and
+//! external WebVTT conversion, cache hits, HEAD handling and `?start=` seek
+//! reloads. No Cast device is needed; ffmpeg and the torrent bridge are enough.
 //!
 //! ```text
 //! cargo test --test chromecast_stream -- --ignored --nocapture
@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use kitsune_core::torrent::{
-    api_for, chromecast_stream_url_for, chromecast_subtitle_url_for, EngineConfig, HttpBridge,
-    TorrentEngine,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_stream_url_for,
+    chromecast_subtitle_url_for, collect_subtitle_tracks, probe_url, stream_url_for, EngineConfig,
+    HttpBridge, SubtitleSource, TorrentEngine,
 };
 
 const TITLE: &str = "Kitsune chromecast test.mkv";
@@ -246,14 +247,55 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
         "subtitle route did not produce WebVTT: {vtt:?}"
     );
 
-    let embedded_url = format!(
+    let malformed_url = format!(
         "http://127.0.0.1:{}/cast/chromecast/{id}/{video_idx}/subs.vtt",
         bridge.port()
     );
+    let malformed = client.get(&malformed_url).send().await?;
+    ensure!(
+        malformed.status() == 400,
+        "subtitle requests without ?file= or ?stream= must be rejected"
+    );
+
+    let local_stream = stream_url_for("127.0.0.1", bridge.port(), id, video_idx, Some(TITLE));
+    let probe = probe_url(&local_stream).await?;
+    let tracks = collect_subtitle_tracks(&probe, &engine.torrent_files(id), video_idx, TITLE);
+    let embedded_track = tracks
+        .iter()
+        .find(|track| track.source == SubtitleSource::Embedded)
+        .context("test media has no embedded text subtitle track")?;
+    let embedded_index = embedded_track
+        .stream_index
+        .context("embedded subtitle track has no stream index")?;
+    let embedded_url = chromecast_embedded_subtitle_url_for(
+        "127.0.0.1",
+        bridge.port(),
+        id,
+        video_idx,
+        0,
+        embedded_index,
+    );
     let embedded = client.get(&embedded_url).send().await?;
     ensure!(
-        embedded.status() == 400,
-        "subtitle requests without ?file= must be rejected"
+        embedded.status() == 200,
+        "embedded subtitle GET must answer 200"
+    );
+    ensure!(
+        embedded
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            == Some("text/vtt; charset=utf-8"),
+        "embedded subtitle content type must be WebVTT"
+    );
+    let embedded_vtt = embedded.text().await?;
+    ensure!(
+        embedded_vtt.trim_start().starts_with("WEBVTT"),
+        "embedded subtitle route did not produce WebVTT: {embedded_vtt:?}"
+    );
+    ensure!(
+        embedded_vtt.contains("Hello from Kitsune"),
+        "embedded subtitle route did not convert the subtitle text: {embedded_vtt:?}"
     );
 
     let seek_subtitle_url =

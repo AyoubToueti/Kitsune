@@ -120,10 +120,12 @@ impl ChromecastState {
         };
 
         tracing::info!(
-            "chromecast: loading media title={:?} type={} remux={} start={current_time} autoplay={autoplay}",
+            "chromecast: loading media title={:?} type={} remux={} start={current_time} autoplay={autoplay} tracks={} active_tracks={:?}",
             media.title,
             media.content_type,
-            media.remux
+            media.remux,
+            media.tracks.len(),
+            media.active_track_ids
         );
         let status = tokio::task::spawn_blocking(move || -> Result<_> {
             let cast = RustCastDevice::connect_without_host_verification(host.clone(), port)
@@ -152,10 +154,11 @@ impl ChromecastState {
             .first()
             .context("Chromecast returned no media status after LOAD")?;
         tracing::info!(
-            "chromecast: LOAD accepted session={} state={} idle={:?}",
+            "chromecast: LOAD accepted session={} state={} idle={:?} subtitle_tracks={}",
             entry.media_session_id,
             player_state_label(entry.player_state),
-            entry.idle_reason
+            entry.idle_reason,
+            entry.media.as_ref().map_or(0, |media| media.tracks.len())
         );
         self.media_session_id
             .store(entry.media_session_id, Ordering::Relaxed);

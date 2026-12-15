@@ -48,6 +48,10 @@ Item {
     property var castHelpCommands: []
     property string castManualLocation: ""
     property var castDevices: []
+    property var castSubtitleTracks: []
+    property string castSubtitleId: "auto"
+    property bool castSubtitlesLoading: false
+    property string castSubtitleError: ""
     // Live renderer state, refreshed by `getCastStatus()` while a cast is up.
     // These keep the HUD and the overlay reading from one source of truth.
     property bool castConnecting: false
@@ -278,6 +282,86 @@ Item {
                 }
             }
 
+            Column {
+                id: castSubtitleColumn
+                visible: !bar.castActive
+                width: castColumn.width
+                spacing: 4
+
+                Text {
+                    text: "SUBTITLES"
+                    color: Theme.inkFaint
+                    font.pixelSize: 9
+                    font.bold: true
+                    font.letterSpacing: 1.0
+                }
+
+                Text {
+                    visible: bar.castSubtitlesLoading
+                    text: "Reading subtitle tracks..."
+                    color: Theme.inkMuted
+                    font.pixelSize: 10
+                }
+
+                Text {
+                    visible: !bar.castSubtitlesLoading && bar.castSubtitleError.length > 0
+                    width: castSubtitleColumn.width
+                    text: bar.castSubtitleError
+                    color: Theme.danger
+                    font.pixelSize: 10
+                    wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    visible: !bar.castSubtitlesLoading
+                             && bar.castSubtitleError.length === 0
+                             && bar.castSubtitleTracks.length === 0
+                    text: "No subtitle tracks found."
+                    color: Theme.inkMuted
+                    font.pixelSize: 10
+                }
+
+                Repeater {
+                    model: !bar.castSubtitlesLoading
+                           && bar.castSubtitleError.length === 0
+                           && bar.castSubtitleTracks.length > 0
+                           ? bar.castSubtitleOptions() : []
+                    delegate: Rectangle {
+                        id: castSubtitleRow
+                        required property var modelData
+                        width: castSubtitleColumn.width
+                        height: 30
+                        radius: 6
+                        color: castSubtitleMouse.containsMouse
+                               ? Theme.glassFillHover : "transparent"
+                        border.width: bar.castSubtitleId === modelData.id ? 1 : 0
+                        border.color: Theme.accent
+
+                        Text {
+                            anchors.left: parent.left
+                            anchors.leftMargin: 8
+                            anchors.right: parent.right
+                            anchors.rightMargin: 8
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: modelData.label
+                            color: bar.castSubtitleId === modelData.id
+                                   ? Theme.accent : Theme.ink
+                            font.pixelSize: 10
+                            elide: Text.ElideRight
+                        }
+
+                        MouseArea {
+                            id: castSubtitleMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            enabled: !bar.castBusy
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: bar.castSubtitleId = castSubtitleRow.modelData.id
+                        }
+                    }
+                }
+            }
+
             Text {
                 visible: bar.castDiscovering
                 text: "Searching for cast devices..."
@@ -495,10 +579,39 @@ Item {
             bar.castError = message
         }
 
+        function onCastSubtitlesReady(json) {
+            bar.castSubtitlesLoading = false
+            bar.castSubtitleError = ""
+            try {
+                bar.castSubtitleTracks = JSON.parse(json) || []
+            } catch (e) {
+                bar.castSubtitleTracks = []
+                bar.castSubtitleError = "Could not read subtitle tracks"
+                return
+            }
+            if (bar.castSubtitleId !== "auto" && bar.castSubtitleId !== "off") {
+                var found = false
+                for (var i = 0; i < bar.castSubtitleTracks.length; i++) {
+                    if (bar.castSubtitleTracks[i].id === bar.castSubtitleId) {
+                        found = true
+                        break
+                    }
+                }
+                if (!found) bar.castSubtitleId = "auto"
+            }
+        }
+
+        function onCastSubtitlesFailed(message) {
+            bar.castSubtitlesLoading = false
+            bar.castSubtitleTracks = []
+            bar.castSubtitleError = message
+        }
+
         function onCastStarted(name) {
             bar.castBusy = false
             bar.castConnecting = false
             bar.castActive = true
+            bar.castSubtitlesLoading = false
             bar.castDeviceName = name
             bar.castError = ""
             bar.castWarning = ""
@@ -789,9 +902,36 @@ Item {
         bar.castError = ""
         bar.castWarning = ""
         castPopup.open()
-        if (!bar.castActive && !bar.castDiscovering && !bar.castBusy) {
-            bar.discoverCasts()
+        if (!bar.castActive && !bar.castBusy) {
+            bar.loadCastSubtitles()
+            if (!bar.castDiscovering) bar.discoverCasts()
         }
+    }
+
+    function castSubtitleOptions() {
+        var options = [{ id: "auto", label: "Automatic" }]
+        for (var i = 0; i < bar.castSubtitleTracks.length; i++) {
+            var track = bar.castSubtitleTracks[i]
+            if (track && track.id) {
+                options.push({ id: track.id, label: track.label || track.id })
+            }
+        }
+        options.push({ id: "off", label: "Off" })
+        return options
+    }
+
+    function loadCastSubtitles() {
+        if (bar.backend === null || bar.torrentId < 0 || bar.fileIdx < 0) return
+        const file = bar.currentFile()
+        const filename = file && file.name ? file.name : ""
+        bar.castSubtitlesLoading = true
+        bar.castSubtitleError = ""
+        bar.castSubtitleTracks = []
+        bar.backend.getCastSubtitles(JSON.stringify({
+            torrentId: bar.torrentId,
+            fileIdx: bar.fileIdx,
+            filename: filename
+        }))
     }
 
     function discoverCasts() {
@@ -842,7 +982,8 @@ Item {
             filename: filename,
             durationSecs: duration,
             sizeBytes: size,
-            startPositionSecs: startPosition
+            startPositionSecs: startPosition,
+            subtitleTrack: bar.castSubtitleId
         }))
     }
 

@@ -176,6 +176,8 @@ pub struct CastSession {
 pub struct CastLoadOptions {
     pub start_position_secs: u64,
     pub subtitle_url: Option<String>,
+    pub subtitle_name: Option<String>,
+    pub subtitle_language: Option<String>,
     pub remux: bool,
 }
 
@@ -785,7 +787,14 @@ impl CastManager {
                 );
                 let tracks = options
                     .subtitle_url
-                    .map(|url| vec![chromecast::track(1, url, "Subtitles", "und")])
+                    .map(|url| {
+                        vec![chromecast::track(
+                            1,
+                            url,
+                            options.subtitle_name.as_deref().unwrap_or("Subtitles"),
+                            options.subtitle_language.as_deref().unwrap_or("und"),
+                        )]
+                    })
                     .unwrap_or_default();
                 let active_track_ids = if tracks.is_empty() {
                     Vec::new()

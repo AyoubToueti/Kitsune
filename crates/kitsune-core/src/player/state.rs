@@ -17,9 +17,11 @@ use tokio::sync::{OnceCell, RwLock};
 use crate::cast::CastProtocol;
 use crate::settings::SettingsStore;
 use crate::torrent::{
-    api_for, chromecast_stream_url_for, chromecast_subtitle_url_for, find_external_subtitle,
-    local_lan_interface, probe_url, stream_url_for, BridgeStats, ChromecastMode, EngineConfig,
-    HttpBridge, RamBufferConfig, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_stream_url_for,
+    chromecast_subtitle_url_for, collect_subtitle_tracks, extract_subtitle, local_lan_interface,
+    probe_url, resolve_subtitle_selection, stream_url_for, BridgeStats, ChromecastMode,
+    EngineConfig, HttpBridge, RamBufferConfig, SubtitleCacheKey, SubtitleSelection, SubtitleSource,
+    SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -169,6 +171,8 @@ pub struct CastStream {
     pub stats: Arc<BridgeStats>,
     pub protocol: CastProtocol,
     pub subtitle_url: Option<String>,
+    pub subtitle_name: Option<String>,
+    pub subtitle_language: Option<String>,
     pub direct_play: bool,
     pub duration_secs: Option<u64>,
 }
@@ -1275,6 +1279,50 @@ impl PlayerState {
         file_idx: usize,
         filename: Option<&str>,
     ) -> Result<CastStream> {
+        self.cast_stream_with_subtitle(
+            protocol,
+            torrent_id,
+            file_idx,
+            filename,
+            SubtitleSelection::Off,
+        )
+        .await
+    }
+
+    pub async fn cast_subtitle_tracks(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<Vec<SubtitleTrack>> {
+        let session = self.session().await?;
+        let source = stream_url_for(
+            "127.0.0.1",
+            session.bridge.port(),
+            torrent_id,
+            file_idx,
+            filename,
+        );
+        let probe = probe_url(&source)
+            .await
+            .context("failed to probe media for subtitles")?;
+        let files = session.engine.torrent_files(torrent_id);
+        Ok(collect_subtitle_tracks(
+            &probe,
+            &files,
+            file_idx,
+            filename.unwrap_or_default(),
+        ))
+    }
+
+    pub async fn cast_stream_with_subtitle(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+    ) -> Result<CastStream> {
         let (interface, lan_ip) =
             local_lan_interface().context("failed to determine the LAN address for casting")?;
         let settings = match self.inner.settings.as_ref() {
@@ -1295,6 +1343,8 @@ impl PlayerState {
 
         let host = lan_ip.to_string();
         let mut subtitle_url = None;
+        let mut subtitle_name = None;
+        let mut subtitle_language = None;
         let mut direct_play = true;
         let mut duration_secs = None;
 
@@ -1312,29 +1362,87 @@ impl PlayerState {
                     .context("media is not Chromecast-compatible")?;
                 direct_play = mode == ChromecastMode::Direct;
                 duration_secs = probe.duration_secs;
-                let external = find_external_subtitle(
-                    &session.engine.torrent_files(torrent_id),
-                    file_idx,
-                    filename.unwrap_or_default(),
-                );
-                // Embedded subtitle extraction reads the whole file through the
-                // streaming cache and races video playback. Only expose external
-                // sidecar files to Chromecast so the RAM reader stays ahead of
-                // video instead of racing it.
-                if let Some((subtitle_file_idx, _)) = external.as_ref() {
-                    subtitle_url = Some(chromecast_subtitle_url_for(
-                        &host,
-                        bridge.port(),
-                        torrent_id,
-                        file_idx,
-                        0,
-                        *subtitle_file_idx,
-                    ));
+                let files = session.engine.torrent_files(torrent_id);
+                let tracks =
+                    collect_subtitle_tracks(&probe, &files, file_idx, filename.unwrap_or_default());
+                let external_count = tracks
+                    .iter()
+                    .filter(|track| track.source == SubtitleSource::External)
+                    .count();
+                let selected = resolve_subtitle_selection(subtitle, &tracks)?;
+                if let Some(track) = selected {
+                    let subtitle_url_value = match track.source {
+                        SubtitleSource::Embedded => {
+                            let stream_index = track
+                                .stream_index
+                                .context("selected embedded subtitle has no stream index")?;
+                            tracing::info!(
+                                subtitle = %track.label,
+                                stream_index,
+                                "chromecast embedded subtitle will be converted on demand"
+                            );
+                            chromecast_embedded_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                torrent_id,
+                                file_idx,
+                                0,
+                                stream_index,
+                            )
+                        }
+                        SubtitleSource::External => {
+                            let subtitle_file_idx = track
+                                .file_idx
+                                .context("selected external subtitle has no file index")?;
+                            let cache_key = SubtitleCacheKey::External {
+                                torrent_id,
+                                video_file_id: file_idx,
+                                subtitle_file_idx,
+                            };
+                            let subtitle_source = stream_url_for(
+                                "127.0.0.1",
+                                bridge.port(),
+                                torrent_id,
+                                subtitle_file_idx,
+                                None,
+                            );
+                            tracing::info!(
+                                subtitle = %track.label,
+                                "chromecast external subtitle pre-extraction started"
+                            );
+                            let bytes = extract_subtitle(&subtitle_source, 0, 0)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to extract subtitle {} for Chromecast",
+                                        track.label
+                                    )
+                                })?;
+                            tracing::info!(
+                                subtitle = %track.label,
+                                bytes = bytes.len(),
+                                "chromecast external subtitle pre-extraction finished"
+                            );
+                            bridge.subtitle_cache().insert(cache_key, bytes);
+                            chromecast_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                torrent_id,
+                                file_idx,
+                                0,
+                                subtitle_file_idx,
+                            )
+                        }
+                    };
+                    subtitle_url = Some(subtitle_url_value);
+                    subtitle_name = Some(track.label);
+                    subtitle_language = track.language;
                 }
                 tracing::info!(
-                    embedded_subtitles = probe.has_text_subtitle,
-                    external_subtitle = external.is_some(),
+                    embedded_subtitles = probe.subtitle_streams.len(),
+                    external_subtitles = external_count,
                     subtitle_offered = subtitle_url.is_some(),
+                    subtitle = subtitle_name.as_deref().unwrap_or("-"),
                     "chromecast subtitle selection"
                 );
                 chromecast_stream_url_for(&host, bridge.port(), torrent_id, file_idx, 0)
@@ -1349,6 +1457,8 @@ impl PlayerState {
             stats: bridge.stats(),
             protocol,
             subtitle_url,
+            subtitle_name,
+            subtitle_language,
             direct_play,
             duration_secs,
         })
@@ -2050,8 +2160,6 @@ mod tests {
         );
     }
 
-    /// A hold alone must not report a removal as due: nothing asked for one.
-    #[test]
     /// Without a settings store the built-in defaults decide, and those say
     /// RAM: a play must not be quietly downgraded to disk.
     #[test]
@@ -2133,6 +2241,8 @@ mod tests {
         );
     }
 
+    /// A hold alone must not report a removal as due: nothing asked for one.
+    #[test]
     fn release_without_a_request_does_not_remove() {
         let mut holds = Holds::default();
         holds.hold(5);
