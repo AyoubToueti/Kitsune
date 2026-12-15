@@ -1,4 +1,4 @@
-//! Optional smoke test against a real DLNA renderer.
+//! Optional smoke test against a real DLNA renderer or Chromecast.
 //!
 //! It only runs when a renderer is reachable and `KITSUNE_CAST_DEVICE` names
 //! it (friendly name, UDN, location or a direct description URL). Set
@@ -37,13 +37,24 @@ async fn discovers_and_queries_a_real_renderer() -> Result<()> {
     };
 
     let manager = CastManager::new();
-    let device = if wanted.starts_with("http://") || wanted.starts_with("https://") {
+    let device = if wanted.starts_with("http://")
+        || wanted.starts_with("https://")
+        || wanted.starts_with("chromecast://")
+        || wanted.starts_with("cast://")
+    {
         manager.device_from_location(&wanted).await?
     } else {
         let devices = manager.discover_devices(Duration::from_secs(5)).await?;
         let names = devices
             .iter()
-            .map(|device| format!("{} ({})", device.friendly_name, device.location))
+            .map(|device| {
+                format!(
+                    "{} [{}] ({})",
+                    device.friendly_name,
+                    device.protocol.as_str(),
+                    device.location
+                )
+            })
             .collect::<Vec<_>>();
         println!("renderers: {names:?}");
 
@@ -55,7 +66,7 @@ async fn discovers_and_queries_a_real_renderer() -> Result<()> {
             .with_context(|| format!("renderer {wanted:?} not found among {names:?}"))?
     };
 
-    let session = manager.connect(&device);
+    let session = manager.connect(&device).await?;
     let info = session.get_position_info().await?;
     println!(
         "{}: track={} rel_time={} duration={:?}",
