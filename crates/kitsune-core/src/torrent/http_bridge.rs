@@ -32,7 +32,7 @@ use tokio::task::JoinHandle;
 /// the same URLs, and so the number is not a new invention to remember.
 pub const DEFAULT_STREAM_PORT: u16 = 3030;
 
-/// First port tried for the LAN/DLNA cast bridge.
+/// First port tried for the LAN cast bridge (DLNA and Chromecast).
 ///
 /// A fixed range (rather than an ephemeral port) lets a firewall rule keep
 /// working across restarts. The UI always shows the port that was actually
@@ -47,7 +47,7 @@ pub fn bind_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
 }
 
-/// Address the LAN/DLNA bridge binds to.
+/// Address the LAN cast bridge binds to.
 pub fn lan_bind_addr(port: u16) -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], port))
 }
@@ -81,6 +81,51 @@ pub fn stream_url_for(
         }
     }
 
+    url
+}
+
+pub fn with_start_param(url: &str, start_secs: u64) -> String {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let mut parts: Vec<&str> = query
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("start="))
+        .collect();
+    let start = format!("start={start_secs}");
+    parts.push(&start);
+    format!("{base}?{}", parts.join("&"))
+}
+
+pub fn chromecast_stream_url_for(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    start_secs: u64,
+) -> String {
+    let url = format!("http://{host}:{port}/cast/chromecast/{torrent_id}/{file_idx}/stream.mp4");
+    if start_secs > 0 {
+        with_start_param(&url, start_secs)
+    } else {
+        url
+    }
+}
+
+pub fn chromecast_subtitle_url_for(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    video_file_idx: usize,
+    start_secs: u64,
+    subtitle_file_idx: usize,
+) -> String {
+    let mut url =
+        format!("http://{host}:{port}/cast/chromecast/{torrent_id}/{video_file_idx}/subs.vtt");
+    let mut query = vec![format!("file={subtitle_file_idx}")];
+    if start_secs > 0 {
+        query.push(format!("start={start_secs}"));
+    }
+    url.push('?');
+    url.push_str(&query.join("&"));
     url
 }
 
@@ -237,21 +282,21 @@ impl HttpBridge {
         })
     }
 
-    /// Bind the DLNA-aware LAN listener and start serving.
+    /// Bind the cast-aware LAN listener and start serving.
     pub async fn start_on(api: Api, addr: SocketAddr) -> Result<Self> {
         let listener = TokioTcpListener::bind(addr)
             .await
-            .with_context(|| format!("failed to bind DLNA stream server on {addr}"))?;
+            .with_context(|| format!("failed to bind cast stream server on {addr}"))?;
         let bound_port = listener
             .local_addr()
-            .context("failed to read DLNA stream server address")?
+            .context("failed to read cast stream server address")?
             .port();
         let stats = Arc::new(BridgeStats::default());
-        let app = super::dlna_server::router(api, Arc::clone(&stats));
+        let app = super::cast_server::router(api, Arc::clone(&stats), bound_port);
 
         let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
-                tracing::error!("DLNA stream server stopped: {err:#}");
+                tracing::error!("cast stream server stopped: {err:#}");
             }
         });
 
@@ -262,7 +307,7 @@ impl HttpBridge {
         })
     }
 
-    /// Bind the DLNA-aware stream server to `0.0.0.0`.
+    /// Bind the cast-aware stream server to `0.0.0.0`.
     pub async fn start_lan(api: Api, port: u16) -> Result<Self> {
         Self::start_on(api, lan_bind_addr(port)).await
     }
@@ -428,6 +473,30 @@ mod tests {
     #[test]
     fn bridge_disallows_torrent_creation() {
         assert!(!bridge_options().allow_create);
+    }
+
+    #[test]
+    fn with_start_replaces_an_existing_start() {
+        assert_eq!(
+            with_start_param("http://10.0.0.2:1/a?start=5&x=1", 9),
+            "http://10.0.0.2:1/a?x=1&start=9"
+        );
+        assert_eq!(
+            with_start_param("http://10.0.0.2:1/a", 9),
+            "http://10.0.0.2:1/a?start=9"
+        );
+    }
+
+    #[test]
+    fn chromecast_urls_use_mp4_and_vtt_routes() {
+        assert_eq!(
+            chromecast_stream_url_for("192.168.1.5", 49200, 7, 2, 90),
+            "http://192.168.1.5:49200/cast/chromecast/7/2/stream.mp4?start=90"
+        );
+        assert_eq!(
+            chromecast_subtitle_url_for("192.168.1.5", 49200, 7, 2, 0, 3),
+            "http://192.168.1.5:49200/cast/chromecast/7/2/subs.vtt?file=3"
+        );
     }
 
     #[test]
