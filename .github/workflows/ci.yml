@@ -426,5 +426,5 @@ jobs:
         run: |
           xvfb-run -a --server-args="-screen 0 1280x800x24" \
             cargo test -p kitsune-core \
-              --test cast_e2e --test dlna_stream \
+              --test cast_e2e --test dlna_stream --test chromecast_stream \
               -- --ignored --nocapture
