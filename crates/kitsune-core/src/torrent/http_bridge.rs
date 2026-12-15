@@ -102,12 +102,31 @@ pub fn chromecast_stream_url_for(
     file_idx: usize,
     start_secs: u64,
 ) -> String {
-    let url = format!("http://{host}:{port}/cast/chromecast/{torrent_id}/{file_idx}/stream.mp4");
-    if start_secs > 0 {
-        with_start_param(&url, start_secs)
-    } else {
-        url
+    chromecast_stream_url_for_audio(host, port, torrent_id, file_idx, start_secs, None)
+}
+
+pub fn chromecast_stream_url_for_audio(
+    host: &str,
+    port: u16,
+    torrent_id: usize,
+    file_idx: usize,
+    start_secs: u64,
+    audio_stream_index: Option<usize>,
+) -> String {
+    let mut url =
+        format!("http://{host}:{port}/cast/chromecast/{torrent_id}/{file_idx}/stream.mp4");
+    let mut query = Vec::new();
+    if let Some(audio_stream_index) = audio_stream_index {
+        query.push(format!("audio={audio_stream_index}"));
     }
+    if start_secs > 0 {
+        query.push(format!("start={start_secs}"));
+    }
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query.join("&"));
+    }
+    url
 }
 
 pub fn chromecast_subtitle_url_for(
@@ -532,6 +551,14 @@ mod tests {
         assert_eq!(
             chromecast_embedded_subtitle_url_for("192.168.1.5", 49200, 7, 2, 0, 5),
             "http://192.168.1.5:49200/cast/chromecast/7/2/subs.vtt?stream=5"
+        );
+        assert_eq!(
+            chromecast_stream_url_for_audio("192.168.1.5", 49200, 7, 2, 90, Some(3)),
+            "http://192.168.1.5:49200/cast/chromecast/7/2/stream.mp4?audio=3&start=90"
+        );
+        assert_eq!(
+            chromecast_stream_url_for_audio("192.168.1.5", 49200, 7, 2, 0, Some(3)),
+            "http://192.168.1.5:49200/cast/chromecast/7/2/stream.mp4?audio=3"
         );
     }
 

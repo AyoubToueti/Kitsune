@@ -69,8 +69,8 @@ runtime are bundled, so no separate install is needed.
 - **Casting** — send the current episode to a DLNA/UPnP renderer or a
   Chromecast/Google Cast device on the same network. Includes direct URL entry,
   a fixed port range for durable firewall rules, and in-app firewall
-  diagnostics. Chromecast streams are remuxed to fragmented MP4 with ffmpeg and
-  embedded or matching external subtitles are exposed as WebVTT tracks.
+  diagnostics. Chromecast streams are remuxed to fragmented MP4 with ffmpeg,
+  with audio-track and embedded/external subtitle selection in the Cast menu.
 - **AniList sign-in** — OAuth via a `kitsune://` deep link, with the token
   persisted across restarts.
 
@@ -155,8 +155,8 @@ frontend dev server.
 The DLNA end-to-end test needs `gmrender-resurrect` 0.3.1+ (for
 `--gstout-audiopipe`), `ffmpeg`, and the GStreamer plugins. CI builds the
 renderer from source on every change. The Chromecast bridge test only needs
-`ffmpeg` and exercises remuxing, external WebVTT conversion and seek URLs without a real
-Cast device:
+`ffmpeg` and exercises remuxing, selected audio mapping, external WebVTT
+conversion and seek URLs without a real Cast device:
 
     cargo test -p kitsune-core --test cast_e2e --test dlna_stream --test chromecast_stream -- --ignored --nocapture
 
@@ -187,8 +187,12 @@ H.264 video and AAC audio (or no audio) are served directly; other containers
 or codecs are remuxed to fragmented MP4 without re-encoding video. Unsupported
 video codecs are reported instead of silently transcoding. A remuxed stream
 starts from the beginning because the receiver cannot seek a chunked
-fragmented-MP4 response.
-The Cast menu lists embedded text subtitles and matching external `.srt`,
+fragmented-MP4 response. The Cast menu lists embedded audio tracks with
+language, codec and channel labels. Automatic uses the track marked default (or
+the first one); choosing another track forces a remux so the TV receives that
+stream. DLNA renderers keep their own default audio selection.
+
+The Cast menu also lists embedded text subtitles and matching external `.srt`,
 `.vtt`, `.ass`, `.ssa` or `.sub` sidecars, with Automatic and Off choices.
 External sidecars are converted before the receiver loads the video; embedded
 tracks are converted to WebVTT with ffmpeg on demand when the receiver requests

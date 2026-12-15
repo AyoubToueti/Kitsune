@@ -17,11 +17,13 @@ use tokio::sync::{OnceCell, RwLock};
 use crate::cast::CastProtocol;
 use crate::settings::SettingsStore;
 use crate::torrent::{
-    api_for, chromecast_embedded_subtitle_url_for, chromecast_stream_url_for,
-    chromecast_subtitle_url_for, collect_subtitle_tracks, extract_subtitle, local_lan_interface,
-    probe_url, resolve_subtitle_selection, stream_url_for, BridgeStats, ChromecastMode,
-    EngineConfig, HttpBridge, RamBufferConfig, SubtitleCacheKey, SubtitleSelection, SubtitleSource,
-    SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_mode_with_audio,
+    chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
+    collect_subtitle_tracks, default_audio_track, extract_subtitle, local_lan_interface, probe_url,
+    resolve_audio_selection, resolve_subtitle_selection, stream_url_for, AudioSelection,
+    BridgeStats, ChromecastMode, EngineConfig, HttpBridge, MediaTracks, RamBufferConfig,
+    SubtitleCacheKey, SubtitleSelection, SubtitleSource, SubtitleTrack, TorrentEngine,
+    TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -1289,12 +1291,12 @@ impl PlayerState {
         .await
     }
 
-    pub async fn cast_subtitle_tracks(
+    pub async fn cast_media_tracks(
         &self,
         torrent_id: usize,
         file_idx: usize,
         filename: Option<&str>,
-    ) -> Result<Vec<SubtitleTrack>> {
+    ) -> Result<MediaTracks> {
         let session = self.session().await?;
         let source = stream_url_for(
             "127.0.0.1",
@@ -1305,14 +1307,29 @@ impl PlayerState {
         );
         let probe = probe_url(&source)
             .await
-            .context("failed to probe media for subtitles")?;
+            .context("failed to probe media for casting")?;
         let files = session.engine.torrent_files(torrent_id);
-        Ok(collect_subtitle_tracks(
-            &probe,
-            &files,
-            file_idx,
-            filename.unwrap_or_default(),
-        ))
+        Ok(MediaTracks {
+            audio: collect_audio_tracks(&probe),
+            subtitles: collect_subtitle_tracks(
+                &probe,
+                &files,
+                file_idx,
+                filename.unwrap_or_default(),
+            ),
+        })
+    }
+
+    pub async fn cast_subtitle_tracks(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<Vec<SubtitleTrack>> {
+        Ok(self
+            .cast_media_tracks(torrent_id, file_idx, filename)
+            .await?
+            .subtitles)
     }
 
     pub async fn cast_stream_with_subtitle(
@@ -1322,6 +1339,26 @@ impl PlayerState {
         file_idx: usize,
         filename: Option<&str>,
         subtitle: SubtitleSelection,
+    ) -> Result<CastStream> {
+        self.cast_stream_with_tracks(
+            protocol,
+            torrent_id,
+            file_idx,
+            filename,
+            subtitle,
+            AudioSelection::Auto,
+        )
+        .await
+    }
+
+    pub async fn cast_stream_with_tracks(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+        audio: AudioSelection,
     ) -> Result<CastStream> {
         let (interface, lan_ip) =
             local_lan_interface().context("failed to determine the LAN address for casting")?;
@@ -1358,8 +1395,25 @@ impl PlayerState {
                 let probe = probe_url(&source)
                     .await
                     .context("failed to probe media for Chromecast")?;
-                let mode = crate::torrent::chromecast_mode(&probe, filename.unwrap_or_default())
-                    .context("media is not Chromecast-compatible")?;
+                let audio_tracks = collect_audio_tracks(&probe);
+                let selected_audio = resolve_audio_selection(audio, &audio_tracks)?;
+                let audio_needs_remux = selected_audio
+                    .as_ref()
+                    .zip(default_audio_track(&audio_tracks))
+                    .is_some_and(|(selected, default)| {
+                        selected.stream_index != default.stream_index
+                    });
+                let mode = chromecast_mode_with_audio(
+                    &probe,
+                    filename.unwrap_or_default(),
+                    selected_audio.as_ref(),
+                )
+                .context("media is not Chromecast-compatible")?;
+                let mode = if audio_needs_remux {
+                    ChromecastMode::Remux
+                } else {
+                    mode
+                };
                 direct_play = mode == ChromecastMode::Direct;
                 duration_secs = probe.duration_secs;
                 let files = session.engine.torrent_files(torrent_id);
@@ -1445,7 +1499,29 @@ impl PlayerState {
                     subtitle = subtitle_name.as_deref().unwrap_or("-"),
                     "chromecast subtitle selection"
                 );
-                chromecast_stream_url_for(&host, bridge.port(), torrent_id, file_idx, 0)
+                let audio_stream_index = if direct_play {
+                    None
+                } else {
+                    selected_audio.as_ref().map(|track| track.stream_index)
+                };
+                tracing::info!(
+                    audio_streams = audio_tracks.len(),
+                    audio = selected_audio
+                        .as_ref()
+                        .map(|track| track.label.as_str())
+                        .unwrap_or("-"),
+                    audio_stream_index = ?audio_stream_index,
+                    ?mode,
+                    "chromecast audio selection"
+                );
+                chromecast_stream_url_for_audio(
+                    &host,
+                    bridge.port(),
+                    torrent_id,
+                    file_idx,
+                    0,
+                    audio_stream_index,
+                )
             }
         };
 

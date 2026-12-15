@@ -41,6 +41,7 @@ struct ChromecastQuery {
     start: Option<u64>,
     file: Option<usize>,
     stream: Option<usize>,
+    audio: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -137,7 +138,16 @@ async fn chromecast_stream(
     headers: HeaderMap,
 ) -> Response {
     let start = query.start.unwrap_or(0);
-    chromecast_stream_impl(app, path.id, path.file_id, start, method, headers).await
+    chromecast_stream_impl(
+        app,
+        path.id,
+        path.file_id,
+        start,
+        query.audio,
+        method,
+        headers,
+    )
+    .await
 }
 
 async fn chromecast_stream_impl(
@@ -145,6 +155,7 @@ async fn chromecast_stream_impl(
     id: TorrentIdOrHash,
     file_id: usize,
     start: u64,
+    audio_stream_index: Option<usize>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
@@ -174,6 +185,7 @@ async fn chromecast_stream_impl(
         torrent = torrent_id,
         file = file_id,
         start,
+        audio = ?audio_stream_index,
         filename = %filename,
         "chromecast stream request"
     );
@@ -193,7 +205,9 @@ async fn chromecast_stream_impl(
                 .into_response();
         }
     };
-    let mode = match ffmpeg::chromecast_mode(&probe, &filename) {
+    let audio_tracks = ffmpeg::collect_audio_tracks(&probe);
+    let default_audio = ffmpeg::default_audio_track(&audio_tracks);
+    let mode = match ffmpeg::chromecast_mode_with_audio(&probe, &filename, default_audio) {
         Ok(mode) => mode,
         Err(err) => {
             tracing::warn!(
@@ -215,7 +229,7 @@ async fn chromecast_stream_impl(
         "chromecast stream probe accepted"
     );
 
-    if mode == ffmpeg::ChromecastMode::Direct && start == 0 {
+    if mode == ffmpeg::ChromecastMode::Direct && start == 0 && audio_stream_index.is_none() {
         let path = StreamPath {
             id: id,
             file_id: file_id,
@@ -229,12 +243,13 @@ async fn chromecast_stream_impl(
         };
     }
 
-    match ffmpeg::remux_body(&source, start) {
+    match ffmpeg::remux_body_for_audio(&source, start, audio_stream_index) {
         Ok(body) => {
             tracing::info!(
                 torrent = torrent_id,
                 file = file_id,
                 start,
+                audio = ?audio_stream_index,
                 "chromecast remux started"
             );
             (

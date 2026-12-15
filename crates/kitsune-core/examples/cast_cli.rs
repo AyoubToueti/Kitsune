@@ -6,10 +6,12 @@ use kitsune_core::cast::{
     format_hms, parse_hms, CastLoadOptions, CastManager, CastProtocol, MediaDetails,
 };
 use kitsune_core::torrent::{
-    api_for, chromecast_embedded_subtitle_url_for, chromecast_mode, chromecast_stream_url_for,
-    chromecast_subtitle_url_for, collect_subtitle_tracks, extract_subtitle, local_lan_interface,
-    mime_type_for_filename, probe_url, resolve_subtitle_selection, stream_url_for, ChromecastMode,
-    EngineConfig, HttpBridge, SubtitleCacheKey, SubtitleSelection, SubtitleSource, TorrentEngine,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_mode_with_audio,
+    chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
+    collect_subtitle_tracks, default_audio_track, extract_subtitle, local_lan_interface,
+    mime_type_for_filename, probe_url, resolve_audio_selection, resolve_subtitle_selection,
+    stream_url_for, AudioSelection, ChromecastMode, EngineConfig, HttpBridge, SubtitleCacheKey,
+    SubtitleSelection, SubtitleSource, TorrentEngine,
 };
 use kitsune_core::torrent_files::is_playable;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -114,8 +116,40 @@ async fn main() -> Result<()> {
                     local_lan_interface().context("failed to determine the LAN address")?;
                 let host = lan_ip.to_string();
                 let probe = probe_url(&local_url).await.context("ffprobe failed")?;
-                let mode =
-                    chromecast_mode(&probe, &name).context("media is not Cast-compatible")?;
+                let audio_tracks = collect_audio_tracks(&probe);
+                let audio_selection = if audio_tracks.is_empty() {
+                    AudioSelection::Auto
+                } else {
+                    println!("Audio tracks:");
+                    for track in &audio_tracks {
+                        println!("  {}  ({})", track.id, track.label);
+                    }
+                    println!("  auto");
+                    let choice = prompt(&mut stdin, "Audio [auto]: ").await?;
+                    let choice = if choice.trim().is_empty() {
+                        "auto"
+                    } else {
+                        choice.trim()
+                    };
+                    AudioSelection::parse(choice)?
+                };
+                let selected_audio = resolve_audio_selection(audio_selection, &audio_tracks)?;
+                let audio_needs_remux = selected_audio
+                    .as_ref()
+                    .zip(default_audio_track(&audio_tracks))
+                    .is_some_and(|(selected, default)| {
+                        selected.stream_index != default.stream_index
+                    });
+                let mode = chromecast_mode_with_audio(&probe, &name, selected_audio.as_ref())
+                    .context("media is not Cast-compatible")?;
+                let mode = if audio_needs_remux {
+                    ChromecastMode::Remux
+                } else {
+                    mode
+                };
+                if let Some(track) = &selected_audio {
+                    println!("Audio: {}", track.label);
+                }
                 let tracks = collect_subtitle_tracks(&probe, &files, file_idx, &name);
                 let selection = if tracks.is_empty() {
                     SubtitleSelection::Off
@@ -186,8 +220,20 @@ async fn main() -> Result<()> {
                     subtitle_name = Some(track.label);
                     subtitle_language = track.language;
                 }
+                let audio_stream_index = if mode == ChromecastMode::Remux {
+                    selected_audio.as_ref().map(|track| track.stream_index)
+                } else {
+                    None
+                };
                 (
-                    chromecast_stream_url_for(&host, bridge.port(), id, file_idx, 0),
+                    chromecast_stream_url_for_audio(
+                        &host,
+                        bridge.port(),
+                        id,
+                        file_idx,
+                        0,
+                        audio_stream_index,
+                    ),
                     subtitle_url,
                     subtitle_name,
                     subtitle_language,

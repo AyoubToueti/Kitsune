@@ -24,6 +24,16 @@ pub enum SubtitleSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedAudio {
+    pub stream_index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub channels: Option<u32>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddedSubtitle {
     pub stream_index: usize,
     pub codec: String,
@@ -44,6 +54,50 @@ pub struct SubtitleTrack {
     pub file_idx: Option<usize>,
     pub default: bool,
     pub forced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioTrack {
+    pub id: String,
+    pub label: String,
+    pub language: Option<String>,
+    pub stream_index: usize,
+    pub codec: String,
+    pub channels: Option<u32>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaTracks {
+    pub audio: Vec<AudioTrack>,
+    pub subtitles: Vec<SubtitleTrack>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSelection {
+    Auto,
+    Embedded { stream_index: usize },
+}
+
+impl AudioSelection {
+    pub fn parse(value: &str) -> Result<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        match value.as_str() {
+            "" | "auto" | "default" => Ok(Self::Auto),
+            _ => {
+                if let Some(stream) = value.strip_prefix("embedded:") {
+                    return Ok(Self::Embedded {
+                        stream_index: stream
+                            .parse()
+                            .with_context(|| format!("invalid embedded audio id {value:?}"))?,
+                    });
+                }
+                bail!("unknown audio selection {value:?}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +141,7 @@ pub struct MediaProbe {
     pub duration_secs: Option<u64>,
     pub video_codec: Option<String>,
     pub audio_codec: Option<String>,
+    pub audio_streams: Vec<EmbeddedAudio>,
     pub has_text_subtitle: bool,
     pub subtitle_streams: Vec<EmbeddedSubtitle>,
 }
@@ -111,6 +166,7 @@ struct ProbeStream {
     #[serde(default)]
     codec_type: String,
     codec_name: Option<String>,
+    channels: Option<u32>,
     #[serde(default)]
     tags: ProbeTags,
     #[serde(default)]
@@ -149,11 +205,32 @@ pub fn parse_probe_json(json: &str) -> Result<MediaProbe> {
         .iter()
         .find(|stream| stream.codec_type == "video")
         .and_then(|stream| stream.codec_name.clone());
-    let audio_codec = output
+    let audio_streams = output
         .streams
         .iter()
-        .find(|stream| stream.codec_type == "audio")
-        .and_then(|stream| stream.codec_name.clone());
+        .filter_map(|stream| {
+            if stream.codec_type != "audio" {
+                return None;
+            }
+            Some(EmbeddedAudio {
+                stream_index: stream.index,
+                codec: stream.codec_name.clone().unwrap_or_default(),
+                language: stream
+                    .tags
+                    .language
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                title: stream
+                    .tags
+                    .title
+                    .clone()
+                    .filter(|value| !value.trim().is_empty()),
+                channels: stream.channels,
+                default: stream.disposition.is_default != 0,
+            })
+        })
+        .collect::<Vec<_>>();
+    let audio_codec = audio_streams.first().map(|stream| stream.codec.clone());
     let subtitle_streams = output
         .streams
         .iter()
@@ -194,6 +271,7 @@ pub fn parse_probe_json(json: &str) -> Result<MediaProbe> {
             .map(|value| value.round() as u64),
         video_codec,
         audio_codec,
+        audio_streams,
         has_text_subtitle,
         subtitle_streams,
     })
@@ -221,15 +299,34 @@ fn extension(name: &str) -> String {
 }
 
 pub fn is_direct_playable(probe: &MediaProbe, filename: &str) -> bool {
+    is_direct_playable_with_audio(probe, filename, None)
+}
+
+pub fn is_direct_playable_with_audio(
+    probe: &MediaProbe,
+    filename: &str,
+    audio: Option<&AudioTrack>,
+) -> bool {
     let extension = extension(filename);
     let mp4_container =
         format_contains(&probe.format_name, "mp4") && matches!(extension.as_str(), "mp4" | "m4v");
     let h264 = probe.video_codec.as_deref() == Some("h264");
-    let audio_ok = matches!(probe.audio_codec.as_deref(), None | Some("aac"));
+    let audio_ok = match audio {
+        Some(track) => track.codec == "aac",
+        None => matches!(probe.audio_codec.as_deref(), None | Some("aac")),
+    };
     mp4_container && h264 && audio_ok
 }
 
 pub fn chromecast_mode(probe: &MediaProbe, filename: &str) -> Result<ChromecastMode> {
+    chromecast_mode_with_audio(probe, filename, None)
+}
+
+pub fn chromecast_mode_with_audio(
+    probe: &MediaProbe,
+    filename: &str,
+    audio: Option<&AudioTrack>,
+) -> Result<ChromecastMode> {
     let Some(video_codec) = probe.video_codec.as_deref() else {
         bail!("no video stream found");
     };
@@ -238,7 +335,7 @@ pub fn chromecast_mode(probe: &MediaProbe, filename: &str) -> Result<ChromecastM
         bail!("Chromecast cannot play the {video_codec} video codec");
     }
 
-    if is_direct_playable(probe, filename) {
+    if is_direct_playable_with_audio(probe, filename, audio) {
         Ok(ChromecastMode::Direct)
     } else {
         Ok(ChromecastMode::Remux)
@@ -253,7 +350,7 @@ pub async fn probe_url(url: &str) -> Result<MediaProbe> {
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default,forced:format=format_name,duration",
+                "stream=index,codec_type,codec_name,channels:stream_tags=language,title:stream_disposition=default,forced:format=format_name,duration",
                 "-of",
                 "json",
                 url,
@@ -276,19 +373,30 @@ pub async fn probe_url(url: &str) -> Result<MediaProbe> {
 }
 
 pub fn remux_args(source_url: &str, start_secs: u64) -> Vec<String> {
+    remux_args_for_audio(source_url, start_secs, None)
+}
+
+pub fn remux_args_for_audio(
+    source_url: &str,
+    start_secs: u64,
+    audio_stream_index: Option<usize>,
+) -> Vec<String> {
     let mut args = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into()];
     args.push("error".into());
     if start_secs > 0 {
         args.push("-ss".into());
         args.push(start_secs.to_string());
     }
+    let audio_map = audio_stream_index
+        .map(|stream_index| format!("0:{stream_index}"))
+        .unwrap_or_else(|| "0:a:0?".to_string());
     args.extend([
         "-i".into(),
         source_url.to_string(),
         "-map".into(),
         "0:v:0".into(),
         "-map".into(),
-        "0:a:0?".into(),
+        audio_map,
         "-c:v".into(),
         "copy".into(),
         "-c:a".into(),
@@ -369,6 +477,68 @@ pub fn find_external_subtitles(
         })
         .map(|(idx, name, _)| (*idx, name.clone()))
         .collect()
+}
+
+pub fn collect_audio_tracks(probe: &MediaProbe) -> Vec<AudioTrack> {
+    probe
+        .audio_streams
+        .iter()
+        .enumerate()
+        .map(|(ordinal, audio)| {
+            let language = audio
+                .language
+                .as_deref()
+                .map(bcp47_language)
+                .filter(|value| !value.is_empty());
+            let name = audio
+                .title
+                .clone()
+                .or_else(|| language.as_deref().map(language_display))
+                .unwrap_or_else(|| format!("Audio {}", ordinal + 1));
+            let mut label = format!("{name} · {}", audio.codec.to_ascii_uppercase());
+            if let Some(channels) = audio.channels {
+                label.push_str(&format!(" · {channels}ch"));
+            }
+            if audio.default {
+                label.push_str(" · default");
+            }
+            AudioTrack {
+                id: format!("embedded:{}", audio.stream_index),
+                label,
+                language,
+                stream_index: audio.stream_index,
+                codec: audio.codec.clone(),
+                channels: audio.channels,
+                default: audio.default,
+            }
+        })
+        .collect()
+}
+
+pub fn default_audio_track(tracks: &[AudioTrack]) -> Option<&AudioTrack> {
+    tracks
+        .iter()
+        .find(|track| track.default)
+        .or_else(|| tracks.first())
+}
+
+pub fn resolve_audio_selection(
+    selection: AudioSelection,
+    tracks: &[AudioTrack],
+) -> Result<Option<AudioTrack>> {
+    match selection {
+        AudioSelection::Auto => Ok(default_audio_track(tracks).cloned()),
+        AudioSelection::Embedded { stream_index } => {
+            let found = tracks
+                .iter()
+                .find(|track| track.stream_index == stream_index)
+                .cloned();
+            if found.is_none() {
+                bail!("embedded audio stream {stream_index} is not available");
+            }
+            Ok(found)
+        }
+    }
 }
 
 pub fn collect_subtitle_tracks(
@@ -607,8 +777,20 @@ fn process_body(child: Child, stdout: tokio::process::ChildStdout, what: &str) -
 }
 
 pub fn remux_body(source_url: &str, start_secs: u64) -> Result<Body> {
+    remux_body_for_audio(source_url, start_secs, None)
+}
+
+pub fn remux_body_for_audio(
+    source_url: &str,
+    start_secs: u64,
+    audio_stream_index: Option<usize>,
+) -> Result<Body> {
     let mut command = Command::new("ffmpeg");
-    command.args(remux_args(source_url, start_secs));
+    command.args(remux_args_for_audio(
+        source_url,
+        start_secs,
+        audio_stream_index,
+    ));
     spawn_process(command, "ffmpeg")
 }
 
@@ -671,6 +853,19 @@ mod tests {
         "format": {"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"123.45"}
     }"#;
 
+    const MULTI_AUDIO_PROBE: &str = r#"{
+        "streams": [
+            {"index":0,"codec_type":"video","codec_name":"h264"},
+            {"index":1,"codec_type":"audio","codec_name":"aac","channels":2,
+             "tags":{"language":"eng","title":"English Stereo"}},
+            {"index":2,"codec_type":"audio","codec_name":"ac3","channels":6,
+             "tags":{"language":"jpn"},"disposition":{"default":1}},
+            {"index":3,"codec_type":"audio","codec_name":"aac","channels":2,
+             "tags":{"language":"fre"}}
+        ],
+        "format": {"format_name":"matroska,webm","duration":"123.45"}
+    }"#;
+
     #[test]
     fn parses_probe_streams_and_duration() {
         let probe = parse_probe_json(PROBE).unwrap();
@@ -678,6 +873,44 @@ mod tests {
         assert_eq!(probe.audio_codec.as_deref(), Some("aac"));
         assert_eq!(probe.duration_secs, Some(123));
         assert!(probe.has_text_subtitle);
+        assert_eq!(probe.audio_streams.len(), 1);
+    }
+
+    #[test]
+    fn collects_audio_tracks_and_resolves_default() {
+        let probe = parse_probe_json(MULTI_AUDIO_PROBE).unwrap();
+        let tracks = collect_audio_tracks(&probe);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0].id, "embedded:1");
+        assert_eq!(tracks[0].label, "English Stereo · AAC · 2ch");
+        assert_eq!(tracks[1].id, "embedded:2");
+        assert_eq!(tracks[1].label, "Japanese · AC3 · 6ch · default");
+        assert_eq!(tracks[2].language.as_deref(), Some("fr"));
+
+        let default = resolve_audio_selection(AudioSelection::Auto, &tracks)
+            .unwrap()
+            .unwrap();
+        assert_eq!(default.stream_index, 2);
+
+        let selected =
+            resolve_audio_selection(AudioSelection::Embedded { stream_index: 3 }, &tracks)
+                .unwrap()
+                .unwrap();
+        assert_eq!(selected.stream_index, 3);
+        assert!(
+            resolve_audio_selection(AudioSelection::Embedded { stream_index: 9 }, &tracks,)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_audio_selection_ids() {
+        assert_eq!(AudioSelection::parse("auto").unwrap(), AudioSelection::Auto);
+        assert_eq!(
+            AudioSelection::parse("embedded:2").unwrap(),
+            AudioSelection::Embedded { stream_index: 2 }
+        );
+        assert!(AudioSelection::parse("0:a:1").is_err());
     }
 
     #[test]
@@ -697,12 +930,43 @@ mod tests {
     }
 
     #[test]
+    fn direct_play_checks_selected_audio_codec() {
+        let mut probe = parse_probe_json(MULTI_AUDIO_PROBE).unwrap();
+        probe.format_name = "mp4".to_string();
+        let tracks = collect_audio_tracks(&probe);
+        assert!(is_direct_playable_with_audio(
+            &probe,
+            "episode.mp4",
+            Some(&tracks[0])
+        ));
+        assert!(!is_direct_playable_with_audio(
+            &probe,
+            "episode.mp4",
+            Some(&tracks[1])
+        ));
+    }
+
+    #[test]
     fn direct_play_accepts_missing_audio() {
         let probe = parse_probe_json(
             r#"{"streams":[{"codec_type":"video","codec_name":"h264"}],"format":{"format_name":"mp4"}}"#,
         )
         .unwrap();
         assert!(is_direct_playable(&probe, "episode.mp4"));
+    }
+
+    #[test]
+    fn remux_maps_selected_audio_stream() {
+        let mapped = remux_args_for_audio("http://127.0.0.1/media", 90, Some(3));
+        let video_map = mapped.iter().position(|arg| arg == "-map").unwrap();
+        let audio_map = mapped.iter().rposition(|arg| arg == "-map").unwrap();
+        assert_eq!(mapped[video_map + 1], "0:v:0");
+        assert_eq!(mapped[audio_map + 1], "0:3");
+        let seek = mapped.iter().position(|arg| arg == "-ss").unwrap();
+        assert_eq!(mapped[seek + 1], "90");
+
+        let default = remux_args_for_audio("http://127.0.0.1/media", 0, None);
+        assert!(default.iter().any(|arg| arg == "0:a:0?"));
     }
 
     #[test]

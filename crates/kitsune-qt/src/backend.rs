@@ -279,21 +279,21 @@ pub mod qobject {
         #[cxx_name = "getCastHelp"]
         fn get_cast_help(self: Pin<&mut Self>);
 
-        /// List subtitle tracks available for a torrent file.
+        /// List audio and subtitle tracks available for a torrent file.
         ///
         /// `request_json` carries `{ torrentId, fileIdx, filename }`. Emits
-        /// `castSubtitlesReady` with a JSON array of tracks, or
-        /// `castSubtitlesFailed`.
+        /// `castTracksReady` with a JSON `{ audio, subtitles }` object, or
+        /// `castTracksFailed`.
         #[qinvokable]
-        #[cxx_name = "getCastSubtitles"]
-        fn get_cast_subtitles(self: Pin<&mut Self>, request_json: QString);
+        #[cxx_name = "getCastTracks"]
+        fn get_cast_tracks(self: Pin<&mut Self>, request_json: QString);
 
         /// Cast one file of a torrent to a device at `location`.
         ///
         /// `request_json` carries `{ location, torrentId, fileIdx, title,
         /// filename, durationSecs, sizeBytes, startPositionSecs,
-        /// subtitleTrack }`. `subtitleTrack` is an optional track id from
-        /// `castSubtitlesReady`; absent means auto. The duration and size
+        /// subtitleTrack, audioTrack }`. The track ids come from
+        /// `castTracksReady`; absent means auto. The duration and size
         /// populate the DIDL metadata that some renderers (BubbleUPnP) use
         /// instead of probing the stream. `startPositionSecs` is applied with
         /// a Seek after Play so the TV continues where the local player
@@ -1061,15 +1061,15 @@ pub mod qobject {
         #[cxx_name = "castHelpReady"]
         fn cast_help_ready(self: Pin<&mut Self>, json: QString);
 
-        /// Subtitle tracks available for the selected file, as a JSON array.
+        /// Audio and subtitle tracks for the selected file, as JSON.
         #[qsignal]
-        #[cxx_name = "castSubtitlesReady"]
-        fn cast_subtitles_ready(self: Pin<&mut Self>, json: QString);
+        #[cxx_name = "castTracksReady"]
+        fn cast_tracks_ready(self: Pin<&mut Self>, json: QString);
 
-        /// Subtitle track discovery failed.
+        /// Audio/subtitle track discovery failed.
         #[qsignal]
-        #[cxx_name = "castSubtitlesFailed"]
-        fn cast_subtitles_failed(self: Pin<&mut Self>, message: QString);
+        #[cxx_name = "castTracksFailed"]
+        fn cast_tracks_failed(self: Pin<&mut Self>, message: QString);
 
         /// Casting started. `name` is the renderer's friendly name.
         #[qsignal]
@@ -1269,7 +1269,7 @@ use kitsune_core::providers::{
     AniListProvider, AnimeProvider, CachedProvider, FailoverProvider, KitsuProvider,
 };
 use kitsune_core::settings::{MetadataSource, Settings, SettingsStore};
-use kitsune_core::torrent::{mime_type_for_filename, SubtitleSelection};
+use kitsune_core::torrent::{mime_type_for_filename, AudioSelection, SubtitleSelection};
 use kitsune_core::types::{
     BrowseQuery, EpisodeInfo, ListFilter, ListStatus, ProviderId, RecommendationRating, Release,
     ReleasePreference, Title,
@@ -1348,12 +1348,14 @@ struct CastRequest {
     start_position_secs: i64,
     #[serde(default)]
     subtitle_track: Option<String>,
+    #[serde(default)]
+    audio_track: Option<String>,
 }
 
-/// A subtitle-track listing request from QML.
+/// An audio/subtitle track listing request from QML.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CastSubtitlesRequest {
+struct CastTracksRequest {
     torrent_id: i64,
     file_idx: i64,
     #[serde(default)]
@@ -3256,19 +3258,19 @@ impl qobject::Backend {
         });
     }
 
-    fn get_cast_subtitles(self: Pin<&mut Self>, request_json: QString) {
-        let request: CastSubtitlesRequest = match serde_json::from_str(&request_json.to_string()) {
+    fn get_cast_tracks(self: Pin<&mut Self>, request_json: QString) {
+        let request: CastTracksRequest = match serde_json::from_str(&request_json.to_string()) {
             Ok(request) => request,
             Err(err) => {
-                self.cast_subtitles_failed(QString::from(&format!(
-                    "Invalid subtitle request: {err}"
+                self.cast_tracks_failed(QString::from(&format!(
+                    "Invalid cast track request: {err}"
                 )));
                 return;
             }
         };
         if request.torrent_id < 0 || request.file_idx < 0 {
-            self.cast_subtitles_failed(QString::from(
-                "Subtitles need a torrent that is already playing",
+            self.cast_tracks_failed(QString::from(
+                "Cast tracks need a torrent that is already playing",
             ));
             return;
         }
@@ -3283,7 +3285,7 @@ impl qobject::Backend {
                 Some(filename.as_str())
             };
             match player
-                .cast_subtitle_tracks(
+                .cast_media_tracks(
                     request.torrent_id as usize,
                     request.file_idx as usize,
                     filename_arg,
@@ -3291,15 +3293,14 @@ impl qobject::Backend {
                 .await
             {
                 Ok(tracks) => {
-                    let json = serde_json::to_string(&tracks).unwrap_or_else(|_| "[]".to_string());
+                    let json = serde_json::to_string(&tracks).unwrap_or_else(|_| "{}".to_string());
                     let _ = qt_thread
-                        .queue(move |qobject| qobject.cast_subtitles_ready(QString::from(&json)));
+                        .queue(move |qobject| qobject.cast_tracks_ready(QString::from(&json)));
                 }
                 Err(err) => {
                     let message = err.to_string();
-                    let _ = qt_thread.queue(move |qobject| {
-                        qobject.cast_subtitles_failed(QString::from(&message))
-                    });
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_tracks_failed(QString::from(&message)));
                 }
             }
         });
@@ -3324,6 +3325,7 @@ impl qobject::Backend {
             size_bytes,
             start_position_secs,
             subtitle_track,
+            audio_track,
         } = request;
         let mut title = title;
         let mut filename = filename;
@@ -3347,6 +3349,16 @@ impl qobject::Backend {
                 Ok(selection) => selection,
                 Err(err) => {
                     self.cast_failed(QString::from(&format!("Invalid subtitle choice: {err:#}")));
+                    return;
+                }
+            },
+        };
+        let audio_selection = match audio_track {
+            None => AudioSelection::Auto,
+            Some(value) => match AudioSelection::parse(&value) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.cast_failed(QString::from(&format!("Invalid audio choice: {err:#}")));
                     return;
                 }
             },
@@ -3382,12 +3394,13 @@ impl qobject::Backend {
                     device.friendly_name
                 );
                 let stream = player
-                    .cast_stream_with_subtitle(
+                    .cast_stream_with_tracks(
                         device.protocol,
                         torrent_id as usize,
                         file_idx as usize,
                         Some(filename.as_str()),
                         subtitle_selection,
+                        audio_selection,
                     )
                     .await
                     .map_err(|err| err.to_string())?;
