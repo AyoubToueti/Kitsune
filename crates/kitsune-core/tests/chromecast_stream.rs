@@ -1,0 +1,275 @@
+//! Proves the Chromecast bridge routes: fragmented-MP4 remuxing, external
+//! WebVTT conversion, HEAD handling and `?start=` seek reloads. No Cast device
+//! is needed; ffmpeg and the torrent bridge are enough.
+//!
+//! ```text
+//! cargo test --test chromecast_stream -- --ignored --nocapture
+//! ```
+
+use std::net::SocketAddr;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use kitsune_core::torrent::{
+    api_for, chromecast_stream_url_for, chromecast_subtitle_url_for, EngineConfig, HttpBridge,
+    TorrentEngine,
+};
+
+const TITLE: &str = "Kitsune chromecast test.mkv";
+
+fn generate_media(dir: &std::path::Path) -> Result<()> {
+    let subtitle = dir.join(std::path::Path::new(TITLE).with_extension("srt"));
+    std::fs::write(
+        &subtitle,
+        "1\n00:00:00,000 --> 00:00:02,000\nHello from Kitsune\n",
+    )?;
+    let output = dir.join(TITLE);
+    let status = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x120:rate=10",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-i",
+        ])
+        .arg(&subtitle)
+        .args([
+            "-t",
+            "3",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-map",
+            "2:s:0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "srt",
+        ])
+        .arg(&output)
+        .status()
+        .context("ffmpeg is required for the Chromecast bridge test")?;
+    ensure!(status.success(), "ffmpeg failed to generate the test media");
+    Ok(())
+}
+
+async fn wait_until_seeded(handle: &librqbit::ManagedTorrent) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !handle.stats().finished {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "seeder never finished checking its file"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(())
+}
+
+async fn wait_for_metadata(engine: &TorrentEngine, id: usize) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while engine.torrent_files(id).is_empty() {
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "torrent metadata did not resolve"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "binds loopback sockets and spawns ffmpeg; run explicitly"]
+async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let seed_dir = tmp.path().join("seed");
+    let media_dir = seed_dir.join("media");
+    let leech_dir = tmp.path().join("leech");
+    std::fs::create_dir_all(&media_dir)?;
+    std::fs::create_dir_all(&leech_dir)?;
+
+    generate_media(&media_dir)?;
+
+    let spawner = librqbit::spawn_utils::BlockingSpawner::new(4);
+    let created = librqbit::create_torrent(
+        &media_dir,
+        librqbit::CreateTorrentOptions {
+            name: None,
+            trackers: Vec::new(),
+            piece_length: Some(64 * 1024),
+        },
+        &spawner,
+    )
+    .await
+    .context("failed to create the test torrent")?;
+    let torrent_bytes = created
+        .as_bytes()
+        .context("failed to serialise the test torrent")?;
+    let torrent_path = tmp.path().join("test.torrent");
+    std::fs::write(&torrent_path, &torrent_bytes)?;
+
+    let seed_session = librqbit::Session::new_with_opts(
+        seed_dir.clone(),
+        librqbit::SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            listen: Some(librqbit::ListenerOptions {
+                listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    )
+    .await
+    .context("seeder session failed to start")?;
+    let seeder_addr = seed_session
+        .listen_addr()
+        .context("seeder did not report a listen address")?;
+
+    let seed_handle = seed_session
+        .add_torrent(
+            librqbit::AddTorrent::from_bytes(torrent_bytes.clone()),
+            Some(librqbit::AddTorrentOptions {
+                overwrite: true,
+                output_folder: Some(media_dir.display().to_string()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .context("failed to add the torrent to the seeder")?
+        .into_handle()
+        .context("seeder got no torrent handle")?;
+    wait_until_seeded(&seed_handle).await?;
+
+    let engine = TorrentEngine::start(
+        EngineConfig::new(&leech_dir)
+            .with_initial_peers(vec![seeder_addr])
+            .without_dht(),
+    )
+    .await
+    .context("leecher engine failed to start")?;
+    let id = engine
+        .add_torrent_file(&torrent_path)
+        .await
+        .context("failed to add the torrent")?;
+    wait_for_metadata(&engine, id).await?;
+
+    let files = engine.torrent_files(id);
+    let video_idx = files
+        .iter()
+        .find(|(_, name, _)| name.ends_with(TITLE))
+        .map(|(idx, _, _)| *idx)
+        .context("test torrent has no video file")?;
+    let subtitle_idx = files
+        .iter()
+        .find(|(_, name, _)| name.ends_with(".srt"))
+        .map(|(idx, _, _)| *idx)
+        .context("test torrent has no external subtitle file")?;
+
+    let bridge = HttpBridge::start_on(
+        api_for(engine.session()),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+    )
+    .await?;
+    let client = reqwest::Client::new();
+    let stream_url = chromecast_stream_url_for("127.0.0.1", bridge.port(), id, video_idx, 0);
+
+    let head = client.head(&stream_url).send().await?;
+    ensure!(head.status() == 200, "HEAD must answer 200");
+    ensure!(
+        head.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            == Some("video/mp4"),
+        "HEAD must report video/mp4"
+    );
+    ensure!(head.bytes().await?.is_empty(), "HEAD must have no body");
+
+    let body = client.get(&stream_url).send().await?;
+    ensure!(body.status() == 200, "remuxed GET must answer 200");
+    ensure!(
+        body.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            == Some("video/mp4"),
+        "remuxed GET must report video/mp4"
+    );
+    let bytes = body.bytes().await?;
+    ensure!(bytes.len() > 1024, "remuxed body is unexpectedly small");
+
+    let seek_url = chromecast_stream_url_for("127.0.0.1", bridge.port(), id, video_idx, 1);
+    let seek = client.get(&seek_url).send().await?;
+    ensure!(seek.status() == 200, "seeked GET must answer 200");
+    ensure!(
+        !seek.bytes().await?.is_empty(),
+        "seeked remux must produce bytes"
+    );
+
+    let subtitle_url =
+        chromecast_subtitle_url_for("127.0.0.1", bridge.port(), id, video_idx, 0, subtitle_idx);
+    let subtitle = client.get(&subtitle_url).send().await?;
+    ensure!(subtitle.status() == 200, "subtitle GET must answer 200");
+    ensure!(
+        subtitle
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            == Some("text/vtt; charset=utf-8"),
+        "subtitle content type must be WebVTT"
+    );
+    ensure!(
+        subtitle
+            .headers()
+            .get(reqwest::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            == Some("*"),
+        "subtitle route must allow cross-origin fetches"
+    );
+    let vtt = subtitle.text().await?;
+    ensure!(
+        vtt.trim_start().starts_with("WEBVTT"),
+        "subtitle route did not produce WebVTT: {vtt:?}"
+    );
+
+    let embedded_url = format!(
+        "http://127.0.0.1:{}/cast/chromecast/{id}/{video_idx}/subs.vtt",
+        bridge.port()
+    );
+    let embedded = client.get(&embedded_url).send().await?;
+    ensure!(
+        embedded.status() == 400,
+        "subtitle requests without ?file= must be rejected"
+    );
+
+    let seek_subtitle_url =
+        chromecast_subtitle_url_for("127.0.0.1", bridge.port(), id, video_idx, 1, subtitle_idx);
+    let seek_subtitle = client.get(&seek_subtitle_url).send().await?;
+    ensure!(
+        seek_subtitle.status() == 200,
+        "seeked subtitle GET must answer 200"
+    );
+    let seek_vtt = seek_subtitle.text().await?;
+    ensure!(
+        seek_vtt.trim_start().starts_with("WEBVTT"),
+        "seeked subtitle route did not produce WebVTT: {seek_vtt:?}"
+    );
+
+    bridge.shutdown();
+    engine.stop().await;
+    Ok(())
+}
