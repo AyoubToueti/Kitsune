@@ -280,7 +280,7 @@ Item {
 
             Text {
                 visible: bar.castDiscovering
-                text: "Searching for renderers..."
+                text: "Searching for cast devices..."
                 color: Theme.inkMuted
                 font.pixelSize: 11
             }
@@ -296,7 +296,7 @@ Item {
                 visible: !bar.castActive && !bar.castDiscovering && !bar.castBusy
                          && bar.castDevices.length === 0 && bar.castError.length === 0
                 width: castColumn.width
-                text: "No DLNA renderers found. Keep the renderer open on the same network and refresh."
+                text: "No cast devices found. Keep the TV or renderer on the same network and refresh."
                 color: Theme.inkMuted
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -323,7 +323,8 @@ Item {
                             anchors.right: parent.right
                             anchors.rightMargin: 8
                             anchors.verticalCenter: parent.verticalCenter
-                            text: modelData.name
+                            text: modelData.name + "  ·  "
+                                  + (modelData.protocol === "chromecast" ? "Chromecast" : "DLNA")
                             color: Theme.ink
                             font.pixelSize: 11
                             elide: Text.ElideRight
@@ -363,7 +364,7 @@ Item {
                         width: parent.width - castManualButton.width - 6
                         height: 30
                         color: Theme.ink
-                        placeholderText: "http://192.168.1.20:49152/description.xml"
+                        placeholderText: "chromecast://192.168.1.20:8009 or http://192.168.1.20:49152/description.xml"
                         placeholderTextColor: Theme.inkFaint
                         font.pixelSize: 10
                         text: bar.castManualLocation

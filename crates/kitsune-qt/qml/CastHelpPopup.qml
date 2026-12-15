@@ -219,7 +219,7 @@ Popup {
 
             Text {
                 width: parent.width
-                text: "1. Put the renderer and this computer on the same Wi-Fi or LAN. "
+                text: "1. Put the TV, renderer, or Chromecast and this computer on the same Wi-Fi or LAN. "
                     + "Guest networks and client isolation block discovery."
                 color: Theme.ink
                 font.pixelSize: 11
@@ -228,8 +228,8 @@ Popup {
 
             Text {
                 width: parent.width
-                text: "2. Turn on DLNA/UPnP in the TV, console, or renderer settings, "
-                    + "and keep the renderer awake."
+                text: "2. Turn on DLNA/UPnP in the TV settings, or keep the Chromecast powered "
+                    + "and connected to the same network."
                 color: Theme.ink
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -237,8 +237,8 @@ Popup {
 
             Text {
                 width: parent.width
-                text: "3. Allow Kitsune through this computer's firewall. "
-                    + "The cast ports and discovery traffic are below."
+                text: "3. Allow Kitsune through this computer's firewall. The cast ports, "
+                    + "SSDP and mDNS discovery traffic are below."
                 color: Theme.ink
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -329,8 +329,8 @@ Popup {
             Text {
                 width: parent.width
                 text: "4. After changing the firewall, search again here to test discovery. "
-                    + "If SSDP is still blocked, use OR CONNECT BY URL in the player Cast menu "
-                    + "with the renderer's description URL."
+                    + "If discovery is still blocked, use OR CONNECT BY URL in the player Cast menu "
+                    + "with the renderer's description URL or chromecast://host:8009."
                 color: Theme.ink
                 font.pixelSize: 11
                 wrapMode: Text.WordWrap
@@ -380,8 +380,8 @@ Popup {
                 Text {
                     width: parent.width
                     text: popup.devices.length > 0
-                            ? "Found " + popup.devices.length + " renderer(s). Close this and use the player Cast menu."
-                            : "No renderers found yet. Recheck the steps above and search again."
+                            ? "Found " + popup.devices.length + " device(s). Close this and use the player Cast menu."
+                            : "No devices found yet. Recheck the steps above and search again."
                     color: popup.devices.length > 0 ? Theme.accent : Theme.inkMuted
                     font.pixelSize: 10
                     font.bold: popup.devices.length > 0
@@ -393,7 +393,8 @@ Popup {
                     delegate: Text {
                         required property var modelData
                         width: helpColumn.width
-                        text: "\u2022 " + modelData.name
+                        text: "\u2022 " + modelData.name + "  \u00b7  "
+                              + (modelData.protocol === "chromecast" ? "Chromecast" : "DLNA")
                         color: Theme.ink
                         font.pixelSize: 10
                         elide: Text.ElideRight

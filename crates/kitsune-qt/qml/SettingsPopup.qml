@@ -1561,8 +1561,9 @@ Popup {
 
                         Text {
                             Layout.fillWidth: true
-                            text: "Cast the current episode to a DLNA/UPnP renderer on your local network. "
-                                + "The player's Cast menu lists renderers and accepts a description URL directly."
+                            text: "Cast the current episode to a DLNA/UPnP renderer or Chromecast on your local network. "
+                                + "The player's Cast menu lists devices and accepts a description URL "
+                                + "or chromecast://host:8009 directly."
                             color: Theme.inkMuted
                             font.pixelSize: 11
                             wrapMode: Text.WordWrap

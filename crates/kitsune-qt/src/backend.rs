@@ -262,7 +262,7 @@ pub mod qobject {
         #[cxx_name = "releaseTorrent"]
         fn release_torrent(self: Pin<&mut Self>, torrent_id: i64);
 
-        /// Search the LAN for DLNA media renderers.
+        /// Search the LAN for DLNA renderers and Chromecast devices.
         ///
         /// Emits `castDevicesReady` with a JSON array of
         /// `{ name, udn, deviceType, location }`, or `castDiscoveryFailed`.
@@ -279,7 +279,7 @@ pub mod qobject {
         #[cxx_name = "getCastHelp"]
         fn get_cast_help(self: Pin<&mut Self>);
 
-        /// Cast one file of a torrent to a renderer at `location`.
+        /// Cast one file of a torrent to a device at `location`.
         ///
         /// `request_json` carries `{ location, torrentId, fileIdx, title,
         /// filename, durationSecs, sizeBytes, startPositionSecs }`. The
@@ -1229,7 +1229,7 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
-use kitsune_core::cast::{CastManager, CastSession, MediaDetails};
+use kitsune_core::cast::{CastLoadOptions, CastManager, CastProtocol, CastSession, MediaDetails};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -1304,6 +1304,7 @@ struct CastDeviceJson {
     udn: String,
     device_type: String,
     location: String,
+    protocol: String,
 }
 
 /// A cast request from QML.
@@ -3179,6 +3180,7 @@ impl qobject::Backend {
                             udn: device.udn,
                             device_type: device.device_type,
                             location: device.location,
+                            protocol: device.protocol.as_str().to_string(),
                         })
                         .collect();
                     let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
@@ -3244,7 +3246,7 @@ impl qobject::Backend {
 
         if location.trim().is_empty() || torrent_id < 0 || file_idx < 0 {
             self.cast_failed(QString::from(
-                "Casting needs a renderer and a torrent that is already playing",
+                "Casting needs a device and a torrent that is already playing",
             ));
             return;
         }
@@ -3274,43 +3276,73 @@ impl qobject::Backend {
                 ),
                 String,
             > = async {
+                tracing::info!("cast: resolving device {location}");
+                let manager = CastManager::new();
+                let device = manager
+                    .device_from_location(&location)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    "cast: preparing {} stream for {} (torrent {torrent_id}, file {file_idx})",
+                    device.protocol.as_str(),
+                    device.friendly_name
+                );
                 let stream = player
-                    .cast_stream(
+                    .cast_stream_for(
+                        device.protocol,
                         torrent_id as usize,
                         file_idx as usize,
                         Some(filename.as_str()),
                     )
                     .await
                     .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    "cast: stream ready url={} remux={} subtitle={} duration={:?}",
+                    stream.url,
+                    !stream.direct_play,
+                    stream.subtitle_url.is_some(),
+                    stream.duration_secs
+                );
                 // Record the counter before the renderer is told the URL. The
                 // bridge is reused for the whole session, so stale requests
                 // from a previous cast must not count as reachability.
                 let requests_before_cast = stream.stats.stream_requests();
 
-                let manager = CastManager::new();
-                let device = manager
-                    .device_from_location(&location)
-                    .await
-                    .map_err(|err| err.to_string())?;
-
                 let details = MediaDetails {
-                    duration_secs: (duration_secs > 0).then_some(duration_secs as u64),
+                    duration_secs: (duration_secs > 0)
+                        .then_some(duration_secs as u64)
+                        .or(stream.duration_secs),
                     size_bytes: (size_bytes > 0).then_some(size_bytes as u64),
                     bitrate_bps: None,
                 };
+                tracing::info!(
+                    "cast: connecting to {} [{}] at {}",
+                    device.friendly_name,
+                    device.protocol.as_str(),
+                    device.location
+                );
                 let session = manager
-                    .cast_url(
+                    .cast_url_with_options(
                         &device,
                         &stream.url,
                         &title,
                         mime_type_for_filename(&filename),
                         &details,
+                        CastLoadOptions {
+                            start_position_secs: start_position_secs.max(0) as u64,
+                            subtitle_url: stream.subtitle_url.clone(),
+                            remux: !stream.direct_play,
+                        },
                     )
                     .await
                     .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    "cast: {} accepted the media load",
+                    session.device().friendly_name
+                );
 
                 let mut start_warning = None;
-                if start_position_secs > 0 {
+                if start_position_secs > 0 && device.protocol == CastProtocol::Dlna {
                     if let Err(err) = session.seek_when_ready(start_position_secs as u64).await {
                         tracing::warn!(
                             "cast started but could not seek to {start_position_secs}s: {err:#}"
@@ -3371,11 +3403,15 @@ impl qobject::Backend {
                                 break;
                             }
                             if stats.stream_requests() > requests_before_cast {
+                                tracing::info!("cast: renderer requested the stream");
                                 let _ = monitor_thread.queue(|qobject| qobject.cast_reachable());
                                 break;
                             }
                             if !warned && tokio::time::Instant::now() >= deadline {
                                 warned = true;
+                                tracing::warn!(
+                                    "cast: renderer has not requested the stream after 25s"
+                                );
                                 let help = network_json.clone();
                                 let _ = monitor_thread.queue(move |qobject| {
                                     qobject.cast_unreachable(QString::from(&help))
