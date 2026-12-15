@@ -1296,6 +1296,7 @@ struct ActiveCast {
     location: String,
     name: String,
     session: Arc<CastSession>,
+    stopping: bool,
 }
 
 fn active_cast_session(
@@ -3463,6 +3464,7 @@ impl qobject::Backend {
                             location,
                             name: name.clone(),
                             session: Arc::clone(&session),
+                            stopping: false,
                         });
                     }
 
@@ -3540,13 +3542,21 @@ impl qobject::Backend {
 
     fn stop_cast(self: Pin<&mut Self>) {
         let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let (active, repeated) = match self.rust().active_cast.lock() {
+            Ok(mut slot) => match slot.as_mut() {
+                Some(cast) if cast.stopping => (None, true),
+                Some(cast) => {
+                    cast.stopping = true;
+                    (Some((*cast).clone()), false)
+                }
+                None => (None, false),
+            },
+            Err(_) => (None, false),
+        };
+        if repeated {
+            return;
+        }
         let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let active = self
-            .rust()
-            .active_cast
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
 
         let Some(active) = active else {
             self.cast_stopped(-1.0);
@@ -3570,21 +3580,36 @@ impl qobject::Backend {
                 Ok(position_secs) => {
                     let position = position_secs as f64;
                     let still_current = cast_epoch.load(Ordering::SeqCst) == token;
-                    if still_current {
-                        if let Ok(mut slot) = active_cast.lock() {
+                    let cleared = active_cast
+                        .lock()
+                        .ok()
+                        .map(|mut slot| {
                             let matches = slot
                                 .as_ref()
-                                .map(|cast| cast.location == location)
+                                .map(|cast| {
+                                    cast.location == location
+                                        && Arc::ptr_eq(&cast.session, &session)
+                                })
                                 .unwrap_or(false);
                             if matches {
                                 *slot = None;
                             }
-                        }
+                            matches
+                        })
+                        .unwrap_or(false);
+                    if still_current && cleared {
                         tracing::info!("cast stopped on {name} at {position}s");
                         let _ = qt_thread.queue(move |qobject| qobject.cast_stopped(position));
                     }
                 }
                 Err(err) => {
+                    if let Ok(mut slot) = active_cast.lock() {
+                        if let Some(cast) = slot.as_mut() {
+                            if cast.location == location && Arc::ptr_eq(&cast.session, &session) {
+                                cast.stopping = false;
+                            }
+                        }
+                    }
                     if cast_epoch.load(Ordering::SeqCst) == token {
                         let message = err.to_string();
                         tracing::warn!("cast stop failed: {message}");

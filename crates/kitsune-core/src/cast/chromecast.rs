@@ -181,12 +181,21 @@ impl ChromecastState {
     }
 
     pub(crate) async fn stop(&self) -> Result<()> {
-        let id = self.require_session_id()?;
+        let id = self.media_session_id();
+        if id < 0 {
+            *self.media.lock() = None;
+            return Ok(());
+        }
         let result = self
             .with_media(move |cast, transport| cast.media.stop(transport, id))
             .await;
-        if let Err(err) = &result {
-            if is_stale_media_session(err) {
+        match result {
+            Ok(_) => {
+                self.media_session_id.store(-1, Ordering::Relaxed);
+                *self.media.lock() = None;
+                Ok(())
+            }
+            Err(err) if is_stale_media_session(&err) => {
                 // The receiver drops the media session when playback fails (for
                 // example when the torrent starves). The user's Stop must still
                 // end the local cast instead of surfacing an error and keeping the
@@ -196,10 +205,10 @@ impl ChromecastState {
                 );
                 self.media_session_id.store(-1, Ordering::Relaxed);
                 *self.media.lock() = None;
-                return Ok(());
+                Ok(())
             }
+            Err(err) => Err(err),
         }
-        result.map(|_| ())
     }
 
     pub(crate) async fn seek(&self, position_secs: u64) -> Result<()> {
@@ -360,5 +369,37 @@ mod tests {
     fn other_cast_errors_are_not_stale_sessions() {
         let err = anyhow::anyhow!("Chromecast command failed: connection reset");
         assert!(!is_stale_media_session(&err));
+    }
+
+    #[tokio::test]
+    async fn stop_without_active_session_is_idempotent() {
+        let state = ChromecastState {
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            app: Application {
+                app_id: "CC1AD845".to_string(),
+                session_id: "test-session".to_string(),
+                transport_id: "test-transport".to_string(),
+                namespaces: Vec::new(),
+                display_name: "Default Media Receiver".to_string(),
+                status_text: String::new(),
+            },
+            media_session_id: AtomicI32::new(-1),
+            media: Mutex::new(Some(ChromecastMedia {
+                content_id: "http://example.test/video.mp4".to_string(),
+                title: "test".to_string(),
+                content_type: "video/mp4".to_string(),
+                duration_secs: Some(10.0),
+                tracks: Vec::new(),
+                active_track_ids: Vec::new(),
+                remux: false,
+            })),
+            position_offset_secs: AtomicU64::new(0),
+        };
+
+        state.stop().await.unwrap();
+        state.stop().await.unwrap();
+        assert!(state.media().is_none());
+        assert!(state.status().await.unwrap().is_none());
     }
 }
