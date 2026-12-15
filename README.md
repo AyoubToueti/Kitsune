@@ -66,10 +66,11 @@ runtime are bundled, so no separate install is needed.
   controls.
 - **External player** — hand a stream off to a local player such as
   [mpv](https://mpv.io).
-- **DLNA casting** — send the current episode to a TV, console, or other
-  DLNA/UPnP renderer on the same network. Includes direct description-URL
-  entry, a fixed port range for durable firewall rules, and in-app firewall
-  diagnostics.
+- **Casting** — send the current episode to a DLNA/UPnP renderer or a
+  Chromecast/Google Cast device on the same network. Includes direct URL entry,
+  a fixed port range for durable firewall rules, and in-app firewall
+  diagnostics. Chromecast streams are remuxed to fragmented MP4 with ffmpeg and
+  matching external subtitles are exposed as WebVTT.
 - **AniList sign-in** — OAuth via a `kitsune://` deep link, with the token
   persisted across restarts.
 
@@ -151,18 +152,22 @@ frontend dev server.
 
     cargo test -p kitsune-core --test smoke_stream -- --ignored --nocapture
 
-The casting end-to-end tests need `gmrender-resurrect` 0.3.1+ (for
+The DLNA end-to-end test needs `gmrender-resurrect` 0.3.1+ (for
 `--gstout-audiopipe`), `ffmpeg`, and the GStreamer plugins. CI builds the
-renderer from source on every change:
+renderer from source on every change. The Chromecast bridge test only needs
+`ffmpeg` and exercises remuxing, external WebVTT conversion and seek URLs without a real
+Cast device:
 
-    cargo test -p kitsune-core --test cast_e2e --test dlna_stream -- --ignored --nocapture
+    cargo test -p kitsune-core --test cast_e2e --test dlna_stream --test chromecast_stream -- --ignored --nocapture
 
-## Casting to a DLNA renderer
+## Casting to a DLNA renderer or Chromecast
 
 Open an episode, then use the cast button in the player controls. Kitsune
-searches the LAN for MediaRenderers and also accepts a direct device
-description URL (for example `http://192.168.1.20:49152/description.xml`).
-Playback starts on the TV at the local player's current timestamp. The local
+searches the LAN for DLNA MediaRenderers and Chromecast devices over mDNS
+(`_googlecast._tcp.local.`), and also accepts a direct description URL (for
+example `http://192.168.1.20:49152/description.xml`) or a Chromecast address
+(for example `chromecast://192.168.1.20:8009`). Playback starts on the TV at
+the local player's current timestamp. The local
 video is unloaded while casting and the player area becomes a focused
 remote-control overlay. The regular player bar is hidden; the overlay itself
 shows play/pause, 10-second seek buttons, a draggable timeline with
@@ -171,13 +176,26 @@ current timestamp back to libmpv, which resumes on this device. If the
 renderer resets its clock while stopping, Kitsune falls back to the last
 position it polled or seeked to instead of restarting at 00:00.
 
-Some renderers delegate video to another app. BubbleUPnP's Local Renderer, for
-example, uses its configured external video player: VLC accepts remote
+Some DLNA renderers delegate video to another app. BubbleUPnP's Local Renderer,
+for example, uses its configured external video player: VLC accepts remote
 pause/seek, while MX Player does not reliably accept remote pause. When
 seeking while paused, Kitsune briefly resumes the renderer, seeks, then pauses
 again because some renderers stop playback if `Seek` arrives while paused.
 
-The cast bridge listens on the first free TCP port in **49200-49209**. Keeping
+Chromecast requires `ffmpeg`/`ffprobe` on the Kitsune machine. MP4 files with
+H.264 video and AAC audio (or no audio) are served directly; other containers
+or codecs are remuxed to fragmented MP4 without re-encoding video. Unsupported
+video codecs are reported instead of silently transcoding. Seeking a remuxed
+stream reloads it at the target timestamp, so it buffers from that point.
+A matching external `.srt`, `.vtt`, `.ass`, `.ssa` or `.sub` sidecar is exposed
+as a WebVTT track. Embedded text subtitles are skipped for Chromecast because
+extracting them reads the entire file through the streaming cache and can stall
+video playback. Bitmap subtitles are not supported, and some receivers do not
+render external tracks even though they accept them.
+
+The cast bridge listens on the first free TCP port in **49200-49209** for both
+protocols. Chromecast discovery uses mDNS on UDP 5353 (multicast), and Cast
+control connects to the device on TCP 8009. Keeping
 a small fixed range means one firewall rule keeps working across restarts; if
 every port is busy, Kitsune falls back to a temporary port and shows the real
 one in the Cast menu. The starting port is configurable under
@@ -185,11 +203,12 @@ one in the Cast menu. The starting port is configurable under
 
 ### Firewall troubleshooting
 
-Kitsune does not change the firewall itself. If discovery finds no renderers,
+Kitsune does not change the firewall itself. If discovery finds no devices,
 use **No devices? Help** beside Refresh in the player's Cast menu, or open
 **Settings → Casting → Cast help**. Both open the same dialog: it shows the
-configured LAN address, copyable firewall commands for your OS, an optional
-SSDP rule when discovery itself is blocked, and a **Search for devices** button
+configured LAN address, copyable firewall commands for your OS, optional SSDP
+and mDNS rules when discovery itself is blocked, and a **Search for devices**
+button
 so the change can be tested immediately. After a cast starts, the Cast menu
 also shows the live bridge address and a test URL when the renderer has not
 requested the stream.
@@ -223,11 +242,12 @@ For NixOS, add to `configuration.nix` and rebuild:
     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add "/Applications/Kitsune.app"
     sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp "/Applications/Kitsune.app"
 
-If the renderer still cannot connect, check that both devices are on the same
+If a device still cannot connect, check that both devices are on the same
 Wi-Fi/LAN and that the network does not isolate clients (common on guest
 networks and some mesh setups). The Cast menu's test URL can be opened from a
 phone or another machine to confirm the bridge is reachable before blaming the
-renderer.
+renderer. For Chromecast, also confirm that multicast DNS is not blocked and
+that TCP 8009 is reachable on the TV.
 
 ## Releasing
 
