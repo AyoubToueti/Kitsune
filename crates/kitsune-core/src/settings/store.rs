@@ -151,7 +151,7 @@ pub struct Settings {
     /// RAM automatically rather than filling the disk. Read through
     /// [`Settings::reserve_bytes`]. Defaults to 2 GiB.
     pub disk_reserve_mib: u32,
-    /// First TCP port tried by the LAN/DLNA cast bridge.
+    /// First TCP port tried by the LAN cast bridge (DLNA and Chromecast).
     ///
     /// The bridge tries this port and the next nine so a firewall rule can be
     /// written once and survive restarts. Read through [`Settings::cast_port`],
