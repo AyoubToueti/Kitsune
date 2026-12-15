@@ -14,10 +14,12 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, RwLock};
 
+use crate::cast::CastProtocol;
 use crate::settings::SettingsStore;
 use crate::torrent::{
-    api_for, local_lan_interface, stream_url_for, BridgeStats, EngineConfig, HttpBridge,
-    RamBufferConfig, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+    api_for, chromecast_stream_url_for, chromecast_subtitle_url_for, find_external_subtitle,
+    local_lan_interface, probe_url, stream_url_for, BridgeStats, ChromecastMode, EngineConfig,
+    HttpBridge, RamBufferConfig, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -165,6 +167,10 @@ pub struct CastStream {
     pub interface: Option<String>,
     pub port: u16,
     pub stats: Arc<BridgeStats>,
+    pub protocol: CastProtocol,
+    pub subtitle_url: Option<String>,
+    pub direct_play: bool,
+    pub duration_secs: Option<u64>,
 }
 
 impl CastStream {
@@ -178,7 +184,7 @@ impl CastStream {
 struct Session {
     engine: TorrentEngine,
     bridge: HttpBridge,
-    /// LAN/DLNA bridge, started on demand when the reader casts.
+    /// LAN cast bridge, started on demand when the reader casts.
     ///
     /// Kept separate from the loopback bridge: the local player needs a
     /// loopback-only socket, while a renderer on the LAN needs `0.0.0.0`.
@@ -1245,7 +1251,7 @@ impl PlayerState {
     }
 
     /// A LAN-reachable stream plus its address, port and request counter,
-    /// starting the DLNA bridge on first use.
+    /// starting the cast bridge on first use.
     ///
     /// The filename is optional only because most callers do not have one;
     /// when supplied it is appended to the URL so renderers see the correct
@@ -1254,6 +1260,17 @@ impl PlayerState {
     /// only when every candidate is occupied.
     pub async fn cast_stream(
         &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<CastStream> {
+        self.cast_stream_for(CastProtocol::Dlna, torrent_id, file_idx, filename)
+            .await
+    }
+
+    pub async fn cast_stream_for(
+        &self,
+        protocol: CastProtocol,
         torrent_id: usize,
         file_idx: usize,
         filename: Option<&str>,
@@ -1272,26 +1289,72 @@ impl PlayerState {
             .get_or_try_init(|| async {
                 HttpBridge::start_lan_range(api_for(session.engine.session()), start_port, count)
                     .await
-                    .context("failed to start the DLNA stream bridge")
+                    .context("failed to start the cast stream bridge")
             })
             .await?;
 
+        let host = lan_ip.to_string();
+        let mut subtitle_url = None;
+        let mut direct_play = true;
+        let mut duration_secs = None;
+
+        let url = match protocol {
+            CastProtocol::Dlna => {
+                stream_url_for(&host, bridge.port(), torrent_id, file_idx, filename)
+            }
+            CastProtocol::Chromecast => {
+                let source =
+                    stream_url_for("127.0.0.1", bridge.port(), torrent_id, file_idx, filename);
+                let probe = probe_url(&source)
+                    .await
+                    .context("failed to probe media for Chromecast")?;
+                let mode = crate::torrent::chromecast_mode(&probe, filename.unwrap_or_default())
+                    .context("media is not Chromecast-compatible")?;
+                direct_play = mode == ChromecastMode::Direct;
+                duration_secs = probe.duration_secs;
+                let external = find_external_subtitle(
+                    &session.engine.torrent_files(torrent_id),
+                    file_idx,
+                    filename.unwrap_or_default(),
+                );
+                // Embedded subtitle extraction reads the whole file through the
+                // streaming cache and races video playback. Only expose external
+                // sidecar files to Chromecast so the RAM reader stays ahead of
+                // video instead of racing it.
+                if let Some((subtitle_file_idx, _)) = external.as_ref() {
+                    subtitle_url = Some(chromecast_subtitle_url_for(
+                        &host,
+                        bridge.port(),
+                        torrent_id,
+                        file_idx,
+                        0,
+                        *subtitle_file_idx,
+                    ));
+                }
+                tracing::info!(
+                    embedded_subtitles = probe.has_text_subtitle,
+                    external_subtitle = external.is_some(),
+                    subtitle_offered = subtitle_url.is_some(),
+                    "chromecast subtitle selection"
+                );
+                chromecast_stream_url_for(&host, bridge.port(), torrent_id, file_idx, 0)
+            }
+        };
+
         Ok(CastStream {
-            url: stream_url_for(
-                &lan_ip.to_string(),
-                bridge.port(),
-                torrent_id,
-                file_idx,
-                filename,
-            ),
+            url,
             lan_ip,
             interface,
             port: bridge.port(),
             stats: bridge.stats(),
+            protocol,
+            subtitle_url,
+            direct_play,
+            duration_secs,
         })
     }
 
-    /// The LAN-reachable URL for one file, starting the DLNA bridge on first
+    /// The LAN-reachable URL for one file, starting the cast bridge on first
     /// use. Kept as the simple URL-only API for callers that do not need
     /// reachability diagnostics.
     pub async fn cast_stream_url(
