@@ -66,6 +66,11 @@ Item {
     // True while the "Connect by URL" panel is expanded. Collapsed by default
     // so discovered devices are the obvious primary action.
     property bool castUrlExpanded: false
+    // Chromecast device selected from the list but not cast to yet. Audio and
+    // subtitle pickers only apply to Chromecast; DLNA starts immediately.
+    property string castSelectedLocation: ""
+    property string castSelectedName: ""
+    property string castSelectedProtocol: ""
     // Live renderer state, refreshed by `getCastStatus()` while a cast is up.
     // These keep the HUD and the overlay reading from one source of truth.
     property bool castConnecting: false
@@ -88,6 +93,10 @@ Item {
     property bool castResumeOnStop: false
     property bool castLocalStopped: false
 
+    // Accordion expand/collapse state for track pickers
+    property bool castAudioExpanded: false
+    property bool castSubtitleExpanded: false
+
     // Derived state that drives the tracks section of the popup. Five values:
     //   waiting  -- no file metadata yet, nothing has been asked for
     //   loading  -- request in flight
@@ -102,6 +111,10 @@ Item {
                 && bar.castSubtitleTracks.length === 0) return "empty"
         return "ready"
     }
+    readonly property bool castTrackPickerVisible: !bar.castActive
+        && !bar.castConnecting
+        && bar.castSelectedProtocol === "chromecast"
+        && bar.castSelectedLocation.length > 0
 
     signal openSettings()
     signal toggleFullscreen()
@@ -155,25 +168,26 @@ Item {
     // that was skipped earlier. `loadCastTracks()` itself guards on readiness
     // and skips only if the same file's tracks are already loaded.
     onFileIdxChanged: {
-        if (castPopup.visible) bar.loadCastTracks()
+        if (castPopup.visible && bar.castTrackPickerVisible) bar.loadCastTracks()
     }
     onTorrentIdChanged: {
-        if (castPopup.visible) bar.loadCastTracks()
+        if (castPopup.visible && bar.castTrackPickerVisible) bar.loadCastTracks()
     }
 
     Popup {
         id: castPopup
-        // Parent to the window overlay so the popup is NOT clipped by the
-        // watch modal / video container it lives inside.
         parent: Overlay.overlay
 
-        // Cache the button's position in overlay coordinates.
-        //
-        // `mapToItem()` does NOT create reactive dependencies -- a binding
-        // on it evaluates once and then sticks at a stale value, which made
-        // the popup appear at a random position that drifted whenever the
-        // window happened to resize. A polling timer keeps it glued to the
-        // button while the popup is visible.
+        readonly property string uiFont: Qt.fontFamilies().indexOf("Inter") >= 0
+            ? "Inter" : Qt.application.font.family
+        readonly property string monoFont: Qt.fontFamilies().indexOf("JetBrains Mono") >= 0
+            ? "JetBrains Mono" : "monospace"
+        font.family: uiFont
+
+        // The mockup's `white/x` overlays, derived from ink so they follow the theme.
+        function veil(a) { return Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, a) }
+        function tint(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+
         property point btnPos: Qt.point(0, 0)
 
         function refreshBtnPos() {
@@ -185,14 +199,24 @@ Item {
             }
         }
 
-        readonly property real maxAbove: castPopup.parent
-            ? Math.max(260, btnPos.y - 24)
-            : 420
+        Connections {
+            target: castPopup.parent
+            enabled: castPopup.visible
+            function onWidthChanged() { castPopup.refreshBtnPos() }
+            function onHeightChanged() { castPopup.refreshBtnPos() }
+        }
+        Connections {
+            target: bar
+            enabled: castPopup.visible
+            function onXChanged() { castPopup.refreshBtnPos() }
+            function onYChanged() { castPopup.refreshBtnPos() }
+            function onWidthChanged() { castPopup.refreshBtnPos() }
+        }
 
-        // Anchor the popup so its right edge aligns with the cast button's
-        // right edge and its bottom edge sits 12px above the button's top.
-        // Clamp both edges to the overlay bounds so a resize can never push
-        // the popup off-screen.
+        readonly property real maxAbove: castPopup.parent
+            ? Math.max(280, btnPos.y - 24)
+            : 460
+
         x: castPopup.parent
             ? Math.max(12, Math.min(castPopup.parent.width - width - 12,
                                     btnPos.x + castButton.width - width))
@@ -200,71 +224,175 @@ Item {
         y: castPopup.parent
             ? Math.max(12, btnPos.y - height - 12)
             : 12
-        width: 348
+        width: 356
         height: Math.min(maxAbove,
-                         Math.max(240, castColumn.implicitHeight + 24))
+                         castHeader.implicitHeight + 10
+                         + castBodyColumn.implicitHeight
+                         + castFooter.implicitHeight + 10 + 24)
         modal: true
         focus: true
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
-        background: Rectangle {
-            radius: 14
-            color: Theme.surfaceRaised
-            border.width: 1
-            border.color: Theme.borderSubtle
+
+        enter: Transition {
+            ParallelAnimation {
+                NumberAnimation {
+                    property: "opacity"; from: 0; to: 1
+                    duration: 180
+                    easing.type: Easing.BezierSpline
+                    easing.bezierCurve: [0.16, 1, 0.3, 1, 1, 1]
+                }
+                NumberAnimation {
+                    property: "scale"; from: 0.98; to: 1
+                    duration: 180
+                    easing.type: Easing.BezierSpline
+                    easing.bezierCurve: [0.16, 1, 0.3, 1, 1, 1]
+                }
+            }
+        }
+
+        background: Item {
+            // Soft drop shadow (0 24px 60px / 75%), no QtQuick.Effects needed.
+            Repeater {
+                model: 30
+                Rectangle {
+                    required property int index
+                    x: -index
+                    y: 24 - index
+                    width: parent.width + index * 2
+                    height: parent.height + index * 2 - 24
+                    radius: 14 + index
+                    color: Qt.rgba(0, 0, 0, 0.026 * (1 - index / 30))
+                }
+            }
+            Rectangle {
+                anchors.fill: parent
+                radius: 14
+                color: Theme.surfaceRaised
+                border.width: 1
+                border.color: castPopup.veil(0.09)
+            }
         }
         padding: 12
 
-        // Poll while visible. `mapToItem()` doesn't emit notifications on
-        // its own, so without this the popup stays at whatever position the
-        // button happened to occupy when the binding first evaluated.
-        Timer {
-            interval: 100
-            repeat: true
-            running: castPopup.visible
-            onTriggered: castPopup.refreshBtnPos()
-        }
-
         onOpened: {
             refreshBtnPos()
-            // Retry next frame in case the modal is still laying out when
-            // the popup becomes visible.
             Qt.callLater(refreshBtnPos)
         }
 
-        onClosed: bar.castUrlExpanded = false
+        onClosed: {
+            bar.castUrlExpanded = false
+            bar.clearCastSelection()
+        }
 
         contentItem: ColumnLayout {
             id: castColumn
-            width: castPopup.availableWidth
-            height: castPopup.availableHeight
             spacing: 0
 
-            // ============================================================
-            // FIXED HEADER
-            // ============================================================
+            // Popup.focus:true hands active focus to the contentItem, so the
+            // Keys handlers belong here (a Popup is not an Item and cannot
+            // host the attached Keys property).
+            function activateCast() {
+                if (bar.castTrackPickerVisible && !bar.castBusy) {
+                    bar.startSelectedCast()
+                    return true
+                }
+                if (bar.castUrlExpanded && !bar.castActive && !bar.castConnecting) {
+                    bar.startManualCast()
+                    return true
+                }
+                return false
+            }
+
+            Keys.onReturnPressed: function(event) {
+                if (castColumn.activateCast()) event.accepted = true
+            }
+            Keys.onEnterPressed: function(event) {
+                if (castColumn.activateCast()) event.accepted = true
+            }
+
+            // ---- Header: title + segmented tabs + close -------------------
             RowLayout {
+                id: castHeader
                 Layout.fillWidth: true
-                Layout.bottomMargin: 8
+                Layout.bottomMargin: 10
                 spacing: 8
 
                 Text {
-                    Layout.fillWidth: true
                     text: "Cast"
                     color: Theme.ink
                     font.pixelSize: 12
-                    font.bold: true
+                    font.weight: Font.Bold
                 }
 
                 Rectangle {
-                    Layout.preferredWidth: 22
-                    Layout.preferredHeight: 22
+                    visible: !bar.castActive && !bar.castConnecting
+                             && !bar.castTrackPickerVisible
+                    Layout.preferredWidth: segRow.implicitWidth + 6
+                    Layout.preferredHeight: 25
+                    radius: 8
+                    color: Theme.surfaceSunken
+                    border.width: 1
+                    border.color: castPopup.veil(0.07)
+
+                    Row {
+                        id: segRow
+                        anchors.centerIn: parent
+
+                        Repeater {
+                            model: ["Devices", "Direct URL"]
+
+                            Rectangle {
+                                id: segTab
+                                required property string modelData
+                                required property int index
+                                readonly property bool current:
+                                    bar.castUrlExpanded === (index === 1)
+                                width: segLabel.implicitWidth + 16
+                                height: 19
+                                radius: 6
+                                color: current ? Theme.surfaceHover : "transparent"
+                                Behavior on color { ColorAnimation { duration: 150 } }
+
+                                Text {
+                                    id: segLabel
+                                    anchors.centerIn: parent
+                                    text: segTab.modelData
+                                    color: segTab.current || segMouse.containsMouse
+                                           ? Theme.ink : Theme.inkMuted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+                                }
+
+                                MouseArea {
+                                    id: segMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        bar.castUrlExpanded = segTab.index === 1
+                                        if (bar.castUrlExpanded) {
+                                            bar.clearCastSelection()
+                                            castManualField.forceActiveFocus()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Item { Layout.fillWidth: true }
+
+                Rectangle {
+                    Layout.preferredWidth: 24
+                    Layout.preferredHeight: 24
                     radius: 6
                     color: closePopupMouse.containsMouse
-                           ? Theme.glassFillHover : "transparent"
+                           ? castPopup.veil(0.10) : "transparent"
 
                     Text {
                         anchors.centerIn: parent
-                        text: "\u2715"
+                        text: "✕"
                         color: closePopupMouse.containsMouse
                                ? Theme.accent : Theme.inkMuted
                         font.pixelSize: 11
@@ -280,862 +408,858 @@ Item {
                 }
             }
 
-            // ============================================================
-            // FIXED STATUS CARD (casting / connecting)
-            // ============================================================
-            Rectangle {
-                visible: bar.castActive || bar.castConnecting
-                Layout.fillWidth: true
-                Layout.bottomMargin: 8
-                height: 54
-                radius: 10
-                color: Theme.surfaceSunken
-                border.width: 1
-                border.color: Theme.borderSubtle
-
-                RowLayout {
-                    anchors.fill: parent
-                    anchors.leftMargin: 10
-                    anchors.rightMargin: 10
-                    spacing: 10
-
-                    Rectangle {
-                        Layout.preferredWidth: 30
-                        Layout.preferredHeight: 30
-                        radius: 8
-                        color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                       Theme.accent.b, 0.12)
-                        border.width: 1
-                        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                              Theme.accent.b, 0.35)
-
-                        PlayerIcon {
-                            anchors.centerIn: parent
-                            kind: "cast"
-                            color: Theme.accent
-                            width: 14; height: 14
-                        }
-                    }
-
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 2
-
-                        RowLayout {
-                            spacing: 6
-                            Layout.fillWidth: true
-
-                            Rectangle {
-                                Layout.preferredWidth: 6
-                                Layout.preferredHeight: 6
-                                radius: 3
-                                Layout.alignment: Qt.AlignVCenter
-                                color: bar.castActive
-                                       ? Theme.healthGreen : Theme.healthYellow
-
-                                SequentialAnimation on opacity {
-                                    running: bar.castConnecting
-                                    loops: Animation.Infinite
-                                    NumberAnimation { from: 1; to: 0.35; duration: 700 }
-                                    NumberAnimation { from: 0.35; to: 1; duration: 700 }
-                                }
-                            }
-
-                            Text {
-                                Layout.fillWidth: true
-                                text: bar.castDeviceName.length > 0
-                                      ? bar.castDeviceName
-                                      : (bar.castConnecting
-                                         ? "Connecting…" : "Casting")
-                                color: Theme.ink
-                                font.pixelSize: 12
-                                font.bold: true
-                                elide: Text.ElideRight
-                            }
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: bar.castActive
-                                  ? (bar.castReachable
-                                     ? "Connected"
-                                     : (bar.castWarning.length > 0
-                                        ? "Waiting (firewall?)"
-                                        : "Waiting for renderer…"))
-                                  : "Connecting…"
-                            color: bar.castActive
-                                   ? (bar.castReachable ? Theme.accent
-                                      : (bar.castWarning.length > 0
-                                         ? Theme.danger : Theme.inkMuted))
-                                   : Theme.inkMuted
-                            font.pixelSize: 10
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.preferredWidth: castStopLabel.implicitWidth + 18
-                        Layout.preferredHeight: 26
-                        radius: 7
-                        color: castStopMouse.containsMouse
-                               ? Qt.rgba(0.94, 0.33, 0.31, 0.14)
-                               : "transparent"
-                        border.width: 1
-                        border.color: castStopMouse.containsMouse
-                                      ? Theme.danger : Theme.borderSubtle
-
-                        Text {
-                            id: castStopLabel
-                            anchors.centerIn: parent
-                            text: bar.castBusy ? "Stopping…"
-                                  : (bar.castConnecting ? "Cancel" : "Stop")
-                            color: castStopMouse.containsMouse
-                                   ? Theme.danger : Theme.inkMuted
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-
-                        MouseArea {
-                            id: castStopMouse
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            enabled: !bar.castBusy
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: bar.stopCast()
-                        }
-                    }
-                }
-            }
-
-            // ============================================================
-            // FIXED ERROR / WARNING / BRIDGE INFO (when present)
-            // ============================================================
-            ColumnLayout {
-                visible: bar.castError.length > 0
-                         || bar.castWarning.length > 0
-                         || (bar.castActive
-                             && bar.castWarning.length > 0
-                             && bar.castTestUrl.length > 0)
-                Layout.fillWidth: true
-                Layout.bottomMargin: 8
-                spacing: 4
-
-                Text {
-                    visible: bar.castError.length > 0
-                    Layout.fillWidth: true
-                    text: bar.castError
-                    color: Theme.danger
-                    font.pixelSize: 10
-                    wrapMode: Text.WordWrap
-                }
-
-                Text {
-                    visible: bar.castWarning.length > 0
-                    Layout.fillWidth: true
-                    text: bar.castWarning
-                    color: Theme.danger
-                    font.pixelSize: 10
-                    wrapMode: Text.WordWrap
-                }
-
-                Text {
-                    visible: bar.castWarning.length > 0
-                             && bar.castHelpCommands.length > 0
-                    text: "Firewall help"
-                    color: castHelpMouse.containsMouse
-                           ? Theme.accent : Theme.inkMuted
-                    font.pixelSize: 10
-                    font.bold: true
-
-                    MouseArea {
-                        id: castHelpMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: bar.openCastHelpWithNetwork()
-                    }
-                }
-
-                ColumnLayout {
-                    visible: bar.castActive
-                             && bar.castWarning.length > 0
-                             && bar.castTestUrl.length > 0
-                    Layout.fillWidth: true
-                    spacing: 3
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Bridge: " + bar.castLanIp + ":" + bar.castPort
-                        color: Theme.inkMuted
-                        font.pixelSize: 10
-                    }
-
-                    TextEdit {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: Math.max(12, contentHeight)
-                        text: bar.castTestUrl
-                        readOnly: true
-                        selectByMouse: true
-                        wrapMode: TextEdit.WrapAnywhere
-                        color: Theme.ink
-                        font.pixelSize: 9
-                        font.family: "monospace"
-                    }
-
-                    Text {
-                        Layout.fillWidth: true
-                        text: "Open this URL from the renderer's network "
-                              + "to test the firewall."
-                        color: Theme.inkFaint
-                        font.pixelSize: 9
-                        wrapMode: Text.WordWrap
-                    }
-                }
-            }
-
-            // ============================================================
-            // SCROLLABLE MIDDLE (devices + tracks OR unified error)
-            // ============================================================
+            // ---- Body (scrolls only if the window is too short) -----------
             Flickable {
                 id: castFlick
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                // Cap the scrollable area so a long track list doesn't grow
-                // the popup to the top of the window. When the popup is
-                // clamped by `maxAbove`, `fillHeight: true` shrinks this
-                // further and keeps the fixed footer visible.
-                Layout.preferredHeight: Math.min(castScrollColumn.implicitHeight, 320)
+                Layout.preferredHeight: castBodyColumn.implicitHeight
                 contentWidth: width
-                contentHeight: castScrollColumn.implicitHeight
+                contentHeight: castBodyColumn.implicitHeight
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
-                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                ScrollBar.vertical: CastScrollBar {}
 
-                Column {
-                    id: castScrollColumn
+                ColumnLayout {
+                    id: castBodyColumn
                     width: castFlick.width
-                    spacing: 10
+                    spacing: 0
 
-                    // --- Device section (only when not casting) ---------
-                    Column {
-                        visible: !bar.castActive && !bar.castConnecting
-                        width: parent.width
-                        spacing: 4
+                    // ---- Active / connecting status card ------------------
+                    Rectangle {
+                        visible: bar.castActive || bar.castConnecting
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 8
+                        implicitHeight: 54
+                        radius: 10
+                        color: Theme.surfaceSunken
+                        border.width: 1
+                        border.color: castPopup.tint(Theme.accent, 0.30)
 
                         RowLayout {
-                            width: parent.width
-                            spacing: 8
-
-                            Text {
-                                text: "ON THIS NETWORK"
-                                color: Theme.inkFaint
-                                font.pixelSize: 9
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Item { Layout.fillWidth: true }
-                            Text {
-                                visible: !bar.castDiscovering && !bar.castBusy
-                                text: "Refresh"
-                                color: castRefreshMouse.containsMouse
-                                       ? Theme.accent : Theme.inkMuted
-                                font.pixelSize: 10
-                                font.bold: true
-
-                                MouseArea {
-                                    id: castRefreshMouse
-                                    anchors.fill: parent
-                                    anchors.margins: -4
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: bar.discoverCasts()
-                                }
-                            }
-                        }
-
-                        // Populated device list
-                        Column {
-                            visible: bar.castDevices.length > 0
-                                     && !bar.castDiscovering && !bar.castBusy
-                            width: parent.width
-                            spacing: 2
-
-                            Repeater {
-                                model: bar.castDevices
-
-                                delegate: Rectangle {
-                                    id: castDeviceRow
-                                    required property var modelData
-                                    width: parent.width
-                                    height: 44
-                                    radius: 10
-                                    color: castDeviceMouse.containsMouse
-                                           ? Theme.glassFillHover : "transparent"
-
-                                    readonly property string hostLabel: {
-                                        const loc = String(modelData.location || "")
-                                        const m = loc.match(/\/\/([^\/:]+)/)
-                                        return m && m[1] ? m[1] : ""
-                                    }
-                                    readonly property bool isChromecast:
-                                        modelData.protocol === "chromecast"
-
-                                    Row {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 8
-                                        anchors.rightMargin: 8
-                                        anchors.topMargin: 5
-                                        anchors.bottomMargin: 5
-                                        spacing: 10
-
-                                        Rectangle {
-                                            width: 34; height: 34; radius: 9
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            color: Theme.surface
-                                            border.width: 1
-                                            border.color: castDeviceMouse.containsMouse
-                                                          ? Qt.rgba(Theme.accent.r,
-                                                                    Theme.accent.g,
-                                                                    Theme.accent.b, 0.35)
-                                                          : Theme.borderSubtle
-
-                                            PlayerIcon {
-                                                anchors.centerIn: parent
-                                                kind: "cast"
-                                                color: castDeviceMouse.containsMouse
-                                                       ? Theme.accent : Theme.inkMuted
-                                                width: 16; height: 16
-                                            }
-                                        }
-
-                                        Column {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: parent.width - 34 - 10
-                                                  - signalBox.width - 10
-                                            spacing: 2
-
-                                            RowLayout {
-                                                width: parent.width
-                                                spacing: 6
-
-                                                Text {
-                                                    Layout.fillWidth: true
-                                                    text: modelData.name || "Unnamed device"
-                                                    color: Theme.ink
-                                                    font.pixelSize: 12
-                                                    font.bold: true
-                                                    elide: Text.ElideRight
-                                                }
-
-                                                Rectangle {
-                                                    visible: isChromecast
-                                                    Layout.preferredHeight: 14
-                                                    Layout.alignment: Qt.AlignVCenter
-                                                    radius: 4
-                                                    color: Qt.rgba(0.43, 0.81, 0.59, 0.08)
-                                                    border.width: 1
-                                                    border.color: Qt.rgba(0.43, 0.81, 0.59, 0.35)
-                                                    implicitWidth: badgeText.implicitWidth + 8
-
-                                                    Text {
-                                                        id: badgeText
-                                                        anchors.centerIn: parent
-                                                        text: "Chromecast"
-                                                        color: Theme.healthGreen
-                                                        font.pixelSize: 8
-                                                        font.bold: true
-                                                        font.letterSpacing: 0.4
-                                                    }
-                                                }
-                                            }
-
-                                            Text {
-                                                width: parent.width
-                                                text: (isChromecast ? "Chromecast" : "DLNA")
-                                                      + (hostLabel.length > 0
-                                                         ? "  ·  " + hostLabel : "")
-                                                color: Theme.inkFaint
-                                                font.pixelSize: 10
-                                                elide: Text.ElideRight
-                                            }
-                                        }
-
-                                        Row {
-                                            id: signalBox
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            spacing: 2
-                                            Repeater {
-                                                model: 4
-                                                Rectangle {
-                                                    required property int index
-                                                    width: 3
-                                                    height: 3 + index * 3
-                                                    radius: 1
-                                                    color: Theme.inkFaint
-                                                    opacity: 0.45
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    MouseArea {
-                                        id: castDeviceMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        enabled: !bar.castBusy
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: bar.startCast(modelData.location,
-                                                                 modelData.name || "")
-                                    }
-                                }
-                            }
-                        }
-
-                        Text {
-                            visible: bar.castDiscovering
-                            text: "Searching for cast devices…"
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                        }
-
-                        Text {
-                            visible: bar.castBusy && !bar.castDiscovering
-                            text: bar.castActive ? "Stopping…" : "Connecting…"
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                        }
-
-                        Text {
-                            visible: !bar.castDiscovering && !bar.castBusy
-                                     && bar.castDevices.length === 0
-                                     && bar.castError.length === 0
-                                     && bar.castWarning.length === 0
-                            width: parent.width
-                            text: "No cast devices found. Keep the TV or renderer "
-                                  + "on the same network and refresh."
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-
-                    // --- Unified failure block (replaces both track sections)
-                    Column {
-                        visible: bar.castTracksState === "failed"
-                        width: parent.width
-                        topPadding: 14
-                        bottomPadding: 10
-                        spacing: 8
-
-                        Text {
-                            width: parent.width
-                            text: "Couldn't read tracks"
-                            color: Theme.danger
-                            font.pixelSize: 12
-                            font.bold: true
-                            horizontalAlignment: Text.AlignHCenter
-                        }
-
-                        Text {
-                            width: parent.width
-                            text: "The file's audio and subtitle info could not be parsed.\n"
-                                  + "You can still cast — the device will pick defaults."
-                            color: Theme.inkMuted
-                            font.pixelSize: 10
-                            horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
-                            lineHeight: 1.35
-                        }
-
-                        Item {
-                            width: parent.width
-                            height: 30
+                            anchors.fill: parent
+                            anchors.margins: 11
+                            spacing: 10
 
                             Rectangle {
-                                anchors.centerIn: parent
-                                height: 28
-                                radius: 7
-                                color: retryMouse.containsMouse
-                                       ? Theme.surfaceHover : "transparent"
-                                border.width: 1
-                                border.color: retryMouse.containsMouse
-                                              ? Theme.accent : Theme.borderSubtle
-                                implicitWidth: retryText.implicitWidth + 22
+                                Layout.preferredWidth: 32
+                                Layout.preferredHeight: 32
+                                radius: 8
+                                color: castPopup.tint(Theme.accent, 0.15)
+
+                                PlayerIcon {
+                                    anchors.centerIn: parent
+                                    kind: "cast"
+                                    color: Theme.accent
+                                    width: 16; height: 16
+                                }
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 0
 
                                 Text {
-                                    id: retryText
-                                    anchors.centerIn: parent
-                                    text: "Try again"
-                                    color: retryMouse.containsMouse
-                                           ? Theme.accent : Theme.ink
+                                    Layout.fillWidth: true
+                                    text: bar.castDeviceName.length > 0
+                                          ? bar.castDeviceName
+                                          : (bar.castConnecting ? "Connecting…" : "Casting")
+                                    color: Theme.ink
+                                    font.pixelSize: 12
+                                    font.weight: Font.Bold
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: !bar.castActive ? "Connecting…"
+                                          : !bar.castReachable
+                                            ? (bar.castWarning.length > 0
+                                               ? "Waiting (firewall?)"
+                                               : "Waiting for renderer…")
+                                          : bar.fmt(bar.castDisplayPosition)
+                                            + (bar.castPaused ? " · Paused" : " · Casting")
+                                    color: Theme.accent
                                     font.pixelSize: 10
-                                    font.bold: true
+                                    font.family: castPopup.monoFont
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.preferredWidth: castStopLabel.implicitWidth + 20
+                                Layout.preferredHeight: 28
+                                radius: 8
+                                color: castPopup.tint(Theme.danger,
+                                           castStopMouse.containsMouse ? 0.25 : 0.15)
+
+                                Text {
+                                    id: castStopLabel
+                                    anchors.centerIn: parent
+                                    text: bar.castConnecting ? "Cancel"
+                                          : (bar.castBusy ? "Stopping…" : "Stop")
+                                    color: Theme.danger
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
                                 }
 
                                 MouseArea {
-                                    id: retryMouse
+                                    id: castStopMouse
                                     anchors.fill: parent
                                     hoverEnabled: true
+                                    enabled: !bar.castBusy || bar.castConnecting
                                     cursorShape: Qt.PointingHandCursor
-                                    onClicked: bar.loadCastTracks()
+                                    onClicked: bar.stopCast()
                                 }
                             }
                         }
                     }
 
-                    // --- Audio section (hidden on failure) ---------------
-                    Column {
-                        id: castAudioSection
-                        visible: bar.castTracksState !== "failed"
-                        width: parent.width
-                        spacing: 4
+                    // ---- Error / firewall warning block -------------------
+                    Rectangle {
+                        visible: bar.castError.length > 0 || bar.castWarning.length > 0
+                        Layout.fillWidth: true
+                        Layout.bottomMargin: 8
+                        implicitHeight: alertCol.implicitHeight + 22
+                        radius: 8
+                        color: castPopup.tint(Theme.danger, 0.08)
+                        border.width: 1
+                        border.color: castPopup.tint(Theme.danger, 0.30)
 
-                        RowLayout {
-                            width: parent.width
-                            spacing: 8
+                        ColumnLayout {
+                            id: alertCol
+                            x: 11; y: 11
+                            width: parent.width - 22
+                            spacing: 6
+
                             Text {
-                                text: "AUDIO"
-                                color: Theme.inkFaint
-                                font.pixelSize: 9
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Item { Layout.fillWidth: true }
-                            Text {
-                                visible: bar.castTracksState === "waiting"
-                                         || bar.castTracksState === "loading"
-                                         || (bar.castActive
-                                             && (bar.castTracksState === "ready"
-                                                 || bar.castTracksState === "empty"))
-                                text: {
-                                    if (bar.castTracksState === "waiting")
-                                        return "Waiting for file"
-                                    if (bar.castTracksState === "loading")
-                                        return "Reading tracks…"
-                                    if (bar.castActive
-                                            && (bar.castTracksState === "ready"
-                                                || bar.castTracksState === "empty"))
-                                        return "Changes live"
-                                    return ""
-                                }
-                                color: Theme.inkFaint
+                                visible: bar.castError.length > 0
+                                Layout.fillWidth: true
+                                text: bar.castError
+                                color: Theme.danger
                                 font.pixelSize: 10
                                 font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Text {
+                                visible: bar.castWarning.length > 0
+                                Layout.fillWidth: true
+                                text: bar.castWarning
+                                color: Theme.danger
+                                font.pixelSize: 10
+                                font.weight: Font.Medium
+                                wrapMode: Text.WordWrap
+                            }
+
+                            Row {
+                                visible: bar.castWarning.length > 0
+                                         && bar.castLanIp.length > 0
+                                Text {
+                                    text: "Bridge: "
+                                    color: Theme.inkMuted
+                                    font.pixelSize: 10
+                                }
+                                Text {
+                                    text: bar.castLanIp
+                                          + (bar.castPort > 0 ? ":" + bar.castPort : "")
+                                    color: Theme.ink
+                                    font.pixelSize: 10
+                                    font.family: castPopup.monoFont
+                                }
+                            }
+
+                            Rectangle {
+                                visible: bar.castWarning.length > 0
+                                         && bar.castTestUrl.length > 0
+                                Layout.fillWidth: true
+                                implicitHeight: testUrlText.implicitHeight + 12
+                                radius: 4
+                                color: Qt.rgba(0, 0, 0, 0.30)
+
+                                TextEdit {
+                                    id: testUrlText
+                                    x: 6; y: 6
+                                    width: parent.width - 12
+                                    text: bar.castTestUrl
+                                    textFormat: TextEdit.PlainText
+                                    readOnly: true
+                                    selectByMouse: true
+                                    selectionColor: castPopup.tint(Theme.accent, 0.30)
+                                    color: Theme.ink
+                                    font.pixelSize: 9
+                                    font.family: castPopup.monoFont
+                                    wrapMode: TextEdit.WrapAnywhere
+                                }
+                            }
+
+                            Text {
+                                visible: bar.castWarning.length > 0
+                                         && bar.castTestUrl.length > 0
+                                Layout.fillWidth: true
+                                text: "Open this URL from the renderer's network to test firewall access."
+                                color: Theme.inkFaint
+                                font.pixelSize: 9
+                                wrapMode: Text.WordWrap
+                            }
+                        }
+                    }
+
+                    // ---- Devices tab --------------------------------------
+                    ColumnLayout {
+                        visible: !bar.castActive && !bar.castConnecting
+                                 && !bar.castTrackPickerVisible && !bar.castUrlExpanded
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        RowLayout {
+                            visible: bar.castDiscovering
+                                     || (bar.castDevices.length === 0
+                                         && bar.castError.length === 0
+                                         && bar.castWarning.length === 0)
+                            Layout.topMargin: 16
+                            Layout.bottomMargin: 16
+                            Layout.alignment: Qt.AlignHCenter
+                            spacing: 10
+
+                            // Only shown while discovering. Invisible layout
+                            // children take no space, so when the tab falls
+                            // back to "No cast devices found" the text stays
+                            // centred with no phantom gap.
+                            CastRadarPulse {
+                                Layout.alignment: Qt.AlignVCenter
+                                visible: bar.castDiscovering
+                                active: bar.castDiscovering && castPopup.visible
+                            }
+
+                            Text {
+                                Layout.alignment: Qt.AlignVCenter
+                                text: bar.castDiscovering ? "Scanning network…"
+                                                          : "No cast devices found"
+                                color: Theme.inkMuted
+                                font.pixelSize: 11
                             }
                         }
 
-                        // Skeleton (waiting or loading)
-                        Column {
-                            visible: bar.castTracksState === "waiting"
-                                     || bar.castTracksState === "loading"
-                            width: parent.width
-                            spacing: 2
+                        Repeater {
+                            model: bar.castDiscovering ? [] : bar.castDevices
 
-                            CastTrackSkeleton {}
-                            CastTrackSkeleton {}
+                            delegate: Rectangle {
+                                id: castDeviceRow
+                                required property var modelData
+                                readonly property string protocol:
+                                    String(modelData.protocol || "").toLowerCase()
+                                    || bar.castProtocolForLocation(modelData.location)
+                                readonly property bool isChromecast:
+                                    protocol === "chromecast"
+                                readonly property string hostLabel: {
+                                    const loc = String(modelData.location || "")
+                                    const m = loc.match(/\/\/([^\/:]+)/)
+                                    return m && m[1] ? m[1] : ""
+                                }
+
+                                Layout.fillWidth: true
+                                implicitHeight: 44
+                                radius: 10
+                                color: castDeviceMouse.containsMouse
+                                       ? castPopup.veil(0.06) : Theme.surfaceSunken
+                                border.width: 1
+                                border.color: castDeviceMouse.containsMouse
+                                              ? castPopup.tint(Theme.accent, 0.40)
+                                              : castPopup.veil(0.06)
+                                Behavior on color { ColorAnimation { duration: 150 } }
+                                Behavior on border.color { ColorAnimation { duration: 150 } }
+
+                                RowLayout {
+                                    anchors.fill: parent
+                                    anchors.leftMargin: 11
+                                    anchors.rightMargin: 11
+                                    spacing: 8
+
+                                    PlayerIcon {
+                                        Layout.preferredWidth: 16
+                                        Layout.preferredHeight: 16
+                                        Layout.rightMargin: 2
+                                        kind: "cast"
+                                        color: Theme.accent
+                                    }
+
+                                    ColumnLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 0
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: castDeviceRow.modelData.name || "Unnamed device"
+                                            color: Theme.ink
+                                            font.pixelSize: 12
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+                                        Text {
+                                            visible: text.length > 0
+                                            Layout.fillWidth: true
+                                            text: castDeviceRow.hostLabel
+                                            color: Theme.inkFaint
+                                            font.pixelSize: 9
+                                            font.family: castPopup.monoFont
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        Layout.preferredWidth: actionText.implicitWidth + 16
+                                        Layout.preferredHeight: 18
+                                        radius: 6
+                                        color: castDeviceRow.isChromecast
+                                               ? castPopup.tint(Theme.accent, 0.15)
+                                               : castPopup.veil(0.06)
+
+                                        Text {
+                                            id: actionText
+                                            anchors.centerIn: parent
+                                            text: castDeviceRow.isChromecast
+                                                  ? "Setup ›" : "Cast →"
+                                            color: castDeviceRow.isChromecast
+                                                   ? Theme.accent : Theme.inkMuted
+                                            font.pixelSize: 9
+                                            font.weight: Font.Bold
+                                        }
+                                    }
+                                }
+
+                                MouseArea {
+                                    id: castDeviceMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !bar.castBusy
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: bar.chooseCastDevice(
+                                        castDeviceRow.modelData.location,
+                                        castDeviceRow.modelData.name || "",
+                                        castDeviceRow.modelData.protocol || "")
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- Direct URL tab -----------------------------------
+                    Rectangle {
+                        visible: bar.castUrlExpanded
+                                 && !bar.castActive && !bar.castConnecting
+                                 && !bar.castTrackPickerVisible
+                        Layout.fillWidth: true
+                        implicitHeight: urlCol.implicitHeight + 22
+                        radius: 10
+                        color: Theme.surfaceSunken
+                        border.width: 1
+                        border.color: castPopup.veil(0.06)
+
+                        ColumnLayout {
+                            id: urlCol
+                            x: 11; y: 11
+                            width: parent.width - 22
+                            spacing: 8
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "Renderer Address (Chromecast or DLNA XML)"
+                                color: Theme.inkMuted
+                                font.pixelSize: 10
+                                font.weight: Font.DemiBold
+                                wrapMode: Text.WordWrap
+                            }
+
+                            TextField {
+                                id: castManualField
+                                Layout.fillWidth: true
+                                Layout.preferredHeight: 32
+                                leftPadding: 10
+                                rightPadding: 10
+                                topPadding: 0
+                                bottomPadding: 0
+                                verticalAlignment: TextInput.AlignVCenter
+                                color: Theme.ink
+                                placeholderText: "chromecast://192.168.1.20:8009"
+                                placeholderTextColor: Theme.inkFaint
+                                font.pixelSize: 11
+                                font.family: castPopup.monoFont
+                                text: bar.castManualLocation
+                                onTextChanged: bar.castManualLocation = text
+                                onAccepted: bar.startManualCast()
+                                background: Rectangle {
+                                    radius: 8
+                                    color: Theme.surface
+                                    border.width: 1
+                                    border.color: castManualField.activeFocus
+                                                  ? Theme.accent : castPopup.veil(0.10)
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 32
+                                radius: 8
+                                color: castManualMouse.containsMouse
+                                       ? Theme.accentHover : Theme.accent
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Connect & Cast"
+                                    color: "white"
+                                    font.pixelSize: 11
+                                    font.weight: Font.Bold
+                                }
+
+                                MouseArea {
+                                    id: castManualMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    enabled: !bar.castBusy
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: bar.startManualCast()
+                                }
+                            }
+                        }
+                    }
+
+                    // ---- Chromecast: selected device + track accordions ---
+                    ColumnLayout {
+                        visible: bar.castTrackPickerVisible
+                        Layout.fillWidth: true
+                        spacing: 8
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 34
+                            radius: 8
+                            color: castPopup.tint(Theme.accent, 0.10)
+                            border.width: 1
+                            border.color: castPopup.tint(Theme.accent, 0.30)
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 11
+                                anchors.rightMargin: 11
+                                spacing: 8
+
+                                PlayerIcon {
+                                    Layout.preferredWidth: 14
+                                    Layout.preferredHeight: 14
+                                    kind: "cast"
+                                    color: Theme.accent
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: bar.castSelectedName
+                                    color: Theme.ink
+                                    font.pixelSize: 12
+                                    font.weight: Font.Bold
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    text: "Change"
+                                    color: changeMouse.containsMouse
+                                           ? Theme.ink : Theme.inkMuted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+
+                                    MouseArea {
+                                        id: changeMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -6
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: bar.clearCastSelection()
+                                    }
+                                }
+                            }
                         }
 
-                        // Ready/empty + audio tracks present
-                        Column {
-                            visible: (bar.castTracksState === "ready"
-                                      || bar.castTracksState === "empty")
-                                     && bar.castAudioTracks.length > 0
-                            width: parent.width
-                            spacing: 2
+                        // Track read failure, with retry
+                        Rectangle {
+                            visible: bar.castTracksState === "failed"
+                            Layout.fillWidth: true
+                            implicitHeight: trackErrRow.implicitHeight + 18
+                            radius: 10
+                            color: Theme.surfaceSunken
+                            border.width: 1
+                            border.color: castPopup.veil(0.07)
+
+                            RowLayout {
+                                id: trackErrRow
+                                x: 11; y: 9
+                                width: parent.width - 22
+                                spacing: 8
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: "Couldn't read tracks (defaults will be used)."
+                                    color: Theme.inkMuted
+                                    font.pixelSize: 10
+                                    wrapMode: Text.WordWrap
+                                }
+
+                                Text {
+                                    text: "Retry"
+                                    color: retryMouse.containsMouse
+                                           ? Theme.accent : Theme.inkMuted
+                                    font.pixelSize: 10
+                                    font.weight: Font.DemiBold
+
+                                    MouseArea {
+                                        id: retryMouse
+                                        anchors.fill: parent
+                                        anchors.margins: -6
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: bar.loadCastTracks()
+                                    }
+                                }
+                            }
+                        }
+
+                        CastAccordion {
+                            visible: bar.castTracksState !== "failed"
+                            Layout.fillWidth: true
+                            label: "Audio"
+                            value: bar.selectedCastAudioSummary()
+                            expanded: bar.castAudioExpanded
+                            onToggled: {
+                                bar.castAudioExpanded = !bar.castAudioExpanded
+                                if (bar.castAudioExpanded) bar.castSubtitleExpanded = false
+                            }
 
                             Repeater {
-                                model: bar.castAudioTracks
+                                model: (bar.castTracksState === "waiting"
+                                        || bar.castTracksState === "loading") ? 2 : 0
+                                CastTrackSkeleton {}
+                            }
+
+                            Repeater {
+                                model: (bar.castTracksState === "ready"
+                                        || bar.castTracksState === "empty")
+                                       ? bar.castAudioTracks : []
 
                                 delegate: CastTrackRow {
                                     required property var modelData
                                     track: modelData
                                     selected: bar.castAudioId === modelData.id
-                                    onClicked: bar.selectCastAudio(modelData.id)
+                                    onClicked: {
+                                        bar.selectCastAudio(modelData.id)
+                                        bar.castAudioExpanded = false
+                                    }
                                 }
                             }
-                        }
 
-                        // Ready/empty + no audio tracks at all
-                        Text {
-                            visible: (bar.castTracksState === "ready"
-                                      || bar.castTracksState === "empty")
-                                     && bar.castAudioTracks.length === 0
-                            text: "No audio tracks found."
-                            color: Theme.inkMuted
-                            font.pixelSize: 10
-                        }
-                    }
-
-                    // --- Subtitles section (hidden on failure) -----------
-                    Column {
-                        id: castSubtitleSection
-                        visible: bar.castTracksState !== "failed"
-                        width: parent.width
-                        spacing: 4
-
-                        RowLayout {
-                            width: parent.width
-                            spacing: 8
                             Text {
-                                text: "SUBTITLES"
-                                color: Theme.inkFaint
-                                font.pixelSize: 9
-                                font.bold: true
-                                font.letterSpacing: 1.0
-                            }
-                            Item { Layout.fillWidth: true }
-                            Text {
-                                visible: bar.castActive
-                                         && (bar.castTracksState === "ready"
-                                             || bar.castTracksState === "empty")
-                                text: "Changes live"
-                                color: Theme.inkFaint
+                                visible: (bar.castTracksState === "ready"
+                                          || bar.castTracksState === "empty")
+                                         && bar.castAudioTracks.length === 0
+                                width: parent ? parent.width : 0
+                                padding: 8
+                                text: "No audio tracks found."
+                                color: Theme.inkMuted
                                 font.pixelSize: 10
-                                font.weight: Font.Medium
                             }
                         }
 
-                        // Skeleton (waiting or loading)
-                        Column {
-                            visible: bar.castTracksState === "waiting"
-                                     || bar.castTracksState === "loading"
-                            width: parent.width
-                            spacing: 2
+                        CastAccordion {
+                            visible: bar.castTracksState !== "failed"
+                            Layout.fillWidth: true
+                            label: "Subtitles"
+                            value: bar.selectedCastSubtitleSummary()
+                            expanded: bar.castSubtitleExpanded
+                            onToggled: {
+                                bar.castSubtitleExpanded = !bar.castSubtitleExpanded
+                                if (bar.castSubtitleExpanded) bar.castAudioExpanded = false
+                            }
 
-                            CastTrackSkeleton {}
-                            CastTrackSkeleton {}
-                        }
+                            Repeater {
+                                model: (bar.castTracksState === "waiting"
+                                        || bar.castTracksState === "loading") ? 2 : 0
+                                CastTrackSkeleton {}
+                            }
 
-                        // Ready/empty + Off option + tracks
-                        Column {
-                            visible: bar.castTracksState === "ready"
-                                     || bar.castTracksState === "empty"
-                            width: parent.width
-                            spacing: 2
-
-                            Rectangle {
-                                width: parent.width
-                                height: 38
-                                radius: 8
-                                color: bar.castSubtitleId === "off"
-                                       ? Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                                 Theme.accent.b, 0.08)
-                                       : (offMouse.containsMouse
-                                          ? Theme.glassFillHover : "transparent")
-                                border.width: bar.castSubtitleId === "off" ? 1 : 0
-                                border.color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                                      Theme.accent.b, 0.35)
-
-                                Row {
-                                    anchors.left: parent.left
-                                    anchors.leftMargin: 8
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 9
-
-                                    Rectangle {
-                                        width: 14; height: 14; radius: 7
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: bar.castSubtitleId === "off"
-                                               ? Theme.accent : "transparent"
-                                        border.width: 1.5
-                                        border.color: bar.castSubtitleId === "off"
-                                                      ? Theme.accent
-                                                      : Theme.borderSubtle
-
-                                        Rectangle {
-                                            visible: bar.castSubtitleId === "off"
-                                            anchors.centerIn: parent
-                                            width: 5; height: 5; radius: 2.5
-                                            color: Theme.surfaceRaised
-                                        }
-                                    }
-
-                                    Text {
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        text: "Off"
-                                        color: bar.castSubtitleId === "off"
-                                               ? Theme.accent : Theme.ink
-                                        font.pixelSize: 11
-                                        font.weight: Font.Medium
-                                    }
-                                }
-
-                                MouseArea {
-                                    id: offMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: bar.selectCastSubtitle("off")
+                            CastTrackRow {
+                                visible: bar.castTracksState === "ready"
+                                         || bar.castTracksState === "empty"
+                                track: ({ label: "Off" })
+                                selected: bar.castSubtitleId === "off"
+                                minHeight: 36
+                                onClicked: {
+                                    bar.selectCastSubtitle("off")
+                                    bar.castSubtitleExpanded = false
                                 }
                             }
 
                             Repeater {
-                                model: bar.castSubtitleTracks
+                                model: (bar.castTracksState === "ready"
+                                        || bar.castTracksState === "empty")
+                                       ? bar.castSubtitleTracks : []
 
                                 delegate: CastTrackRow {
                                     required property var modelData
                                     track: modelData
                                     selected: bar.castSubtitleId === modelData.id
                                     isSubtitle: true
-                                    onClicked: bar.selectCastSubtitle(modelData.id)
+                                    onClicked: {
+                                        bar.selectCastSubtitle(modelData.id)
+                                        bar.castSubtitleExpanded = false
+                                    }
                                 }
                             }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            implicitHeight: 34
+                            radius: 9
+                            color: castConfirmMouse.containsMouse
+                                   ? Theme.accentHover : Theme.accent
 
                             Text {
-                                visible: bar.castSubtitleTracks.length === 0
-                                text: "No subtitle tracks found."
-                                color: Theme.inkMuted
-                                font.pixelSize: 10
-                                topPadding: 4
+                                anchors.centerIn: parent
+                                text: "Cast Now"
+                                color: "white"
+                                font.pixelSize: 11
+                                font.weight: Font.Bold
+                            }
+
+                            MouseArea {
+                                id: castConfirmMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                enabled: !bar.castBusy
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: bar.startSelectedCast()
                             }
                         }
                     }
                 }
             }
 
-            // ============================================================
-            // FIXED FOOTER — Connect by URL + Help always visible
-            // ============================================================
-            Rectangle {
+            // ---- Footer ---------------------------------------------------
+            ColumnLayout {
+                id: castFooter
                 Layout.fillWidth: true
-                Layout.topMargin: 8
-                height: 1
-                color: Theme.borderSubtle
-            }
-
-            RowLayout {
-                Layout.fillWidth: true
-                Layout.topMargin: 8
-                spacing: 10
-
-                Text {
-                    visible: !bar.castActive && !bar.castConnecting
-                    text: (bar.castUrlExpanded ? "\u25be " : "\u25b8 ")
-                          + "Connect by URL"
-                    color: urlToggleMouse.containsMouse
-                           ? Theme.accent : Theme.inkMuted
-                    font.pixelSize: 10
-                    font.bold: true
-
-                    MouseArea {
-                        id: urlToggleMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: bar.castUrlExpanded = !bar.castUrlExpanded
-                    }
-                }
-
-                Item { Layout.fillWidth: true }
-
-                Text {
-                    text: "Help"
-                    color: footerHelpMouse.containsMouse
-                           ? Theme.accent : Theme.inkMuted
-                    font.pixelSize: 10
-                    font.bold: true
-
-                    MouseArea {
-                        id: footerHelpMouse
-                        anchors.fill: parent
-                        anchors.margins: -4
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: bar.openCastHelp()
-                    }
-                }
-            }
-
-            // Expanded URL row (still in fixed footer)
-            RowLayout {
-                visible: bar.castUrlExpanded
-                         && !bar.castActive && !bar.castConnecting
-                Layout.fillWidth: true
-                Layout.topMargin: 8
-                spacing: 6
-
-                TextField {
-                    id: castManualField
-                    Layout.fillWidth: true
-                    height: 30
-                    color: Theme.ink
-                    placeholderText: "chromecast://192.168.1.20:8009 "
-                                     + "or http://192.168.1.20:49152/description.xml"
-                    placeholderTextColor: Theme.inkFaint
-                    font.pixelSize: 10
-                    text: bar.castManualLocation
-                    onTextChanged: bar.castManualLocation = text
-                    onAccepted: bar.startManualCast()
-                    background: Rectangle {
-                        radius: 6
-                        color: Theme.surface
-                        border.width: 1
-                        border.color: castManualField.activeFocus
-                                      ? Theme.accent : Theme.borderSubtle
-                    }
-                }
+                Layout.topMargin: 10
+                spacing: 8
 
                 Rectangle {
-                    id: castManualButton
-                    Layout.preferredWidth: 64
-                    Layout.preferredHeight: 30
-                    radius: 6
-                    color: castManualMouse.containsMouse
-                           ? Theme.surfaceHover : "transparent"
-                    border.width: 1
-                    border.color: castManualMouse.containsMouse
-                                  ? Theme.accent : Theme.borderSubtle
+                    Layout.fillWidth: true
+                    implicitHeight: 1
+                    color: castPopup.veil(0.06)
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
 
                     Text {
-                        anchors.centerIn: parent
-                        text: "Connect"
-                        color: castManualMouse.containsMouse
-                               ? Theme.accent : Theme.ink
+                        text: "↻ Rescan"
+                        color: rescanMouse.containsMouse ? Theme.accent : Theme.inkMuted
                         font.pixelSize: 10
-                        font.bold: true
+                        font.weight: Font.DemiBold
+
+                        MouseArea {
+                            id: rescanMouse
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (bar.castActive || bar.castConnecting
+                                        || bar.castBusy || bar.castDiscovering) return
+                                bar.castUrlExpanded = false
+                                bar.discoverCasts()
+                            }
+                        }
                     }
 
-                    MouseArea {
-                        id: castManualMouse
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: Qt.PointingHandCursor
-                        onClicked: bar.startManualCast()
+                    Item { Layout.fillWidth: true }
+
+                    Text {
+                        text: "Troubleshoot"
+                        color: footerHelpMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+
+                        MouseArea {
+                            id: footerHelpMouse
+                            anchors.fill: parent
+                            anchors.margins: -4
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (bar.castWarning.length > 0
+                                        && bar.castHelpCommands.length > 0)
+                                    bar.openCastHelpWithNetwork()
+                                else
+                                    bar.openCastHelp()
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // Track row delegate shared by the audio and subtitle lists. Fields the
-    // backend doesn't yet send (codec, channels, source, isDefault, ...) are
-    // optional -- the meta line and badge simply disappear when absent.
+    component CastScrollBar: ScrollBar {
+        id: castBar
+        policy: ScrollBar.AsNeeded
+        padding: 0
+        minimumSize: 0.1
+        contentItem: Rectangle {
+            implicitWidth: 5
+            implicitHeight: 5
+            radius: 2.5
+            visible: castBar.size < 1.0
+            color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b,
+                           castBar.hovered || castBar.pressed ? 0.24 : 0.12)
+        }
+        background: Item {}
+    }
+
+    // Collapsible "AUDIO / SUBTITLES" card. Children go into the scrolling body.
+    component CastAccordion: Rectangle {
+        id: acc
+
+        property string label: ""
+        property string value: ""
+        property bool expanded: false
+        default property alias rows: accRows.data
+        signal toggled()
+
+        implicitHeight: 48 + (expanded ? accBody.height + 1 : 0)
+        radius: 10
+        color: Theme.surfaceSunken
+        border.width: 1
+        border.color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.07)
+        clip: true
+
+        Rectangle {
+            x: 1; y: 1
+            width: parent.width - 2
+            height: 46
+            radius: 9
+            color: accMouse.containsMouse
+                   ? Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.03)
+                   : "transparent"
+
+            Column {
+                anchors.left: parent.left
+                anchors.leftMargin: 10
+                anchors.right: accChevron.left
+                anchors.rightMargin: 8
+                anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                    width: parent.width
+                    text: acc.label
+                    color: Theme.inkFaint
+                    font.pixelSize: 9
+                    font.weight: Font.Bold
+                    font.capitalization: Font.AllUppercase
+                    font.letterSpacing: 0.45
+                }
+                Text {
+                    width: parent.width
+                    text: acc.value
+                    color: Theme.ink
+                    font.pixelSize: 11
+                    font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                }
+            }
+
+            Text {
+                id: accChevron
+                anchors.right: parent.right
+                anchors.rightMargin: 10
+                anchors.verticalCenter: parent.verticalCenter
+                text: acc.expanded ? "▴" : "▾"
+                color: Theme.inkMuted
+                font.pixelSize: 12
+            }
+
+            MouseArea {
+                id: accMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: acc.toggled()
+            }
+        }
+
+        Rectangle {
+            visible: acc.expanded
+            x: 1; y: 47
+            width: parent.width - 2
+            height: 1
+            color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.06)
+        }
+
+        Flickable {
+            id: accBody
+            visible: acc.expanded
+            x: 1; y: 48
+            width: parent.width - 2
+            height: Math.min(144, contentHeight)
+            contentWidth: width
+            contentHeight: accRows.implicitHeight + 10
+            clip: true
+            boundsBehavior: Flickable.StopAtBounds
+            ScrollBar.vertical: CastScrollBar {}
+
+            Column {
+                id: accRows
+                x: 6; y: 4
+                width: accBody.width - 12
+                spacing: 2
+            }
+        }
+    }
+
+    // Track row shared by the audio and subtitle lists. Fields the backend
+    // doesn't send (codec, channels, source, isDefault, ...) are optional.
     component CastTrackRow: Rectangle {
         id: trackRow
 
         property var track: null
         property bool selected: false
         property bool isSubtitle: false
+        property real minHeight: 38
         signal clicked()
 
+        readonly property string metaText: {
+            const t = trackRow.track
+            if (!t) return ""
+            return [t.codec, t.channels, t.format, t.source]
+                .filter(v => !!v).join(" · ")
+        }
+
         width: parent ? parent.width : 0
-        height: 38
+        height: Math.max(minHeight, trackText.implicitHeight + 19)
         radius: 8
         color: selected
-               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
-               : (rowMouse.containsMouse ? Theme.glassFillHover : "transparent")
-        border.width: selected ? 1 : 0
-        border.color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.35)
+               ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.10)
+               : (rowMouse.containsMouse
+                  ? Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.05)
+                  : "transparent")
+        border.width: 1
+        border.color: selected
+                      ? Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.40)
+                      : "transparent"
+        Behavior on color { ColorAnimation { duration: 150 } }
 
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 8
-            anchors.rightMargin: 8
-            spacing: 9
+            anchors.leftMargin: 9
+            anchors.rightMargin: 9
+            spacing: 10
 
-            // Radio indicator
             Rectangle {
                 Layout.preferredWidth: 14
                 Layout.preferredHeight: 14
@@ -1144,20 +1268,22 @@ Item {
                 color: trackRow.selected ? Theme.accent : "transparent"
                 border.width: 1.5
                 border.color: trackRow.selected
-                              ? Theme.accent : Theme.borderSubtle
+                              ? Theme.accent
+                              : Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.20)
 
                 Rectangle {
                     visible: trackRow.selected
                     anchors.centerIn: parent
-                    width: 5; height: 5; radius: 2.5
+                    width: 6; height: 6; radius: 3
                     color: Theme.surfaceRaised
                 }
             }
 
             ColumnLayout {
+                id: trackText
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
-                spacing: 1
+                spacing: 2
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -1165,108 +1291,47 @@ Item {
 
                     Text {
                         Layout.fillWidth: true
-                        text: trackRow.track
-                              ? (trackRow.track.label || "Track") : ""
+                        Layout.maximumWidth: Math.ceil(implicitWidth)
+                        text: trackRow.track ? (trackRow.track.label || "Track") : ""
                         color: trackRow.selected ? Theme.accent : Theme.ink
                         font.pixelSize: 11
                         font.weight: Font.Medium
                         elide: Text.ElideRight
                     }
 
-                    Row {
-                        id: badgeRow
-                        spacing: 4
-                        Layout.alignment: Qt.AlignVCenter
-
-                        // Default badge
-                        Rectangle {
-                            visible: !!(trackRow.track
-                                        && trackRow.track.isDefault === true)
-                            height: 14
-                            radius: 4
-                            color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                           Theme.accent.b, 0.10)
-                            border.width: 1
-                            border.color: Qt.rgba(Theme.accent.r, Theme.accent.g,
-                                                  Theme.accent.b, 0.40)
-                            implicitWidth: defaultText.implicitWidth + 8
-
-                            Text {
-                                id: defaultText
-                                anchors.centerIn: parent
-                                text: "Default"
-                                color: Theme.accent
-                                font.pixelSize: 8
-                                font.bold: true
-                                font.letterSpacing: 0.4
-                            }
-                        }
-
-                        // SDH badge (subtitles only)
-                        Rectangle {
-                            visible: trackRow.isSubtitle
-                                     && !!(trackRow.track
-                                           && trackRow.track.isSDH === true)
-                            height: 14
-                            radius: 4
-                            color: "transparent"
-                            border.width: 1
-                            border.color: Theme.borderSubtle
-                            implicitWidth: sdhText.implicitWidth + 8
-
-                            Text {
-                                id: sdhText
-                                anchors.centerIn: parent
-                                text: "SDH"
-                                color: Theme.inkMuted
-                                font.pixelSize: 8
-                                font.bold: true
-                                font.letterSpacing: 0.4
-                            }
-                        }
-
-                        // Forced badge (subtitles only)
-                        Rectangle {
-                            visible: trackRow.isSubtitle
-                                     && !!(trackRow.track
-                                           && trackRow.track.isForced === true)
-                            height: 14
-                            radius: 4
-                            color: Qt.rgba(0.95, 0.79, 0.30, 0.08)
-                            border.width: 1
-                            border.color: Qt.rgba(0.95, 0.79, 0.30, 0.35)
-                            implicitWidth: forcedText.implicitWidth + 8
-
-                            Text {
-                                id: forcedText
-                                anchors.centerIn: parent
-                                text: "Forced"
-                                color: Theme.healthYellow
-                                font.pixelSize: 8
-                                font.bold: true
-                                font.letterSpacing: 0.4
-                            }
-                        }
+                    CastBadge {
+                        visible: !!(trackRow.track && trackRow.track.isDefault === true)
+                        text: "Default"
+                        ink: Theme.accent
+                        fill: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.15)
+                        line: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.40)
                     }
+                    CastBadge {
+                        visible: trackRow.isSubtitle
+                                 && !!(trackRow.track && trackRow.track.isSDH === true)
+                        text: "SDH"
+                        ink: Theme.inkMuted
+                        fill: "transparent"
+                        line: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.15)
+                    }
+                    CastBadge {
+                        visible: trackRow.isSubtitle
+                                 && !!(trackRow.track && trackRow.track.isForced === true)
+                        text: "Forced"
+                        ink: Theme.healthYellow
+                        fill: Qt.rgba(Theme.healthYellow.r, Theme.healthYellow.g,
+                                      Theme.healthYellow.b, 0.10)
+                        line: Qt.rgba(Theme.healthYellow.r, Theme.healthYellow.g,
+                                      Theme.healthYellow.b, 0.35)
+                    }
+
+                    Item { Layout.fillWidth: true }
                 }
 
-                // Meta line: codec/channels/source for audio, format/source
-                // for subtitles. Hidden if the backend didn't send any of
-                // these fields.
                 Text {
-                    readonly property string metaText: {
-                        const t = trackRow.track
-                        if (!t) return ""
-                        const parts = []
-                        if (t.codec) parts.push(t.codec)
-                        if (t.channels) parts.push(t.channels)
-                        if (t.format) parts.push(t.format)
-                        if (t.source) parts.push(t.source)
-                        return parts.join("  ·  ")
-                    }
-                    visible: metaText.length > 0
+                    visible: trackRow.metaText.length > 0
                     Layout.fillWidth: true
-                    text: metaText
+                    text: trackRow.metaText
                     color: Theme.inkFaint
                     font.pixelSize: 9
                     elide: Text.ElideRight
@@ -1283,61 +1348,186 @@ Item {
         }
     }
 
-    // A pulsing placeholder row that holds the tracks section's layout while
-    // the request is in flight (or before it can even fire). Two of these
-    // stand in for the typical "one to three tracks" case without changing
-    // the popup's height when the real rows arrive.
+    component CastBadge: Rectangle {
+        id: badge
+        property string text: ""
+        property color ink: "white"
+        property color fill: "transparent"
+        property color line: "transparent"
+
+        implicitWidth: badgeLabel.implicitWidth + 14
+        implicitHeight: 14
+        radius: 4
+        color: fill
+        border.width: 1
+        border.color: line
+
+        Text {
+            id: badgeLabel
+            anchors.centerIn: parent
+            text: badge.text
+            color: badge.ink
+            font.pixelSize: 8
+            font.weight: Font.Bold
+            font.capitalization: Font.AllUppercase
+            font.letterSpacing: 0.4
+        }
+    }
+
     component CastTrackSkeleton: Item {
+        id: skel
         width: parent ? parent.width : 0
         height: 36
 
-        Row {
-            anchors.left: parent.left
-            anchors.leftMargin: 8
-            anchors.right: parent.right
-            anchors.rightMargin: 8
+        SequentialAnimation on opacity {
+            loops: Animation.Infinite
+            running: skel.visible
+            NumberAnimation { from: 0.35; to: 0.85; duration: 800; easing.type: Easing.InOutSine }
+            NumberAnimation { from: 0.85; to: 0.35; duration: 800; easing.type: Easing.InOutSine }
+        }
+
+        Rectangle {
+            id: skelDot
+            x: 8
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 9
+            width: 14; height: 14; radius: 7
+            color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.10)
+        }
+
+        Column {
+            anchors.left: skelDot.right
+            anchors.leftMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: 6
 
             Rectangle {
-                width: 14; height: 14; radius: 7
-                anchors.verticalCenter: parent.verticalCenter
-                color: Qt.rgba(1, 1, 1, 0.05)
+                width: 112; height: 8; radius: 4
+                color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.10)
+            }
+            Rectangle {
+                width: 64; height: 6; radius: 3
+                color: Qt.rgba(Theme.ink.r, Theme.ink.g, Theme.ink.b, 0.06)
+            }
+        }
+    }
 
-                SequentialAnimation on opacity {
-                    loops: Animation.Infinite
-                    running: true
-                    NumberAnimation { from: 0.4; to: 0.85; duration: 900 }
-                    NumberAnimation { from: 0.85; to: 0.4; duration: 900 }
+    // Two expanding accent rings + a static core, used in the Devices tab
+    // while `bar.castDiscovering` is true. Mirrors the CSS reference:
+    // each ring scales 0.18 -> 1.0 and fades 0.85 -> 0 over 2s, with the
+    // second ring delayed by 1s (one half-cycle) so the pulses alternate.
+    // The delay is a one-shot Timer, not an in-loop PauseAnimation — an
+    // in-loop pause would make the second ring fire every 3s instead of 2s.
+    component CastRadarPulse: Item {
+        id: radar
+        width: 28
+        height: 28
+        property bool active: false
+
+        // Halo behind the core (approximates the CSS box-shadow glow without
+        // needing QtQuick.Effects).
+        Rectangle {
+            anchors.centerIn: parent
+            width: 14
+            height: 14
+            radius: 7
+            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.22)
+        }
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: 6
+            height: 6
+            radius: 3
+            color: Theme.accent
+        }
+
+        // Ring A — fires immediately when active.
+        Rectangle {
+            id: ringA
+            anchors.centerIn: parent
+            width: 28
+            height: 28
+            radius: width / 2
+            color: "transparent"
+            border.width: 1.5
+            border.color: Theme.accent
+            antialiasing: true
+            opacity: 0
+            scale: 0.18
+            transformOrigin: Item.Center
+
+            SequentialAnimation {
+                id: ringAAnim
+                loops: Animation.Infinite
+                running: radar.active
+                ParallelAnimation {
+                    NumberAnimation {
+                        target: ringA; property: "scale"
+                        from: 0.18; to: 1.0; duration: 2000
+                        easing.type: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                        target: ringA; property: "opacity"
+                        from: 0.85; to: 0; duration: 2000
+                        easing.type: Easing.OutCubic
+                    }
                 }
             }
+        }
 
-            Column {
-                anchors.verticalCenter: parent.verticalCenter
-                spacing: 5
+        // Ring B — starts one second after Ring A, then loops at the same
+        // 2s period so the two pulses stay half a cycle apart.
+        Rectangle {
+            id: ringB
+            anchors.centerIn: parent
+            width: 28
+            height: 28
+            radius: width / 2
+            color: "transparent"
+            border.width: 1.5
+            border.color: Theme.accent
+            antialiasing: true
+            opacity: 0
+            scale: 0.18
+            transformOrigin: Item.Center
 
-                Rectangle {
-                    width: 100; height: 8; radius: 3
-                    color: Qt.rgba(1, 1, 1, 0.05)
-
-                    SequentialAnimation on opacity {
-                        loops: Animation.Infinite
-                        running: true
-                        NumberAnimation { from: 0.4; to: 0.85; duration: 900 }
-                        NumberAnimation { from: 0.85; to: 0.4; duration: 900 }
+            SequentialAnimation {
+                id: ringBAnim
+                loops: Animation.Infinite
+                ParallelAnimation {
+                    NumberAnimation {
+                        target: ringB; property: "scale"
+                        from: 0.18; to: 1.0; duration: 2000
+                        easing.type: Easing.OutCubic
+                    }
+                    NumberAnimation {
+                        target: ringB; property: "opacity"
+                        from: 0.85; to: 0; duration: 2000
+                        easing.type: Easing.OutCubic
                     }
                 }
-                Rectangle {
-                    width: 70; height: 6; radius: 3
-                    color: Qt.rgba(1, 1, 1, 0.04)
+            }
+        }
 
-                    SequentialAnimation on opacity {
-                        loops: Animation.Infinite
-                        running: true
-                        NumberAnimation { from: 0.3; to: 0.7; duration: 900 }
-                        NumberAnimation { from: 0.7; to: 0.3; duration: 900 }
-                    }
-                }
+        Timer {
+            id: ringBDelay
+            interval: 1000
+            repeat: false
+            running: radar.active
+            onTriggered: ringBAnim.start()
+        }
+
+        // Clean up when discovery ends so a later rescan starts from a clean
+        // slate (rings hidden, animations stopped, delay timer re-armed).
+        onActiveChanged: {
+            if (!radar.active) {
+                ringAAnim.stop()
+                ringBAnim.stop()
+                ringBDelay.stop()
+                ringA.opacity = 0
+                ringB.opacity = 0
+                ringA.scale = 0.18
+                ringB.scale = 0.18
             }
         }
     }
@@ -1431,6 +1621,7 @@ Item {
             bar.castBusy = false
             bar.castConnecting = false
             bar.castActive = true
+            bar.clearCastSelection()
             bar.castTracksLoading = false
             bar.castDeviceName = name
             bar.castError = ""
@@ -1448,6 +1639,7 @@ Item {
                 bar.player.command(["stop"])
                 bar.castLocalStopped = true
             }
+            if (castPopup.visible) castPopup.close()
             bar.triggerOSD("cast", "Casting to " + name)
         }
 
@@ -1536,6 +1728,7 @@ Item {
             bar.castBusy = false
             bar.castActive = false
             bar.castConnecting = false
+            bar.clearCastSelection()
             bar.castDeviceName = ""
             bar.castPendingName = ""
             bar.castError = ""
@@ -1557,6 +1750,7 @@ Item {
             bar.castResumeOnStop = false
             bar.castLocalStopped = false
             castErrorClear.stop()
+            if (castPopup.visible) castPopup.close()
 
             if (shouldResume && bar.player !== null && url.length > 0) {
                 // Hand the renderer's clock back to libmpv in one loadfile so
@@ -1722,6 +1916,54 @@ Item {
 
     // --- Cast track helpers -------------------------------------------------
 
+    function castProtocolForLocation(location) {
+        const value = String(location || "").trim().toLowerCase()
+        if (value.indexOf("chromecast://") === 0
+                || value.indexOf("cast://") === 0) {
+            return "chromecast"
+        }
+        return "dlna"
+    }
+
+    // Pick a renderer from the list or the manual location field. DLNA starts
+    // immediately with the renderer's defaults; Chromecast is selected first
+    // so the audio/subtitle picker can appear before the Cast button.
+    function chooseCastDevice(location, name, protocol) {
+        const target = String(location || "").trim()
+        if (target.length === 0) return
+        const resolved = String(protocol || "").toLowerCase()
+                         || bar.castProtocolForLocation(target)
+        if (resolved === "chromecast") {
+            bar.selectCastTarget(target, name, resolved)
+        } else {
+            bar.startCast(target, name, resolved)
+        }
+    }
+
+    function selectCastTarget(location, name, protocol) {
+        bar.castSelectedLocation = location
+        bar.castSelectedName = String(name || "").length > 0
+                ? String(name) : "Chromecast"
+        bar.castSelectedProtocol = protocol || "chromecast"
+        bar.castUrlExpanded = false
+        bar.castError = ""
+        bar.loadCastTracks()
+    }
+
+    function clearCastSelection() {
+        bar.castSelectedLocation = ""
+        bar.castSelectedName = ""
+        bar.castSelectedProtocol = ""
+        bar.castAudioExpanded = false
+        bar.castSubtitleExpanded = false
+    }
+
+    function startSelectedCast() {
+        if (bar.castSelectedLocation.length === 0) return
+        bar.startCast(bar.castSelectedLocation, bar.castSelectedName,
+                      bar.castSelectedProtocol)
+    }
+
     function pickDefaultTrack(tracks) {
         if (!tracks || tracks.length === 0) return null
         for (var i = 0; i < tracks.length; i++) {
@@ -1770,41 +2012,50 @@ Item {
         }
     }
 
-    // User clicked an audio row. Applies the change live if a cast is up.
-    // Backend needs `castSetAudioTrack(trackId)` — an invokable that tells
-    // the renderer to switch. If the method isn't exposed (older backend),
-    // the selection still updates locally so a subsequent startCast sends
-    // the right track.
     function selectCastAudio(id) {
         if (bar.castAudioId === id) return
         bar.castAudioId = id
-        if (bar.castActive && bar.backend !== null
-                && typeof bar.backend.castSetAudioTrack === "function") {
-            bar.backend.castSetAudioTrack(id)
-        }
     }
 
-    // User clicked a subtitle row (or "Off"). Same live-apply rule.
     function selectCastSubtitle(id) {
         if (bar.castSubtitleId === id) return
         bar.castSubtitleId = id
-        if (bar.castActive && bar.backend !== null
-                && typeof bar.backend.castSetSubtitleTrack === "function") {
-            bar.backend.castSetSubtitleTrack(id)
+    }
+
+    function selectedCastAudioSummary() {
+        if (bar.castTracksState === "loading") return "Loading…"
+        if (bar.castTracksState === "waiting") return "Waiting for file…"
+        if (bar.castTracksState === "failed") return "Unavailable"
+        for (var i = 0; i < bar.castAudioTracks.length; i++) {
+            if (bar.castAudioTracks[i].id === bar.castAudioId) {
+                return bar.castAudioTracks[i].label || "Track " + (i + 1)
+            }
         }
+        return bar.castAudioTracks.length > 0 ? "Auto" : "Default"
+    }
+
+    function selectedCastSubtitleSummary() {
+        if (bar.castTracksState === "loading") return "Loading…"
+        if (bar.castTracksState === "waiting") return "Waiting for file…"
+        if (bar.castTracksState === "failed") return "Unavailable"
+        if (bar.castSubtitleId === "off") return "Off"
+        for (var i = 0; i < bar.castSubtitleTracks.length; i++) {
+            if (bar.castSubtitleTracks[i].id === bar.castSubtitleId) {
+                return bar.castSubtitleTracks[i].label || "Track " + (i + 1)
+            }
+        }
+        return "Off"
     }
 
     function openCastMenu() {
         if (bar.torrentId < 0 || bar.backend === null) return
         bar.castError = ""
         bar.castWarning = ""
+        if (!bar.castActive && !bar.castConnecting) bar.clearCastSelection()
         // Position the popup BEFORE opening so it doesn't briefly flash at
         // (0, 0) while the polling timer catches up on the first tick.
         castPopup.refreshBtnPos()
         castPopup.open()
-        // Always try to load tracks — loadCastTracks itself guards on the
-        // file being ready and is idempotent for the same file.
-        bar.loadCastTracks()
         if (!bar.castActive && !bar.castBusy && !bar.castDiscovering) {
             bar.discoverCasts()
         }
@@ -1812,6 +2063,11 @@ Item {
 
     function loadCastTracks() {
         if (bar.backend === null || bar.torrentId < 0 || bar.fileIdx < 0) return
+        if (bar.castSelectedProtocol !== "chromecast"
+                || bar.castSelectedLocation.length === 0
+                || bar.castActive || bar.castConnecting) {
+            return
+        }
         // Skip if we already have tracks for this file and the last request
         // succeeded. This stops the popup from flickering to skeletons on
         // every open/close cycle for the same episode.
@@ -1827,6 +2083,8 @@ Item {
         bar.castTracksError = ""
         bar.castAudioTracks = []
         bar.castSubtitleTracks = []
+        bar.castAudioId = "auto"
+        bar.castSubtitleId = "auto"
         const file = bar.currentFile()
         const filename = file && file.name ? file.name : ""
         bar.backend.getCastTracks(JSON.stringify({
@@ -1838,6 +2096,7 @@ Item {
 
     function discoverCasts() {
         if (bar.backend === null) return
+        bar.clearCastSelection()
         bar.castDiscovering = true
         bar.castBusy = false
         bar.castDevices = []
@@ -1845,8 +2104,12 @@ Item {
         bar.backend.discoverCastDevices()
     }
 
-    function startCast(location, name) {
+    function startCast(location, name, protocol) {
         if (bar.backend === null || location.length === 0) return
+        const targetProtocol = String(protocol || "").toLowerCase()
+                               || bar.castProtocolForLocation(location)
+        const targetIsChromecast = targetProtocol === "chromecast"
+        if (!targetIsChromecast) bar.clearCastSelection()
         bar.castPendingName = (name !== undefined && String(name).length > 0)
                             ? String(name) : ""
         const file = bar.currentFile()
@@ -1885,15 +2148,16 @@ Item {
             durationSecs: duration,
             sizeBytes: size,
             startPositionSecs: startPosition,
-            subtitleTrack: bar.castSubtitleId,
-            audioTrack: bar.castAudioId
+            subtitleTrack: targetIsChromecast ? bar.castSubtitleId : "off",
+            audioTrack: targetIsChromecast ? bar.castAudioId : "auto"
         }))
     }
 
     function startManualCast() {
         const location = bar.castManualLocation.trim()
         if (location.length === 0) return
-        bar.startCast(location)
+        bar.chooseCastDevice(location, "",
+                             bar.castProtocolForLocation(location))
     }
 
     function stopCast(resume) {
@@ -3015,6 +3279,7 @@ Item {
                          : (bar.castActive
                             ? "Casting to " + bar.castDeviceName
                             : "Cast to device")
+                    suppressHover: bar.castMenuOpen
                     opacity: bar.torrentId >= 0 ? 1.0 : 0.45
                     onClicked: bar.openCastMenu()
                 }
@@ -3107,15 +3372,22 @@ Item {
         id: sqBtn
         property string icon: ""
         property string tip: ""
+        // Suppresses hover visuals and the tooltip while a modal popup is up.
+        // The modal overlay swallows pointer moves, which can otherwise leave
+        // MouseArea.containsMouse stuck true (and the tooltip on screen) until
+        // the popup closes.
+        property bool suppressHover: false
         signal clicked()
+
+        readonly property bool hovered: sqMouse.containsMouse && !suppressHover
 
         width: 32
         height: 32
         radius: 10
-        color: sqMouse.containsMouse
+        color: hovered
                ? Theme.glassFillHover : Theme.glassFillSubtle
         border.width: 1
-        border.color: sqMouse.containsMouse ? Theme.accent : Theme.glassBorder
+        border.color: hovered ? Theme.accent : Theme.glassBorder
 
         Behavior on color { ColorAnimation { duration: 120 } }
         Behavior on border.color { ColorAnimation { duration: 120 } }
@@ -3123,7 +3395,7 @@ Item {
         PlayerIcon {
             anchors.centerIn: parent
             kind: sqBtn.icon
-            color: sqMouse.containsMouse ? Theme.accent : Theme.ink
+            color: sqBtn.hovered ? Theme.accent : Theme.ink
             width: 14
             height: 14
         }
@@ -3131,12 +3403,15 @@ Item {
         MouseArea {
             id: sqMouse
             anchors.fill: parent
-            hoverEnabled: true
+            // Disabling hover tracking while suppressed forces containsMouse
+            // to false; re-enabling on close lets Qt re-evaluate it from the
+            // live pointer position instead of reviving a stale "hovered".
+            hoverEnabled: !sqBtn.suppressHover
             cursorShape: Qt.PointingHandCursor
             onClicked: sqBtn.clicked()
         }
 
-        ToolTip.visible: sqMouse.containsMouse && tip.length > 0
+        ToolTip.visible: sqBtn.hovered && tip.length > 0
         ToolTip.text: tip
         ToolTip.delay: 500
     }
