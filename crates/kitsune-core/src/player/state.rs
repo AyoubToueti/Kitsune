@@ -14,10 +14,16 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, RwLock};
 
+use crate::cast::CastProtocol;
 use crate::settings::SettingsStore;
 use crate::torrent::{
-    api_for, local_lan_interface, stream_url_for, BridgeStats, EngineConfig, HttpBridge,
-    RamBufferConfig, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+    api_for, chromecast_embedded_subtitle_url_for, chromecast_mode_with_audio,
+    chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
+    collect_subtitle_tracks, default_audio_track, extract_subtitle, keyframe_start_before,
+    local_lan_interface, probe_url, resolve_audio_selection, resolve_subtitle_selection,
+    stream_url_for, AudioSelection, BridgeStats, ChromecastMode, EngineConfig, HttpBridge,
+    MediaTracks, RamBufferConfig, SubtitleCacheKey, SubtitleSelection, SubtitleSource,
+    SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -165,6 +171,14 @@ pub struct CastStream {
     pub interface: Option<String>,
     pub port: u16,
     pub stats: Arc<BridgeStats>,
+    pub protocol: CastProtocol,
+    pub subtitle_url: Option<String>,
+    pub subtitle_name: Option<String>,
+    pub subtitle_language: Option<String>,
+    pub direct_play: bool,
+    pub duration_secs: Option<u64>,
+    /// Where casting should start after any remux keyframe alignment.
+    pub start_position_secs: u64,
 }
 
 impl CastStream {
@@ -178,7 +192,7 @@ impl CastStream {
 struct Session {
     engine: TorrentEngine,
     bridge: HttpBridge,
-    /// LAN/DLNA bridge, started on demand when the reader casts.
+    /// LAN cast bridge, started on demand when the reader casts.
     ///
     /// Kept separate from the loopback bridge: the local player needs a
     /// loopback-only socket, while a renderer on the LAN needs `0.0.0.0`.
@@ -1245,7 +1259,7 @@ impl PlayerState {
     }
 
     /// A LAN-reachable stream plus its address, port and request counter,
-    /// starting the DLNA bridge on first use.
+    /// starting the cast bridge on first use.
     ///
     /// The filename is optional only because most callers do not have one;
     /// when supplied it is appended to the URL so renderers see the correct
@@ -1257,6 +1271,112 @@ impl PlayerState {
         torrent_id: usize,
         file_idx: usize,
         filename: Option<&str>,
+    ) -> Result<CastStream> {
+        self.cast_stream_for(CastProtocol::Dlna, torrent_id, file_idx, filename)
+            .await
+    }
+
+    pub async fn cast_stream_for(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<CastStream> {
+        self.cast_stream_with_subtitle(
+            protocol,
+            torrent_id,
+            file_idx,
+            filename,
+            SubtitleSelection::Off,
+        )
+        .await
+    }
+
+    pub async fn cast_media_tracks(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<MediaTracks> {
+        let session = self.session().await?;
+        let source = stream_url_for(
+            "127.0.0.1",
+            session.bridge.port(),
+            torrent_id,
+            file_idx,
+            filename,
+        );
+        let probe = probe_url(&source)
+            .await
+            .context("failed to probe media for casting")?;
+        let files = session.engine.torrent_files(torrent_id);
+        Ok(MediaTracks {
+            audio: collect_audio_tracks(&probe),
+            subtitles: collect_subtitle_tracks(
+                &probe,
+                &files,
+                file_idx,
+                filename.unwrap_or_default(),
+            ),
+        })
+    }
+
+    pub async fn cast_subtitle_tracks(
+        &self,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+    ) -> Result<Vec<SubtitleTrack>> {
+        Ok(self
+            .cast_media_tracks(torrent_id, file_idx, filename)
+            .await?
+            .subtitles)
+    }
+
+    pub async fn cast_stream_with_subtitle(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+    ) -> Result<CastStream> {
+        self.cast_stream_with_tracks(
+            protocol,
+            torrent_id,
+            file_idx,
+            filename,
+            subtitle,
+            AudioSelection::Auto,
+        )
+        .await
+    }
+
+    pub async fn cast_stream_with_tracks(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+        audio: AudioSelection,
+    ) -> Result<CastStream> {
+        self.cast_stream_with_tracks_at(
+            protocol, torrent_id, file_idx, filename, subtitle, audio, 0,
+        )
+        .await
+    }
+
+    pub async fn cast_stream_with_tracks_at(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+        audio: AudioSelection,
+        start_position_secs: u64,
     ) -> Result<CastStream> {
         let (interface, lan_ip) =
             local_lan_interface().context("failed to determine the LAN address for casting")?;
@@ -1272,26 +1392,205 @@ impl PlayerState {
             .get_or_try_init(|| async {
                 HttpBridge::start_lan_range(api_for(session.engine.session()), start_port, count)
                     .await
-                    .context("failed to start the DLNA stream bridge")
+                    .context("failed to start the cast stream bridge")
             })
             .await?;
 
+        let host = lan_ip.to_string();
+        let mut subtitle_url = None;
+        let mut subtitle_name = None;
+        let mut subtitle_language = None;
+        let mut direct_play = true;
+        let mut duration_secs = None;
+        let mut resolved_start = start_position_secs;
+
+        let url = match protocol {
+            CastProtocol::Dlna => {
+                stream_url_for(&host, bridge.port(), torrent_id, file_idx, filename)
+            }
+            CastProtocol::Chromecast => {
+                let source =
+                    stream_url_for("127.0.0.1", bridge.port(), torrent_id, file_idx, filename);
+                let probe = probe_url(&source)
+                    .await
+                    .context("failed to probe media for Chromecast")?;
+                let audio_tracks = collect_audio_tracks(&probe);
+                let selected_audio = resolve_audio_selection(audio, &audio_tracks)?;
+                let audio_needs_remux = selected_audio
+                    .as_ref()
+                    .zip(default_audio_track(&audio_tracks))
+                    .is_some_and(|(selected, default)| {
+                        selected.stream_index != default.stream_index
+                    });
+                let mode = chromecast_mode_with_audio(
+                    &probe,
+                    filename.unwrap_or_default(),
+                    selected_audio.as_ref(),
+                )
+                .context("media is not Chromecast-compatible")?;
+                let mode = if audio_needs_remux {
+                    ChromecastMode::Remux
+                } else {
+                    mode
+                };
+                direct_play = mode == ChromecastMode::Direct;
+                duration_secs = probe.duration_secs;
+                let mut remux_start = 0;
+                if !direct_play && start_position_secs > 0 {
+                    match keyframe_start_before(&source, start_position_secs).await {
+                        Ok(Some(start)) => {
+                            remux_start = start;
+                            resolved_start = start;
+                            tracing::info!(
+                                requested = start_position_secs,
+                                start,
+                                "chromecast remux start aligned to keyframe"
+                            );
+                        }
+                        Ok(None) => {
+                            resolved_start = 0;
+                            tracing::warn!(
+                                requested = start_position_secs,
+                                "chromecast remux has no keyframe at requested start; starting from zero"
+                            );
+                        }
+                        Err(err) => {
+                            resolved_start = 0;
+                            tracing::warn!(
+                                requested = start_position_secs,
+                                "chromecast remux keyframe lookup failed; starting from zero: {err:#}"
+                            );
+                        }
+                    }
+                }
+                let subtitle_start = if direct_play { 0 } else { remux_start };
+                let files = session.engine.torrent_files(torrent_id);
+                let tracks =
+                    collect_subtitle_tracks(&probe, &files, file_idx, filename.unwrap_or_default());
+                let external_count = tracks
+                    .iter()
+                    .filter(|track| track.source == SubtitleSource::External)
+                    .count();
+                let selected = resolve_subtitle_selection(subtitle, &tracks)?;
+                if let Some(track) = selected {
+                    let subtitle_url_value = match track.source {
+                        SubtitleSource::Embedded => {
+                            let stream_index = track
+                                .stream_index
+                                .context("selected embedded subtitle has no stream index")?;
+                            tracing::info!(
+                                subtitle = %track.label,
+                                stream_index,
+                                "chromecast embedded subtitle will be converted on demand"
+                            );
+                            chromecast_embedded_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                torrent_id,
+                                file_idx,
+                                subtitle_start,
+                                stream_index,
+                            )
+                        }
+                        SubtitleSource::External => {
+                            let subtitle_file_idx = track
+                                .file_idx
+                                .context("selected external subtitle has no file index")?;
+                            let cache_key = SubtitleCacheKey::External {
+                                torrent_id,
+                                video_file_id: file_idx,
+                                subtitle_file_idx,
+                                start_secs: subtitle_start,
+                            };
+                            let subtitle_source = stream_url_for(
+                                "127.0.0.1",
+                                bridge.port(),
+                                torrent_id,
+                                subtitle_file_idx,
+                                None,
+                            );
+                            tracing::info!(
+                                subtitle = %track.label,
+                                "chromecast external subtitle pre-extraction started"
+                            );
+                            let bytes = extract_subtitle(&subtitle_source, 0, subtitle_start)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to extract subtitle {} for Chromecast",
+                                        track.label
+                                    )
+                                })?;
+                            tracing::info!(
+                                subtitle = %track.label,
+                                bytes = bytes.len(),
+                                "chromecast external subtitle pre-extraction finished"
+                            );
+                            bridge.subtitle_cache().insert(cache_key, bytes);
+                            chromecast_subtitle_url_for(
+                                &host,
+                                bridge.port(),
+                                torrent_id,
+                                file_idx,
+                                subtitle_start,
+                                subtitle_file_idx,
+                            )
+                        }
+                    };
+                    subtitle_url = Some(subtitle_url_value);
+                    subtitle_name = Some(track.label);
+                    subtitle_language = track.language;
+                }
+                tracing::info!(
+                    embedded_subtitles = probe.subtitle_streams.len(),
+                    external_subtitles = external_count,
+                    subtitle_offered = subtitle_url.is_some(),
+                    subtitle = subtitle_name.as_deref().unwrap_or("-"),
+                    "chromecast subtitle selection"
+                );
+                let audio_stream_index = if direct_play {
+                    None
+                } else {
+                    selected_audio.as_ref().map(|track| track.stream_index)
+                };
+                tracing::info!(
+                    audio_streams = audio_tracks.len(),
+                    audio = selected_audio
+                        .as_ref()
+                        .map(|track| track.label.as_str())
+                        .unwrap_or("-"),
+                    audio_stream_index = ?audio_stream_index,
+                    ?mode,
+                    "chromecast audio selection"
+                );
+                chromecast_stream_url_for_audio(
+                    &host,
+                    bridge.port(),
+                    torrent_id,
+                    file_idx,
+                    subtitle_start,
+                    audio_stream_index,
+                )
+            }
+        };
+
         Ok(CastStream {
-            url: stream_url_for(
-                &lan_ip.to_string(),
-                bridge.port(),
-                torrent_id,
-                file_idx,
-                filename,
-            ),
+            url,
             lan_ip,
             interface,
             port: bridge.port(),
             stats: bridge.stats(),
+            protocol,
+            subtitle_url,
+            subtitle_name,
+            subtitle_language,
+            direct_play,
+            duration_secs,
+            start_position_secs: resolved_start,
         })
     }
 
-    /// The LAN-reachable URL for one file, starting the DLNA bridge on first
+    /// The LAN-reachable URL for one file, starting the cast bridge on first
     /// use. Kept as the simple URL-only API for callers that do not need
     /// reachability diagnostics.
     pub async fn cast_stream_url(
@@ -1987,8 +2286,6 @@ mod tests {
         );
     }
 
-    /// A hold alone must not report a removal as due: nothing asked for one.
-    #[test]
     /// Without a settings store the built-in defaults decide, and those say
     /// RAM: a play must not be quietly downgraded to disk.
     #[test]
@@ -2070,6 +2367,8 @@ mod tests {
         );
     }
 
+    /// A hold alone must not report a removal as due: nothing asked for one.
+    #[test]
     fn release_without_a_request_does_not_remove() {
         let mut holds = Holds::default();
         holds.hold(5);

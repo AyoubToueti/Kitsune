@@ -8,10 +8,14 @@ use futures_util::StreamExt;
 use rupnp::ssdp::{SearchTarget, URN};
 use rupnp::{Device, Service};
 
+use crate::torrent::with_start_param;
+
+mod chromecast;
 pub mod didl;
 pub mod firewall;
 pub mod time;
 
+use chromecast::{ChromecastMedia, ChromecastState, SharedChromecast};
 pub use didl::{build_didl_metadata, build_set_av_transport_uri_args, xml_escape, MediaDetails};
 pub use firewall::{
     cast_help_info, firewall_help, firewall_help_for, firewall_help_range, firewall_help_range_for,
@@ -25,22 +29,71 @@ const MEDIA_RENDERER: URN = URN::device("schemas-upnp-org", "MediaRenderer", 1);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(4);
 const SEEK_READY_TIMEOUT: Duration = Duration::from_secs(4);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CastProtocol {
+    #[default]
+    Dlna,
+    Chromecast,
+}
+
+impl CastProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dlna => "dlna",
+            Self::Chromecast => "chromecast",
+        }
+    }
+}
+
+impl std::fmt::Display for CastProtocol {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CastProtocol {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "dlna" | "upnp" => Ok(Self::Dlna),
+            "chromecast" | "cast" => Ok(Self::Chromecast),
+            _ => bail!("unknown cast protocol {value:?}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CastDevice {
     pub friendly_name: String,
     pub udn: String,
     pub location: String,
     pub device_type: String,
-    device: Device,
-    service: Service,
+    pub protocol: CastProtocol,
+    device: Option<Device>,
+    service: Option<Service>,
     rendering_control: Option<Service>,
+    chromecast_host: Option<String>,
+    chromecast_port: Option<u16>,
 }
 
 impl CastDevice {
+    pub fn chromecast_addr(&self) -> Option<(String, u16)> {
+        self.chromecast_host.clone().zip(self.chromecast_port)
+    }
+
     async fn action(&self, action: &str, payload: &str) -> Result<HashMap<String, String>> {
+        let device = self
+            .device
+            .as_ref()
+            .context("this cast device is not a DLNA renderer")?;
+        let service = self
+            .service
+            .as_ref()
+            .context("this DLNA renderer exposes no AVTransport service")?;
         let response = tokio::time::timeout(
             ACTION_TIMEOUT,
-            self.service.action(self.device.url(), action, payload),
+            service.action(device.url(), action, payload),
         )
         .await
         .with_context(|| {
@@ -58,12 +111,16 @@ impl CastDevice {
         action: &str,
         payload: &str,
     ) -> Result<HashMap<String, String>> {
+        let device = self
+            .device
+            .as_ref()
+            .context("this cast device is not a DLNA renderer")?;
         let service = self.rendering_control.as_ref().with_context(|| {
             format!("{} exposes no RenderingControl service", self.friendly_name)
         })?;
         let response = tokio::time::timeout(
             ACTION_TIMEOUT,
-            service.action(self.device.url(), action, payload),
+            service.action(device.url(), action, payload),
         )
         .await
         .with_context(|| {
@@ -82,7 +139,7 @@ impl CastDevice {
     }
 
     pub fn supports_volume(&self) -> bool {
-        self.rendering_control.is_some()
+        self.protocol == CastProtocol::Chromecast || self.rendering_control.is_some()
     }
 }
 
@@ -102,12 +159,29 @@ pub struct TransportInfo {
 }
 
 #[derive(Debug)]
+enum CastTransport {
+    Dlna,
+    Chromecast(SharedChromecast),
+}
+
+#[derive(Debug)]
 pub struct CastSession {
     device: CastDevice,
+    transport: CastTransport,
     paused: AtomicBool,
     last_position_secs: AtomicU64,
     last_duration_secs: AtomicU64,
     io: Arc<tokio::sync::Mutex<()>>,
+    start_warning: std::sync::Mutex<Option<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CastLoadOptions {
+    pub start_position_secs: u64,
+    pub subtitle_url: Option<String>,
+    pub subtitle_name: Option<String>,
+    pub subtitle_language: Option<String>,
+    pub remux: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -138,6 +212,19 @@ impl CastSession {
         self.last_duration_secs.load(Ordering::Relaxed)
     }
 
+    pub fn take_start_warning(&self) -> Option<String> {
+        self.start_warning
+            .lock()
+            .ok()
+            .and_then(|mut warning| warning.take())
+    }
+
+    fn set_start_warning(&self, message: String) {
+        if let Ok(mut warning) = self.start_warning.lock() {
+            *warning = Some(message);
+        }
+    }
+
     fn remember_position(&self, position_secs: u64) {
         self.last_position_secs
             .store(position_secs, Ordering::Relaxed);
@@ -159,15 +246,25 @@ impl CastSession {
     }
 
     async fn play_locked(&self) -> Result<()> {
-        self.av_action_locked("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
-            .await?;
+        match &self.transport {
+            CastTransport::Dlna => {
+                self.av_action_locked("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
+                    .await?;
+            }
+            CastTransport::Chromecast(state) => state.play().await?,
+        }
         self.paused.store(false, Ordering::Relaxed);
         Ok(())
     }
 
     async fn pause_locked(&self) -> Result<()> {
-        self.av_action_locked("Pause", "<InstanceID>0</InstanceID>")
-            .await?;
+        match &self.transport {
+            CastTransport::Dlna => {
+                self.av_action_locked("Pause", "<InstanceID>0</InstanceID>")
+                    .await?;
+            }
+            CastTransport::Chromecast(state) => state.pause().await?,
+        }
         self.paused.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -224,8 +321,13 @@ impl CastSession {
     }
 
     async fn stop_locked(&self) -> Result<()> {
-        self.av_action_locked("Stop", "<InstanceID>0</InstanceID>")
-            .await?;
+        match &self.transport {
+            CastTransport::Dlna => {
+                self.av_action_locked("Stop", "<InstanceID>0</InstanceID>")
+                    .await?;
+            }
+            CastTransport::Chromecast(state) => state.stop().await?,
+        }
         self.paused.store(false, Ordering::Relaxed);
         Ok(())
     }
@@ -236,12 +338,21 @@ impl CastSession {
     }
 
     async fn seek_locked(&self, position_secs: u64) -> Result<()> {
-        let target = format_hms(position_secs);
-        self.av_action_locked(
-            "Seek",
-            &format!("<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>"),
-        )
-        .await?;
+        match &self.transport {
+            CastTransport::Dlna => {
+                let target = format_hms(position_secs);
+                self.av_action_locked(
+                    "Seek",
+                    &format!(
+                        "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>{target}</Target>"
+                    ),
+                )
+                .await?;
+            }
+            CastTransport::Chromecast(state) => {
+                state.seek(position_secs).await?;
+            }
+        }
         self.remember_position(position_secs);
         Ok(())
     }
@@ -254,6 +365,10 @@ impl CastSession {
     /// `Seek` arrives while paused. Resume, seek, and pause again in that
     /// case so a paused seek keeps both the position and the paused state.
     pub async fn seek_when_ready(&self, position_secs: u64) -> Result<()> {
+        if matches!(self.transport, CastTransport::Chromecast(_)) {
+            return self.seek(position_secs).await;
+        }
+
         let deadline = tokio::time::Instant::now() + SEEK_READY_TIMEOUT;
         let mut last_error = None;
 
@@ -334,6 +449,21 @@ impl CastSession {
     }
 
     async fn get_transport_info_locked(&self) -> Result<TransportInfo> {
+        if let CastTransport::Chromecast(state) = &self.transport {
+            let entry = state.status().await?;
+            return Ok(TransportInfo {
+                state: entry
+                    .as_ref()
+                    .map(|entry| chromecast::player_state_label(entry.player_state).to_string())
+                    .unwrap_or_default(),
+                status: "OK".to_string(),
+                speed: entry
+                    .as_ref()
+                    .map(|entry| entry.playback_rate.to_string())
+                    .unwrap_or_default(),
+            });
+        }
+
         let response = self
             .av_action_locked("GetTransportInfo", "<InstanceID>0</InstanceID>")
             .await?;
@@ -357,6 +487,40 @@ impl CastSession {
     }
 
     async fn get_position_info_locked(&self) -> Result<PositionInfo> {
+        if let CastTransport::Chromecast(state) = &self.transport {
+            let entry = state.status().await?;
+            let offset = state.position_offset_secs();
+            let position_secs = entry
+                .as_ref()
+                .and_then(|entry| entry.current_time)
+                .map(|seconds| seconds.max(0.0).round() as u64 + offset);
+            let duration_secs = entry
+                .as_ref()
+                .and_then(|entry| entry.media.as_ref())
+                .and_then(|media| media.duration)
+                .map(|seconds| seconds.max(0.0).round() as u64)
+                .filter(|seconds| *seconds > 0)
+                .or_else(|| {
+                    (self.last_known_duration_secs() > 0).then(|| self.last_known_duration_secs())
+                });
+
+            if let Some(position_secs) = position_secs {
+                if position_secs > 0 || self.last_known_position_secs() == 0 {
+                    self.remember_position(position_secs);
+                }
+            }
+            if let Some(duration_secs) = duration_secs {
+                self.remember_duration(duration_secs);
+            }
+
+            return Ok(PositionInfo {
+                track: "1".to_string(),
+                duration_secs,
+                position_secs,
+                rel_time: format_hms(position_secs.unwrap_or_default()),
+            });
+        }
+
         let response = self
             .av_action_locked("GetPositionInfo", "<InstanceID>0</InstanceID>")
             .await?;
@@ -446,6 +610,12 @@ impl CastSession {
             return Ok(None);
         }
         let _guard = self.io.lock().await;
+        if let CastTransport::Chromecast(state) = &self.transport {
+            let volume = state.get_volume().await?;
+            return Ok(volume
+                .and_then(|volume| volume.level)
+                .map(|level| (level * 100.0).round().clamp(0.0, 100.0) as u8));
+        }
         let response = self
             .device
             .rendering_action(
@@ -464,6 +634,10 @@ impl CastSession {
         }
         let volume = volume.min(100);
         let _guard = self.io.lock().await;
+        if let CastTransport::Chromecast(state) = &self.transport {
+            state.set_volume(f32::from(volume) / 100.0).await?;
+            return Ok(());
+        }
         self.device
             .rendering_action(
                 "SetVolume",
@@ -480,6 +654,10 @@ impl CastSession {
             return Ok(None);
         }
         let _guard = self.io.lock().await;
+        if let CastTransport::Chromecast(state) = &self.transport {
+            let volume = state.get_volume().await?;
+            return Ok(volume.and_then(|volume| volume.muted));
+        }
         let response = self
             .device
             .rendering_action(
@@ -496,8 +674,12 @@ impl CastSession {
         if !self.supports_volume() {
             return Ok(());
         }
-        let desired = u8::from(muted);
         let _guard = self.io.lock().await;
+        if let CastTransport::Chromecast(state) = &self.transport {
+            state.set_muted(muted).await?;
+            return Ok(());
+        }
+        let desired = u8::from(muted);
         self.device
             .rendering_action(
                 "SetMute",
@@ -539,17 +721,25 @@ impl CastManager {
         discover_devices(timeout).await
     }
 
+    pub async fn discover_dlna_devices(&self, timeout: Duration) -> Result<Vec<CastDevice>> {
+        discover_dlna_devices(timeout).await
+    }
+
+    pub async fn discover_chromecast_devices(&self, timeout: Duration) -> Result<Vec<CastDevice>> {
+        discover_chromecast_devices(timeout).await
+    }
+
     pub async fn device_from_location(&self, location: &str) -> Result<CastDevice> {
         device_from_location(location).await
     }
 
-    pub fn connect(&self, device: &CastDevice) -> CastSession {
-        CastSession {
-            device: device.clone(),
-            paused: AtomicBool::new(false),
-            last_position_secs: AtomicU64::new(0),
-            last_duration_secs: AtomicU64::new(0),
-            io: Arc::new(tokio::sync::Mutex::new(())),
+    pub async fn connect(&self, device: &CastDevice) -> Result<CastSession> {
+        match device.protocol {
+            CastProtocol::Dlna => Ok(dlna_session(device.clone())),
+            CastProtocol::Chromecast => {
+                let state = Arc::new(ChromecastState::launch(device).await?);
+                Ok(chromecast_session(device.clone(), state))
+            }
         }
     }
 
@@ -561,16 +751,156 @@ impl CastManager {
         mime_type: &str,
         details: &MediaDetails,
     ) -> Result<CastSession> {
-        let args = build_set_av_transport_uri_args(stream_url, title, mime_type, details);
-        device.action("SetAVTransportURI", &args).await?;
+        self.cast_url_with_options(
+            device,
+            stream_url,
+            title,
+            mime_type,
+            details,
+            CastLoadOptions::default(),
+        )
+        .await
+    }
 
-        let session = self.connect(device);
-        session.play().await?;
-        Ok(session)
+    fn chromecast_load_plan(stream_url: &str, start: u64, remux: bool) -> (String, f64, u64) {
+        if remux && start > 0 {
+            // A remuxed save is a chunked stream the receiver cannot seek.
+            // Start the remux source at the requested timestamp and keep the
+            // receiver on a zero-based timeline; status adds the offset back.
+            tracing::info!(start, "chromecast: remuxed stream starting at offset");
+            (with_start_param(stream_url, start), 0.0, start)
+        } else {
+            (stream_url.to_string(), start as f64, 0)
+        }
+    }
+
+    pub async fn cast_url_with_options(
+        &self,
+        device: &CastDevice,
+        stream_url: &str,
+        title: &str,
+        mime_type: &str,
+        details: &MediaDetails,
+        options: CastLoadOptions,
+    ) -> Result<CastSession> {
+        match device.protocol {
+            CastProtocol::Dlna => {
+                let args = build_set_av_transport_uri_args(stream_url, title, mime_type, details);
+                device.action("SetAVTransportURI", &args).await?;
+                let session = dlna_session(device.clone());
+                session.play().await?;
+                if options.start_position_secs > 0 {
+                    if let Err(err) = session.seek_when_ready(options.start_position_secs).await {
+                        tracing::warn!(
+                            start = options.start_position_secs,
+                            "cast started but could not seek to start position: {err:#}"
+                        );
+                        session.set_start_warning(format!(
+                            "The TV rejected the start position: {err}"
+                        ));
+                    }
+                }
+                Ok(session)
+            }
+            CastProtocol::Chromecast => {
+                let state = Arc::new(ChromecastState::launch(device).await?);
+                let CastLoadOptions {
+                    start_position_secs: start,
+                    subtitle_url,
+                    subtitle_name,
+                    subtitle_language,
+                    remux,
+                } = options;
+                let (stream_url, current_time, offset) =
+                    Self::chromecast_load_plan(stream_url, start, remux);
+                let subtitle_url = subtitle_url.map(|url| {
+                    if remux && start > 0 {
+                        with_start_param(&url, start)
+                    } else {
+                        url
+                    }
+                });
+                let tracks = subtitle_url
+                    .map(|url| {
+                        vec![chromecast::track(
+                            1,
+                            url,
+                            subtitle_name.as_deref().unwrap_or("Subtitles"),
+                            subtitle_language.as_deref().unwrap_or("und"),
+                        )]
+                    })
+                    .unwrap_or_default();
+                let active_track_ids = if tracks.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![1]
+                };
+                let media = ChromecastMedia {
+                    content_id: stream_url.clone(),
+                    title: title.to_string(),
+                    content_type: "video/mp4".to_string(),
+                    duration_secs: details.duration_secs.map(|seconds| seconds as f32),
+                    tracks,
+                    active_track_ids,
+                    remux,
+                };
+                state.load(media, current_time, true).await?;
+                state.set_position_offset_secs(offset);
+                Ok(chromecast_session(device.clone(), state))
+            }
+        }
+    }
+}
+
+fn dlna_session(device: CastDevice) -> CastSession {
+    CastSession {
+        device,
+        transport: CastTransport::Dlna,
+        paused: AtomicBool::new(false),
+        last_position_secs: AtomicU64::new(0),
+        last_duration_secs: AtomicU64::new(0),
+        io: Arc::new(tokio::sync::Mutex::new(())),
+        start_warning: std::sync::Mutex::new(None),
+    }
+}
+
+fn chromecast_session(device: CastDevice, state: SharedChromecast) -> CastSession {
+    CastSession {
+        device,
+        transport: CastTransport::Chromecast(state),
+        paused: AtomicBool::new(false),
+        last_position_secs: AtomicU64::new(0),
+        last_duration_secs: AtomicU64::new(0),
+        io: Arc::new(tokio::sync::Mutex::new(())),
+        start_warning: std::sync::Mutex::new(None),
     }
 }
 
 pub async fn discover_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
+    let (dlna, chromecast) = tokio::join!(
+        discover_dlna_devices(timeout),
+        discover_chromecast_devices(timeout)
+    );
+    let mut devices = Vec::new();
+    let mut errors = Vec::new();
+
+    match dlna {
+        Ok(found) => devices.extend(found),
+        Err(err) => errors.push(format!("DLNA discovery failed: {err:#}")),
+    }
+    match chromecast {
+        Ok(found) => devices.extend(found),
+        Err(err) => errors.push(format!("Chromecast discovery failed: {err:#}")),
+    }
+
+    if devices.is_empty() && !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
+
+    Ok(devices)
+}
+
+pub async fn discover_dlna_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
     let mut devices = discover_target(&SearchTarget::URN(AV_TRANSPORT.clone()), timeout).await?;
 
     if devices.is_empty() {
@@ -580,7 +910,114 @@ pub async fn discover_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
     Ok(devices)
 }
 
+pub async fn discover_chromecast_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
+    tokio::task::spawn_blocking(move || discover_chromecast_blocking(timeout))
+        .await
+        .context("Chromecast discovery task failed")?
+}
+
+fn discover_chromecast_blocking(timeout: Duration) -> Result<Vec<CastDevice>> {
+    let daemon = mdns_sd::ServiceDaemon::new().context("failed to start mDNS discovery")?;
+    let predicate = mdns_sd::IfPredicate::new(|interface| {
+        let name = interface.name.as_str();
+        name == "lo"
+            || name.starts_with("docker")
+            || name.starts_with("br-")
+            || name.starts_with("veth")
+            || name.starts_with("virbr")
+    });
+    if let Err(err) = daemon.disable_interface(mdns_sd::IfKind::Predicate(predicate)) {
+        tracing::debug!("could not filter mDNS interfaces: {err}");
+    }
+
+    let receiver = daemon
+        .browse("_googlecast._tcp.local.")
+        .context("failed to browse for Chromecast devices")?;
+    let deadline = std::time::Instant::now() + timeout;
+    let mut seen = HashSet::new();
+    let mut devices = Vec::new();
+
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let Ok(event) = receiver.recv_timeout(remaining) else {
+            break;
+        };
+        let mdns_sd::ServiceEvent::ServiceResolved(service) = event else {
+            continue;
+        };
+        if !service.is_valid() {
+            continue;
+        }
+
+        let addresses = service.get_addresses_v4();
+        let Some(ip) = addresses
+            .iter()
+            .copied()
+            .find(|ip| crate::torrent::lan::is_usable_lan_ipv4(*ip))
+        else {
+            tracing::debug!(
+                "chromecast discovery: ignored {:?} because it has no usable LAN IPv4 ({addresses:?})",
+                service.get_fullname()
+            );
+            continue;
+        };
+        let port = service.get_port();
+        let udn = service
+            .get_property_val_str("id")
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| service.get_fullname().to_string());
+        if !seen.insert(udn.clone()) {
+            continue;
+        }
+        let friendly_name = service
+            .get_property_val_str("fn")
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| udn.clone());
+
+        tracing::info!(
+            "chromecast discovery: resolved {:?} at {ip}:{port} id={udn}",
+            friendly_name
+        );
+        devices.push(CastDevice {
+            friendly_name,
+            udn,
+            location: format!("chromecast://{ip}:{port}"),
+            device_type: "Google Cast".to_string(),
+            protocol: CastProtocol::Chromecast,
+            device: None,
+            service: None,
+            rendering_control: None,
+            chromecast_host: Some(ip.to_string()),
+            chromecast_port: Some(port),
+        });
+    }
+
+    let _ = daemon.shutdown();
+    tracing::info!("chromecast discovery: found {} device(s)", devices.len());
+    Ok(devices)
+}
+
 pub async fn device_from_location(location: &str) -> Result<CastDevice> {
+    if let Some((host, port)) = parse_chromecast_location(location) {
+        return Ok(CastDevice {
+            friendly_name: format!("Chromecast at {host}:{port}"),
+            udn: format!("chromecast:{host}:{port}"),
+            location: format!("chromecast://{host}:{port}"),
+            device_type: "Google Cast".to_string(),
+            protocol: CastProtocol::Chromecast,
+            device: None,
+            service: None,
+            rendering_control: None,
+            chromecast_host: Some(host),
+            chromecast_port: Some(port),
+        });
+    }
+
     let uri = location
         .parse::<rupnp::http::Uri>()
         .with_context(|| format!("invalid renderer location {location:?}"))?;
@@ -590,6 +1027,22 @@ pub async fn device_from_location(location: &str) -> Result<CastDevice> {
 
     cast_device_from_device(device)
         .with_context(|| format!("{location} exposes no AVTransport service"))
+}
+
+fn parse_chromecast_location(location: &str) -> Option<(String, u16)> {
+    let rest = location
+        .strip_prefix("chromecast://")
+        .or_else(|| location.strip_prefix("cast://"))?;
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (host, port.parse().ok()?),
+        None => (rest, 8009),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), port))
 }
 
 fn cast_device_from_device(device: Device) -> Option<CastDevice> {
@@ -613,9 +1066,12 @@ fn cast_device_from_device(device: Device) -> Option<CastDevice> {
         udn,
         location: device.url().to_string(),
         device_type: device.device_type().to_string(),
-        device,
-        service,
+        protocol: CastProtocol::Dlna,
+        device: Some(device),
+        service: Some(service),
         rendering_control,
+        chromecast_host: None,
+        chromecast_port: None,
     })
 }
 
@@ -657,7 +1113,10 @@ async fn discover_target(
 
 #[cfg(test)]
 mod tests {
-    use super::{handback_position, parse_upnp_bool};
+    use super::{
+        handback_position, parse_chromecast_location, parse_upnp_bool, CastManager, CastProtocol,
+    };
+    use std::str::FromStr;
 
     #[test]
     fn upnp_bool_accepts_common_spellings() {
@@ -678,5 +1137,66 @@ mod tests {
         assert_eq!(handback_position(None, 120), 120);
         assert_eq!(handback_position(Some(0), 0), 0);
         assert_eq!(handback_position(None, 0), 0);
+    }
+    #[test]
+    fn chromecast_locations_accept_scheme_host_and_port() {
+        assert_eq!(
+            parse_chromecast_location("chromecast://192.168.1.20:8009"),
+            Some(("192.168.1.20".to_string(), 8009))
+        );
+        assert_eq!(
+            parse_chromecast_location("cast://tv.local"),
+            Some(("tv.local".to_string(), 8009))
+        );
+        assert_eq!(
+            parse_chromecast_location("chromecast://[fe80::1]:8009/"),
+            Some(("fe80::1".to_string(), 8009))
+        );
+        assert_eq!(
+            parse_chromecast_location("http://192.168.1.20:49152/"),
+            None
+        );
+        assert_eq!(parse_chromecast_location("chromecast://"), None);
+    }
+
+    #[test]
+    fn remuxed_chromecast_loads_from_offset() {
+        let (url, current_time, offset) =
+            CastManager::chromecast_load_plan("http://tv/stream.mp4?audio=3", 90, true);
+        assert_eq!(url, "http://tv/stream.mp4?audio=3&start=90");
+        assert_eq!(current_time, 0.0);
+        assert_eq!(offset, 90);
+    }
+
+    #[test]
+    fn remuxed_chromecast_without_offset_loads_from_zero() {
+        let (url, current_time, offset) =
+            CastManager::chromecast_load_plan("http://tv/stream.mp4", 0, true);
+        assert_eq!(url, "http://tv/stream.mp4");
+        assert_eq!(current_time, 0.0);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn direct_chromecast_loads_use_the_receiver_seek() {
+        let (url, current_time, offset) =
+            CastManager::chromecast_load_plan("http://tv/stream.mp4", 90, false);
+        assert_eq!(url, "http://tv/stream.mp4");
+        assert_eq!(current_time, 90.0);
+        assert_eq!(offset, 0);
+    }
+
+    #[test]
+    fn cast_protocol_round_trips_through_strings() {
+        assert_eq!(CastProtocol::from_str("dlna").unwrap(), CastProtocol::Dlna);
+        assert_eq!(
+            CastProtocol::from_str("Chromecast").unwrap(),
+            CastProtocol::Chromecast
+        );
+        assert_eq!(
+            CastProtocol::from_str("cast").unwrap(),
+            CastProtocol::Chromecast
+        );
+        assert!(CastProtocol::from_str("airplay").is_err());
     }
 }

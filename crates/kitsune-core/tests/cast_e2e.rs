@@ -19,7 +19,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use kitsune_core::cast::{CastManager, CastSession, MediaDetails};
+use kitsune_core::cast::{CastLoadOptions, CastManager, CastSession, MediaDetails};
 use kitsune_core::torrent::{
     api_for, local_lan_interface, stream_url_for, EngineConfig, HttpBridge, TorrentEngine,
 };
@@ -304,15 +304,23 @@ async fn a_real_renderer_plays_a_torrent_stream_and_accepts_controls() -> Result
         bitrate_bps: None,
     };
     let session = manager
-        .cast_url(
+        .cast_url_with_options(
             &device,
             &stream_url,
             "Kitsune cast e2e",
             "video/mp4",
             &details,
+            CastLoadOptions {
+                start_position_secs: 6,
+                ..CastLoadOptions::default()
+            },
         )
         .await
         .context("SetAVTransportURI/Play failed")?;
+    ensure!(
+        session.take_start_warning().is_none(),
+        "renderer rejected the initial start position"
+    );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     while bridge.stats().stream_requests() == 0 {
@@ -333,7 +341,7 @@ async fn a_real_renderer_plays_a_torrent_stream_and_accepts_controls() -> Result
         state.contains("PLAYING"),
         "renderer did not start playing: {state}"
     );
-    wait_for_position(&session, 1, Duration::from_secs(10)).await?;
+    wait_for_position(&session, 5, Duration::from_secs(8)).await?;
 
     session.pause().await?;
     wait_for_transport(&session, &["PAUSED_PLAYBACK"], Duration::from_secs(10)).await?;

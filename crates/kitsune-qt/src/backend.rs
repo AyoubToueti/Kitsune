@@ -262,7 +262,7 @@ pub mod qobject {
         #[cxx_name = "releaseTorrent"]
         fn release_torrent(self: Pin<&mut Self>, torrent_id: i64);
 
-        /// Search the LAN for DLNA media renderers.
+        /// Search the LAN for DLNA renderers and Chromecast devices.
         ///
         /// Emits `castDevicesReady` with a JSON array of
         /// `{ name, udn, deviceType, location }`, or `castDiscoveryFailed`.
@@ -279,14 +279,25 @@ pub mod qobject {
         #[cxx_name = "getCastHelp"]
         fn get_cast_help(self: Pin<&mut Self>);
 
-        /// Cast one file of a torrent to a renderer at `location`.
+        /// List audio and subtitle tracks available for a torrent file.
+        ///
+        /// `request_json` carries `{ torrentId, fileIdx, filename }`. Emits
+        /// `castTracksReady` with a JSON `{ audio, subtitles }` object, or
+        /// `castTracksFailed`.
+        #[qinvokable]
+        #[cxx_name = "getCastTracks"]
+        fn get_cast_tracks(self: Pin<&mut Self>, request_json: QString);
+
+        /// Cast one file of a torrent to a device at `location`.
         ///
         /// `request_json` carries `{ location, torrentId, fileIdx, title,
-        /// filename, durationSecs, sizeBytes, startPositionSecs }`. The
-        /// duration and size populate the DIDL metadata that some renderers
-        /// (BubbleUPnP) use instead of probing the stream. `startPositionSecs`
-        /// is applied with a Seek after Play so the TV continues where the
-        /// local player stopped.
+        /// filename, durationSecs, sizeBytes, startPositionSecs,
+        /// subtitleTrack, audioTrack }`. The track ids come from
+        /// `castTracksReady`; absent means auto. The duration and size
+        /// populate the DIDL metadata that some renderers (BubbleUPnP) use
+        /// instead of probing the stream. `startPositionSecs` is applied with
+        /// a Seek after Play so the TV continues where the local player
+        /// stopped.
         #[qinvokable]
         #[cxx_name = "startCast"]
         fn start_cast(self: Pin<&mut Self>, request_json: QString);
@@ -1050,6 +1061,16 @@ pub mod qobject {
         #[cxx_name = "castHelpReady"]
         fn cast_help_ready(self: Pin<&mut Self>, json: QString);
 
+        /// Audio and subtitle tracks for the selected file, as JSON.
+        #[qsignal]
+        #[cxx_name = "castTracksReady"]
+        fn cast_tracks_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Audio/subtitle track discovery failed.
+        #[qsignal]
+        #[cxx_name = "castTracksFailed"]
+        fn cast_tracks_failed(self: Pin<&mut Self>, message: QString);
+
         /// Casting started. `name` is the renderer's friendly name.
         #[qsignal]
         #[cxx_name = "castStarted"]
@@ -1229,7 +1250,7 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
-use kitsune_core::cast::{CastManager, CastSession, MediaDetails};
+use kitsune_core::cast::{CastLoadOptions, CastManager, CastSession, MediaDetails};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -1248,7 +1269,7 @@ use kitsune_core::providers::{
     AniListProvider, AnimeProvider, CachedProvider, FailoverProvider, KitsuProvider,
 };
 use kitsune_core::settings::{MetadataSource, Settings, SettingsStore};
-use kitsune_core::torrent::mime_type_for_filename;
+use kitsune_core::torrent::{mime_type_for_filename, AudioSelection, SubtitleSelection};
 use kitsune_core::types::{
     BrowseQuery, EpisodeInfo, ListFilter, ListStatus, ProviderId, RecommendationRating, Release,
     ReleasePreference, Title,
@@ -1275,6 +1296,7 @@ struct ActiveCast {
     location: String,
     name: String,
     session: Arc<CastSession>,
+    stopping: bool,
 }
 
 fn active_cast_session(
@@ -1304,6 +1326,7 @@ struct CastDeviceJson {
     udn: String,
     device_type: String,
     location: String,
+    protocol: String,
 }
 
 /// A cast request from QML.
@@ -1323,6 +1346,20 @@ struct CastRequest {
     size_bytes: i64,
     #[serde(default)]
     start_position_secs: i64,
+    #[serde(default)]
+    subtitle_track: Option<String>,
+    #[serde(default)]
+    audio_track: Option<String>,
+}
+
+/// An audio/subtitle track listing request from QML.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CastTracksRequest {
+    torrent_id: i64,
+    file_idx: i64,
+    #[serde(default)]
+    filename: String,
 }
 
 /// The Rust half of `Backend`.
@@ -3179,6 +3216,7 @@ impl qobject::Backend {
                             udn: device.udn,
                             device_type: device.device_type,
                             location: device.location,
+                            protocol: device.protocol.as_str().to_string(),
                         })
                         .collect();
                     let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
@@ -3220,6 +3258,54 @@ impl qobject::Backend {
         });
     }
 
+    fn get_cast_tracks(self: Pin<&mut Self>, request_json: QString) {
+        let request: CastTracksRequest = match serde_json::from_str(&request_json.to_string()) {
+            Ok(request) => request,
+            Err(err) => {
+                self.cast_tracks_failed(QString::from(&format!(
+                    "Invalid cast track request: {err}"
+                )));
+                return;
+            }
+        };
+        if request.torrent_id < 0 || request.file_idx < 0 {
+            self.cast_tracks_failed(QString::from(
+                "Cast tracks need a torrent that is already playing",
+            ));
+            return;
+        }
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let player = Arc::clone(&self.rust().player);
+        runtime.spawn(async move {
+            let filename = request.filename;
+            let filename_arg = if filename.trim().is_empty() {
+                None
+            } else {
+                Some(filename.as_str())
+            };
+            match player
+                .cast_media_tracks(
+                    request.torrent_id as usize,
+                    request.file_idx as usize,
+                    filename_arg,
+                )
+                .await
+            {
+                Ok(tracks) => {
+                    let json = serde_json::to_string(&tracks).unwrap_or_else(|_| "{}".to_string());
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_tracks_ready(QString::from(&json)));
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    let _ = qt_thread
+                        .queue(move |qobject| qobject.cast_tracks_failed(QString::from(&message)));
+                }
+            }
+        });
+    }
+
     fn start_cast(self: Pin<&mut Self>, request_json: QString) {
         let request: CastRequest = match serde_json::from_str(&request_json.to_string()) {
             Ok(request) => request,
@@ -3238,13 +3324,15 @@ impl qobject::Backend {
             duration_secs,
             size_bytes,
             start_position_secs,
+            subtitle_track,
+            audio_track,
         } = request;
         let mut title = title;
         let mut filename = filename;
 
         if location.trim().is_empty() || torrent_id < 0 || file_idx < 0 {
             self.cast_failed(QString::from(
-                "Casting needs a renderer and a torrent that is already playing",
+                "Casting needs a device and a torrent that is already playing",
             ));
             return;
         }
@@ -3255,6 +3343,26 @@ impl qobject::Backend {
         if filename.trim().is_empty() {
             filename = title.clone();
         }
+        let subtitle_selection = match subtitle_track {
+            None => SubtitleSelection::Auto,
+            Some(value) => match SubtitleSelection::parse(&value) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.cast_failed(QString::from(&format!("Invalid subtitle choice: {err:#}")));
+                    return;
+                }
+            },
+        };
+        let audio_selection = match audio_track {
+            None => AudioSelection::Auto,
+            Some(value) => match AudioSelection::parse(&value) {
+                Ok(selection) => selection,
+                Err(err) => {
+                    self.cast_failed(QString::from(&format!("Invalid audio choice: {err:#}")));
+                    return;
+                }
+            },
+        };
 
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
@@ -3274,50 +3382,78 @@ impl qobject::Backend {
                 ),
                 String,
             > = async {
-                let stream = player
-                    .cast_stream(
-                        torrent_id as usize,
-                        file_idx as usize,
-                        Some(filename.as_str()),
-                    )
-                    .await
-                    .map_err(|err| err.to_string())?;
-                // Record the counter before the renderer is told the URL. The
-                // bridge is reused for the whole session, so stale requests
-                // from a previous cast must not count as reachability.
-                let requests_before_cast = stream.stats.stream_requests();
-
+                tracing::info!("cast: resolving device {location}");
                 let manager = CastManager::new();
                 let device = manager
                     .device_from_location(&location)
                     .await
                     .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    "cast: preparing {} stream for {} (torrent {torrent_id}, file {file_idx})",
+                    device.protocol.as_str(),
+                    device.friendly_name
+                );
+                let stream = player
+                    .cast_stream_with_tracks_at(
+                        device.protocol,
+                        torrent_id as usize,
+                        file_idx as usize,
+                        Some(filename.as_str()),
+                        subtitle_selection,
+                        audio_selection,
+                        start_position_secs.max(0) as u64,
+                    )
+                    .await
+                    .map_err(|err| err.to_string())?;
+                tracing::info!(
+                    "cast: stream ready url={} remux={} start={} subtitle={} subtitle_name={:?} duration={:?}",
+                    stream.url,
+                    !stream.direct_play,
+                    stream.start_position_secs,
+                    stream.subtitle_url.is_some(),
+                    stream.subtitle_name,
+                    stream.duration_secs
+                );
+                // Record the counter before the renderer is told the URL. The
+                // bridge is reused for the whole session, so stale requests
+                // from a previous cast must not count as reachability.
+                let requests_before_cast = stream.stats.stream_requests();
 
                 let details = MediaDetails {
-                    duration_secs: (duration_secs > 0).then_some(duration_secs as u64),
+                    duration_secs: (duration_secs > 0)
+                        .then_some(duration_secs as u64)
+                        .or(stream.duration_secs),
                     size_bytes: (size_bytes > 0).then_some(size_bytes as u64),
                     bitrate_bps: None,
                 };
+                tracing::info!(
+                    "cast: connecting to {} [{}] at {}",
+                    device.friendly_name,
+                    device.protocol.as_str(),
+                    device.location
+                );
                 let session = manager
-                    .cast_url(
+                    .cast_url_with_options(
                         &device,
                         &stream.url,
                         &title,
                         mime_type_for_filename(&filename),
                         &details,
+                        CastLoadOptions {
+                            start_position_secs: stream.start_position_secs,
+                            subtitle_url: stream.subtitle_url.clone(),
+                            subtitle_name: stream.subtitle_name.clone(),
+                            subtitle_language: stream.subtitle_language.clone(),
+                            remux: !stream.direct_play,
+                        },
                     )
                     .await
                     .map_err(|err| err.to_string())?;
-
-                let mut start_warning = None;
-                if start_position_secs > 0 {
-                    if let Err(err) = session.seek_when_ready(start_position_secs as u64).await {
-                        tracing::warn!(
-                            "cast started but could not seek to {start_position_secs}s: {err:#}"
-                        );
-                        start_warning = Some(format!("The TV rejected the start position: {err}"));
-                    }
-                }
+                tracing::info!(
+                    "cast: {} accepted the media load",
+                    session.device().friendly_name
+                );
+                let start_warning = session.take_start_warning();
 
                 let name = session.device().friendly_name.clone();
                 Ok((name, stream, session, requests_before_cast, start_warning))
@@ -3334,6 +3470,7 @@ impl qobject::Backend {
                             location,
                             name: name.clone(),
                             session: Arc::clone(&session),
+                            stopping: false,
                         });
                     }
 
@@ -3371,11 +3508,15 @@ impl qobject::Backend {
                                 break;
                             }
                             if stats.stream_requests() > requests_before_cast {
+                                tracing::info!("cast: renderer requested the stream");
                                 let _ = monitor_thread.queue(|qobject| qobject.cast_reachable());
                                 break;
                             }
                             if !warned && tokio::time::Instant::now() >= deadline {
                                 warned = true;
+                                tracing::warn!(
+                                    "cast: renderer has not requested the stream after 25s"
+                                );
                                 let help = network_json.clone();
                                 let _ = monitor_thread.queue(move |qobject| {
                                     qobject.cast_unreachable(QString::from(&help))
@@ -3407,13 +3548,21 @@ impl qobject::Backend {
 
     fn stop_cast(self: Pin<&mut Self>) {
         let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let (active, repeated) = match self.rust().active_cast.lock() {
+            Ok(mut slot) => match slot.as_mut() {
+                Some(cast) if cast.stopping => (None, true),
+                Some(cast) => {
+                    cast.stopping = true;
+                    (Some((*cast).clone()), false)
+                }
+                None => (None, false),
+            },
+            Err(_) => (None, false),
+        };
+        if repeated {
+            return;
+        }
         let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        let active = self
-            .rust()
-            .active_cast
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone());
 
         let Some(active) = active else {
             self.cast_stopped(-1.0);
@@ -3437,21 +3586,36 @@ impl qobject::Backend {
                 Ok(position_secs) => {
                     let position = position_secs as f64;
                     let still_current = cast_epoch.load(Ordering::SeqCst) == token;
-                    if still_current {
-                        if let Ok(mut slot) = active_cast.lock() {
+                    let cleared = active_cast
+                        .lock()
+                        .ok()
+                        .map(|mut slot| {
                             let matches = slot
                                 .as_ref()
-                                .map(|cast| cast.location == location)
+                                .map(|cast| {
+                                    cast.location == location
+                                        && Arc::ptr_eq(&cast.session, &session)
+                                })
                                 .unwrap_or(false);
                             if matches {
                                 *slot = None;
                             }
-                        }
+                            matches
+                        })
+                        .unwrap_or(false);
+                    if still_current && cleared {
                         tracing::info!("cast stopped on {name} at {position}s");
                         let _ = qt_thread.queue(move |qobject| qobject.cast_stopped(position));
                     }
                 }
                 Err(err) => {
+                    if let Ok(mut slot) = active_cast.lock() {
+                        if let Some(cast) = slot.as_mut() {
+                            if cast.location == location && Arc::ptr_eq(&cast.session, &session) {
+                                cast.stopping = false;
+                            }
+                        }
+                    }
                     if cast_epoch.load(Ordering::SeqCst) == token {
                         let message = err.to_string();
                         tracing::warn!("cast stop failed: {message}");
