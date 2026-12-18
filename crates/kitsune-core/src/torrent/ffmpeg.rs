@@ -438,6 +438,8 @@ pub fn remux_args_for_audio(
     let mut args = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into()];
     args.push("error".into());
     if start_secs > 0 {
+        args.push("-seek_timestamp".into());
+        args.push("1".into());
         args.push("-ss".into());
         args.push(start_secs.to_string());
     }
@@ -472,6 +474,8 @@ pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: u64) -> 
     let mut args = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into()];
     args.push("error".into());
     if start_secs > 0 {
+        args.push("-seek_timestamp".into());
+        args.push("1".into());
         args.push("-ss".into());
         args.push(start_secs.to_string());
     }
@@ -1050,7 +1054,7 @@ mod tests {
     fn remux_args_seek_before_input_and_copy_video() {
         let args = remux_args("http://127.0.0.1:1/a", 42);
         let joined = args.join(" ");
-        assert!(joined.contains("-ss 42 -i http://127.0.0.1:1/a"));
+        assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a"));
         assert!(joined.contains("-c:v copy"));
         assert!(joined.contains("-c:a aac"));
         assert!(joined.contains("-f mp4 pipe:1"));
@@ -1060,7 +1064,7 @@ mod tests {
     fn subtitle_args_map_the_requested_stream() {
         let args = subtitle_args("http://127.0.0.1:1/a", 3, 42);
         let joined = args.join(" ");
-        assert!(joined.contains("-ss 42 -i http://127.0.0.1:1/a"));
+        assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a"));
         assert!(joined.contains("-map 0:3"));
         assert!(joined.contains("-f webvtt pipe:1"));
     }
