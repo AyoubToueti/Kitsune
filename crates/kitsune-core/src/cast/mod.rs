@@ -8,6 +8,8 @@ use futures_util::StreamExt;
 use rupnp::ssdp::{SearchTarget, URN};
 use rupnp::{Device, Service};
 
+use crate::torrent::with_start_param;
+
 mod chromecast;
 pub mod didl;
 pub mod firewall;
@@ -170,6 +172,7 @@ pub struct CastSession {
     last_position_secs: AtomicU64,
     last_duration_secs: AtomicU64,
     io: Arc<tokio::sync::Mutex<()>>,
+    start_warning: std::sync::Mutex<Option<String>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -207,6 +210,19 @@ impl CastSession {
 
     pub fn last_known_duration_secs(&self) -> u64 {
         self.last_duration_secs.load(Ordering::Relaxed)
+    }
+
+    pub fn take_start_warning(&self) -> Option<String> {
+        self.start_warning
+            .lock()
+            .ok()
+            .and_then(|mut warning| warning.take())
+    }
+
+    fn set_start_warning(&self, message: String) {
+        if let Ok(mut warning) = self.start_warning.lock() {
+            *warning = Some(message);
+        }
     }
 
     fn remember_position(&self, position_secs: u64) {
@@ -748,14 +764,11 @@ impl CastManager {
 
     fn chromecast_load_plan(stream_url: &str, start: u64, remux: bool) -> (String, f64, u64) {
         if remux && start > 0 {
-            // The receiver buffers a remuxed live stream forever when the
-            // remux starts at a non-zero offset. Chromecast cannot seek a
-            // chunked fragmented-MP4 response, so start at zero instead.
-            tracing::info!(
-                start,
-                "chromecast: remuxed streams cannot resume; starting from 0"
-            );
-            (stream_url.to_string(), 0.0, 0)
+            // A remuxed save is a chunked stream the receiver cannot seek.
+            // Start the remux source at the requested timestamp and keep the
+            // receiver on a zero-based timeline; status adds the offset back.
+            tracing::info!(start, "chromecast: remuxed stream starting at offset");
+            (with_start_param(stream_url, start), 0.0, start)
         } else {
             (stream_url.to_string(), start as f64, 0)
         }
@@ -776,23 +789,44 @@ impl CastManager {
                 device.action("SetAVTransportURI", &args).await?;
                 let session = dlna_session(device.clone());
                 session.play().await?;
+                if options.start_position_secs > 0 {
+                    if let Err(err) = session.seek_when_ready(options.start_position_secs).await {
+                        tracing::warn!(
+                            start = options.start_position_secs,
+                            "cast started but could not seek to start position: {err:#}"
+                        );
+                        session.set_start_warning(format!(
+                            "The TV rejected the start position: {err}"
+                        ));
+                    }
+                }
                 Ok(session)
             }
             CastProtocol::Chromecast => {
                 let state = Arc::new(ChromecastState::launch(device).await?);
-                let (stream_url, current_time, offset) = Self::chromecast_load_plan(
-                    stream_url,
-                    options.start_position_secs,
-                    options.remux,
-                );
-                let tracks = options
-                    .subtitle_url
+                let CastLoadOptions {
+                    start_position_secs: start,
+                    subtitle_url,
+                    subtitle_name,
+                    subtitle_language,
+                    remux,
+                } = options;
+                let (stream_url, current_time, offset) =
+                    Self::chromecast_load_plan(stream_url, start, remux);
+                let subtitle_url = subtitle_url.map(|url| {
+                    if remux && start > 0 {
+                        with_start_param(&url, start)
+                    } else {
+                        url
+                    }
+                });
+                let tracks = subtitle_url
                     .map(|url| {
                         vec![chromecast::track(
                             1,
                             url,
-                            options.subtitle_name.as_deref().unwrap_or("Subtitles"),
-                            options.subtitle_language.as_deref().unwrap_or("und"),
+                            subtitle_name.as_deref().unwrap_or("Subtitles"),
+                            subtitle_language.as_deref().unwrap_or("und"),
                         )]
                     })
                     .unwrap_or_default();
@@ -808,7 +842,7 @@ impl CastManager {
                     duration_secs: details.duration_secs.map(|seconds| seconds as f32),
                     tracks,
                     active_track_ids,
-                    remux: options.remux,
+                    remux,
                 };
                 state.load(media, current_time, true).await?;
                 state.set_position_offset_secs(offset);
@@ -826,6 +860,7 @@ fn dlna_session(device: CastDevice) -> CastSession {
         last_position_secs: AtomicU64::new(0),
         last_duration_secs: AtomicU64::new(0),
         io: Arc::new(tokio::sync::Mutex::new(())),
+        start_warning: std::sync::Mutex::new(None),
     }
 }
 
@@ -837,6 +872,7 @@ fn chromecast_session(device: CastDevice, state: SharedChromecast) -> CastSessio
         last_position_secs: AtomicU64::new(0),
         last_duration_secs: AtomicU64::new(0),
         io: Arc::new(tokio::sync::Mutex::new(())),
+        start_warning: std::sync::Mutex::new(None),
     }
 }
 
@@ -1124,9 +1160,18 @@ mod tests {
     }
 
     #[test]
-    fn remuxed_chromecast_loads_from_zero() {
+    fn remuxed_chromecast_loads_from_offset() {
         let (url, current_time, offset) =
-            CastManager::chromecast_load_plan("http://tv/stream.mp4", 90, true);
+            CastManager::chromecast_load_plan("http://tv/stream.mp4?audio=3", 90, true);
+        assert_eq!(url, "http://tv/stream.mp4?audio=3&start=90");
+        assert_eq!(current_time, 0.0);
+        assert_eq!(offset, 90);
+    }
+
+    #[test]
+    fn remuxed_chromecast_without_offset_loads_from_zero() {
+        let (url, current_time, offset) =
+            CastManager::chromecast_load_plan("http://tv/stream.mp4", 0, true);
         assert_eq!(url, "http://tv/stream.mp4");
         assert_eq!(current_time, 0.0);
         assert_eq!(offset, 0);

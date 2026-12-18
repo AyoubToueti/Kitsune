@@ -19,11 +19,11 @@ use crate::settings::SettingsStore;
 use crate::torrent::{
     api_for, chromecast_embedded_subtitle_url_for, chromecast_mode_with_audio,
     chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
-    collect_subtitle_tracks, default_audio_track, extract_subtitle, local_lan_interface, probe_url,
-    resolve_audio_selection, resolve_subtitle_selection, stream_url_for, AudioSelection,
-    BridgeStats, ChromecastMode, EngineConfig, HttpBridge, MediaTracks, RamBufferConfig,
-    SubtitleCacheKey, SubtitleSelection, SubtitleSource, SubtitleTrack, TorrentEngine,
-    TorrentProgress, CAST_PORT_RANGE,
+    collect_subtitle_tracks, default_audio_track, extract_subtitle, keyframe_start_before,
+    local_lan_interface, probe_url, resolve_audio_selection, resolve_subtitle_selection,
+    stream_url_for, AudioSelection, BridgeStats, ChromecastMode, EngineConfig, HttpBridge,
+    MediaTracks, RamBufferConfig, SubtitleCacheKey, SubtitleSelection, SubtitleSource,
+    SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -177,6 +177,8 @@ pub struct CastStream {
     pub subtitle_language: Option<String>,
     pub direct_play: bool,
     pub duration_secs: Option<u64>,
+    /// Where casting should start after any remux keyframe alignment.
+    pub start_position_secs: u64,
 }
 
 impl CastStream {
@@ -1360,6 +1362,22 @@ impl PlayerState {
         subtitle: SubtitleSelection,
         audio: AudioSelection,
     ) -> Result<CastStream> {
+        self.cast_stream_with_tracks_at(
+            protocol, torrent_id, file_idx, filename, subtitle, audio, 0,
+        )
+        .await
+    }
+
+    pub async fn cast_stream_with_tracks_at(
+        &self,
+        protocol: CastProtocol,
+        torrent_id: usize,
+        file_idx: usize,
+        filename: Option<&str>,
+        subtitle: SubtitleSelection,
+        audio: AudioSelection,
+        start_position_secs: u64,
+    ) -> Result<CastStream> {
         let (interface, lan_ip) =
             local_lan_interface().context("failed to determine the LAN address for casting")?;
         let settings = match self.inner.settings.as_ref() {
@@ -1384,6 +1402,7 @@ impl PlayerState {
         let mut subtitle_language = None;
         let mut direct_play = true;
         let mut duration_secs = None;
+        let mut resolved_start = start_position_secs;
 
         let url = match protocol {
             CastProtocol::Dlna => {
@@ -1416,6 +1435,35 @@ impl PlayerState {
                 };
                 direct_play = mode == ChromecastMode::Direct;
                 duration_secs = probe.duration_secs;
+                let mut remux_start = 0;
+                if !direct_play && start_position_secs > 0 {
+                    match keyframe_start_before(&source, start_position_secs).await {
+                        Ok(Some(start)) => {
+                            remux_start = start;
+                            resolved_start = start;
+                            tracing::info!(
+                                requested = start_position_secs,
+                                start,
+                                "chromecast remux start aligned to keyframe"
+                            );
+                        }
+                        Ok(None) => {
+                            resolved_start = 0;
+                            tracing::warn!(
+                                requested = start_position_secs,
+                                "chromecast remux has no keyframe at requested start; starting from zero"
+                            );
+                        }
+                        Err(err) => {
+                            resolved_start = 0;
+                            tracing::warn!(
+                                requested = start_position_secs,
+                                "chromecast remux keyframe lookup failed; starting from zero: {err:#}"
+                            );
+                        }
+                    }
+                }
+                let subtitle_start = if direct_play { 0 } else { remux_start };
                 let files = session.engine.torrent_files(torrent_id);
                 let tracks =
                     collect_subtitle_tracks(&probe, &files, file_idx, filename.unwrap_or_default());
@@ -1440,7 +1488,7 @@ impl PlayerState {
                                 bridge.port(),
                                 torrent_id,
                                 file_idx,
-                                0,
+                                subtitle_start,
                                 stream_index,
                             )
                         }
@@ -1452,6 +1500,7 @@ impl PlayerState {
                                 torrent_id,
                                 video_file_id: file_idx,
                                 subtitle_file_idx,
+                                start_secs: subtitle_start,
                             };
                             let subtitle_source = stream_url_for(
                                 "127.0.0.1",
@@ -1464,7 +1513,7 @@ impl PlayerState {
                                 subtitle = %track.label,
                                 "chromecast external subtitle pre-extraction started"
                             );
-                            let bytes = extract_subtitle(&subtitle_source, 0, 0)
+                            let bytes = extract_subtitle(&subtitle_source, 0, subtitle_start)
                                 .await
                                 .with_context(|| {
                                     format!(
@@ -1483,7 +1532,7 @@ impl PlayerState {
                                 bridge.port(),
                                 torrent_id,
                                 file_idx,
-                                0,
+                                subtitle_start,
                                 subtitle_file_idx,
                             )
                         }
@@ -1519,7 +1568,7 @@ impl PlayerState {
                     bridge.port(),
                     torrent_id,
                     file_idx,
-                    0,
+                    subtitle_start,
                     audio_stream_index,
                 )
             }
@@ -1537,6 +1586,7 @@ impl PlayerState {
             subtitle_language,
             direct_play,
             duration_secs,
+            start_position_secs: resolved_start,
         })
     }
 

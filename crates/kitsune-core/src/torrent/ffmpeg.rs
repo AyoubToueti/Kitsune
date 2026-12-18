@@ -372,6 +372,60 @@ pub async fn probe_url(url: &str) -> Result<MediaProbe> {
     parse_probe_json(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Find the latest video keyframe at or before `at_secs`, rounded up to a whole
+/// second so ffmpeg's input seek lands on that same keyframe. `None` means the
+/// source has no usable keyframe information.
+pub async fn keyframe_start_before(url: &str, at_secs: u64) -> Result<Option<u64>> {
+    if at_secs == 0 {
+        return Ok(Some(0));
+    }
+    let output = tokio::time::timeout(
+        PROBE_TIMEOUT,
+        Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-skip_frame",
+                "nokey",
+                "-read_intervals",
+                &format!("{at_secs}%+#1"),
+                "-show_entries",
+                "frame=pts_time",
+                "-of",
+                "default=nw=1:nk=1",
+                url,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("ffprobe keyframe lookup timed out")?
+    .context("failed to run ffprobe; install ffmpeg")?;
+
+    if !output.status.success() {
+        bail!(
+            "ffprobe keyframe lookup failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let Some(pts) = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(|line| line.parse::<f64>().ok())
+    else {
+        return Ok(None);
+    };
+    if !pts.is_finite() || pts < 0.0 {
+        return Ok(None);
+    }
+    let aligned = pts.ceil() as u64;
+    Ok(Some(aligned.min(at_secs)))
+}
+
 pub fn remux_args(source_url: &str, start_secs: u64) -> Vec<String> {
     remux_args_for_audio(source_url, start_secs, None)
 }

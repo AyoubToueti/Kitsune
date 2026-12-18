@@ -55,6 +55,7 @@ pub enum SubtitleCacheKey {
         torrent_id: usize,
         video_file_id: usize,
         subtitle_file_idx: usize,
+        start_secs: u64,
     },
 }
 
@@ -293,6 +294,7 @@ async fn chromecast_subtitle(
         )
             .into_response();
     };
+    let start = query.start.unwrap_or(0);
     let key = if let Some(stream_index) = query.stream {
         SubtitleCacheKey::Embedded {
             torrent_id,
@@ -304,6 +306,7 @@ async fn chromecast_subtitle(
             torrent_id,
             video_file_id: path.file_id,
             subtitle_file_idx,
+            start_secs: start,
         }
     } else {
         return (
@@ -328,21 +331,19 @@ async fn chromecast_subtitle(
         return (StatusCode::OK, response_headers).into_response();
     }
 
-    let start = query.start.unwrap_or(0);
-    if start == 0 {
-        if let Some(bytes) = app.subtitle_cache.get(key) {
-            tracing::info!(
-                stream = query.stream,
-                file = query.file,
-                bytes = bytes.len(),
-                "chromecast subtitle served from cache"
-            );
-            response_headers.insert(
-                header::CONTENT_LENGTH,
-                header_value(&bytes.len().to_string()),
-            );
-            return (StatusCode::OK, response_headers, Body::from(bytes.to_vec())).into_response();
-        }
+    if let Some(bytes) = app.subtitle_cache.get(key) {
+        tracing::info!(
+            stream = query.stream,
+            file = query.file,
+            start,
+            bytes = bytes.len(),
+            "chromecast subtitle served from cache"
+        );
+        response_headers.insert(
+            header::CONTENT_LENGTH,
+            header_value(&bytes.len().to_string()),
+        );
+        return (StatusCode::OK, response_headers, Body::from(bytes.to_vec())).into_response();
     }
 
     let (source, stream_index) = match key {
@@ -383,9 +384,7 @@ async fn chromecast_subtitle(
 
     match ffmpeg::extract_subtitle(&source, stream_index, start).await {
         Ok(bytes) => {
-            if start == 0 {
-                app.subtitle_cache.insert(key, bytes.clone());
-            }
+            app.subtitle_cache.insert(key, bytes.clone());
             response_headers.insert(
                 header::CONTENT_LENGTH,
                 header_value(&bytes.len().to_string()),

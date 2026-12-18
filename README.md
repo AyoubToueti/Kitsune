@@ -186,8 +186,10 @@ Chromecast requires `ffmpeg`/`ffprobe` on the Kitsune machine. MP4 files with
 H.264 video and AAC audio (or no audio) are served directly; other containers
 or codecs are remuxed to fragmented MP4 without re-encoding video. Unsupported
 video codecs are reported instead of silently transcoding. A remuxed stream
-starts from the beginning because the receiver cannot seek a chunked
-fragmented-MP4 response. The Cast menu lists embedded audio tracks with
+starts from the local playback position, aligned to the nearest earlier video
+keyframe; the receiver still cannot seek a chunked fragmented-MP4 response
+once it is loaded, so seeking while casting is unavailable for remuxed streams.
+The Cast menu lists embedded audio tracks with
 language, codec and channel labels. Automatic uses the track marked default (or
 the first one); choosing another track forces a remux so the TV receives that
 stream. DLNA renderers keep their own default audio selection.

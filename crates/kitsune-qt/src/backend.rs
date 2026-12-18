@@ -1250,7 +1250,7 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
-use kitsune_core::cast::{CastLoadOptions, CastManager, CastProtocol, CastSession, MediaDetails};
+use kitsune_core::cast::{CastLoadOptions, CastManager, CastSession, MediaDetails};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -3394,20 +3394,22 @@ impl qobject::Backend {
                     device.friendly_name
                 );
                 let stream = player
-                    .cast_stream_with_tracks(
+                    .cast_stream_with_tracks_at(
                         device.protocol,
                         torrent_id as usize,
                         file_idx as usize,
                         Some(filename.as_str()),
                         subtitle_selection,
                         audio_selection,
+                        start_position_secs.max(0) as u64,
                     )
                     .await
                     .map_err(|err| err.to_string())?;
                 tracing::info!(
-                    "cast: stream ready url={} remux={} subtitle={} subtitle_name={:?} duration={:?}",
+                    "cast: stream ready url={} remux={} start={} subtitle={} subtitle_name={:?} duration={:?}",
                     stream.url,
                     !stream.direct_play,
+                    stream.start_position_secs,
                     stream.subtitle_url.is_some(),
                     stream.subtitle_name,
                     stream.duration_secs
@@ -3438,7 +3440,7 @@ impl qobject::Backend {
                         mime_type_for_filename(&filename),
                         &details,
                         CastLoadOptions {
-                            start_position_secs: start_position_secs.max(0) as u64,
+                            start_position_secs: stream.start_position_secs,
                             subtitle_url: stream.subtitle_url.clone(),
                             subtitle_name: stream.subtitle_name.clone(),
                             subtitle_language: stream.subtitle_language.clone(),
@@ -3451,16 +3453,7 @@ impl qobject::Backend {
                     "cast: {} accepted the media load",
                     session.device().friendly_name
                 );
-
-                let mut start_warning = None;
-                if start_position_secs > 0 && device.protocol == CastProtocol::Dlna {
-                    if let Err(err) = session.seek_when_ready(start_position_secs as u64).await {
-                        tracing::warn!(
-                            "cast started but could not seek to {start_position_secs}s: {err:#}"
-                        );
-                        start_warning = Some(format!("The TV rejected the start position: {err}"));
-                    }
-                }
+                let start_warning = session.take_start_warning();
 
                 let name = session.device().friendly_name.clone();
                 Ok((name, stream, session, requests_before_cast, start_warning))

@@ -15,8 +15,8 @@ use anyhow::{ensure, Context, Result};
 use kitsune_core::torrent::{
     api_for, chromecast_embedded_subtitle_url_for, chromecast_stream_url_for,
     chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
-    collect_subtitle_tracks, probe_url, stream_url_for, EngineConfig, HttpBridge, SubtitleSource,
-    TorrentEngine,
+    collect_subtitle_tracks, keyframe_start_before, probe_url, stream_url_for, EngineConfig,
+    HttpBridge, SubtitleSource, TorrentEngine,
 };
 
 const TITLE: &str = "Kitsune chromecast test.mkv";
@@ -25,7 +25,9 @@ fn generate_media(dir: &std::path::Path) -> Result<()> {
     let subtitle = dir.join(std::path::Path::new(TITLE).with_extension("srt"));
     std::fs::write(
         &subtitle,
-        "1\n00:00:00,000 --> 00:00:02,000\nHello from Kitsune\n",
+        "1\n00:00:00,000 --> 00:00:01,500\nHello from Kitsune\n\n\
+         2\n00:00:02,000 --> 00:00:03,500\nSecond cue\n\n\
+         3\n00:00:04,000 --> 00:00:05,500\nThird cue\n",
     )?;
     let output = dir.join(TITLE);
     let status = Command::new("ffmpeg")
@@ -51,7 +53,7 @@ fn generate_media(dir: &std::path::Path) -> Result<()> {
         .arg(&subtitle)
         .args([
             "-t",
-            "3",
+            "6",
             "-map",
             "0:v:0",
             "-map",
@@ -64,6 +66,12 @@ fn generate_media(dir: &std::path::Path) -> Result<()> {
             "libx264",
             "-preset",
             "ultrafast",
+            "-g",
+            "20",
+            "-keyint_min",
+            "20",
+            "-sc_threshold",
+            "0",
             "-pix_fmt",
             "yuv420p",
             "-c:a",
@@ -233,12 +241,18 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
     let bytes = body.bytes().await?;
     ensure!(bytes.len() > 1024, "remuxed body is unexpectedly small");
 
-    let seek_url = chromecast_stream_url_for("127.0.0.1", bridge.port(), id, video_idx, 1);
+    let seek_url = chromecast_stream_url_for("127.0.0.1", bridge.port(), id, video_idx, 2);
     let seek = client.get(&seek_url).send().await?;
     ensure!(seek.status() == 200, "seeked GET must answer 200");
+    let seek_bytes = seek.bytes().await?;
+    ensure!(!seek_bytes.is_empty(), "seeked remux must produce bytes");
+    let seek_path = tmp.path().join("seeked.mp4");
+    std::fs::write(&seek_path, &seek_bytes)?;
+    let seeked_probe = probe_url(seek_path.to_str().context("non-UTF8 temp path")?).await?;
     ensure!(
-        !seek.bytes().await?.is_empty(),
-        "seeked remux must produce bytes"
+        seeked_probe.duration_secs == Some(4),
+        "seeked remux duration was {:?}, expected 4s",
+        seeked_probe.duration_secs
     );
 
     let subtitle_url =
@@ -278,6 +292,14 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
     );
 
     let local_stream = stream_url_for("127.0.0.1", bridge.port(), id, video_idx, Some(TITLE));
+    ensure!(
+        keyframe_start_before(&local_stream, 1).await? == Some(0),
+        "keyframe before 1s should be 0s"
+    );
+    ensure!(
+        keyframe_start_before(&local_stream, 3).await? == Some(2),
+        "keyframe before 3s should be 2s"
+    );
     let probe = probe_url(&local_stream).await?;
     let audio_tracks = collect_audio_tracks(&probe);
     ensure!(
@@ -380,7 +402,7 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
     );
 
     let seek_subtitle_url =
-        chromecast_subtitle_url_for("127.0.0.1", bridge.port(), id, video_idx, 1, subtitle_idx);
+        chromecast_subtitle_url_for("127.0.0.1", bridge.port(), id, video_idx, 2, subtitle_idx);
     let seek_subtitle = client.get(&seek_subtitle_url).send().await?;
     ensure!(
         seek_subtitle.status() == 200,
@@ -390,6 +412,37 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
     ensure!(
         seek_vtt.trim_start().starts_with("WEBVTT"),
         "seeked subtitle route did not produce WebVTT: {seek_vtt:?}"
+    );
+    ensure!(
+        !seek_vtt.contains("Hello from Kitsune"),
+        "seeked subtitle still contains a cue before the offset: {seek_vtt:?}"
+    );
+    ensure!(
+        seek_vtt.contains("Second cue"),
+        "seeked subtitle dropped the cue at the offset: {seek_vtt:?}"
+    );
+
+    let seek_embedded_url = chromecast_embedded_subtitle_url_for(
+        "127.0.0.1",
+        bridge.port(),
+        id,
+        video_idx,
+        2,
+        embedded_index,
+    );
+    let seek_embedded = client.get(&seek_embedded_url).send().await?;
+    ensure!(
+        seek_embedded.status() == 200,
+        "seeked embedded subtitle GET must answer 200"
+    );
+    let seek_embedded_vtt = seek_embedded.text().await?;
+    ensure!(
+        !seek_embedded_vtt.contains("Hello from Kitsune"),
+        "seeked embedded subtitle still contains an early cue: {seek_embedded_vtt:?}"
+    );
+    ensure!(
+        seek_embedded_vtt.contains("Second cue"),
+        "seeked embedded subtitle dropped the cue at the offset: {seek_embedded_vtt:?}"
     );
 
     bridge.shutdown();

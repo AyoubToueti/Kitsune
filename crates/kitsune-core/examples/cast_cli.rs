@@ -195,6 +195,7 @@ async fn main() -> Result<()> {
                                 torrent_id: id,
                                 video_file_id: file_idx,
                                 subtitle_file_idx,
+                                start_secs: 0,
                             };
                             let source = stream_url_for(
                                 "127.0.0.1",
