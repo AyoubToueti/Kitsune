@@ -98,7 +98,10 @@ Item {
 
     function downloadedText() {
         if (!progress) return ""
-        return formatBytes(progress.downloaded) + " / " + formatBytes(progress.total)
+        let text = formatBytes(progress.downloaded) + " / " + formatBytes(progress.total)
+        if (progress.bytesPerSecond > 0)
+            text += " · " + formatBytes(progress.bytesPerSecond) + "/s"
+        return text
     }
 
     function formatBytes(bytes) {

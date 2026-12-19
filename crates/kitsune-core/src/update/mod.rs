@@ -22,6 +22,7 @@ pub mod state;
 pub use state::{UpdateState, UpdateStateStore, CHECK_INTERVAL_SECS};
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
@@ -49,6 +50,18 @@ pub const INSTALL_KIND_ENV: &str = "KITSUNE_UPDATE_INSTALL_KIND";
 
 /// How much of a release body is kept for the UI.
 const MAX_NOTES_CHARS: usize = 20_000;
+
+/// How long to wait for the TCP/TLS connection to be established.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Total deadline for the small GitHub API and checksum requests.
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long a single read may stall before the connection is considered dead.
+///
+/// This is deliberately not a total deadline: a large installer on a slow but
+/// healthy connection may take much longer than [`API_TIMEOUT`].
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The compiled-in application version.
 pub fn current_version() -> &'static str {
@@ -184,10 +197,11 @@ pub struct UpdateProgress {
     pub downloaded: u64,
     pub total: u64,
     pub percent: u32,
+    pub bytes_per_second: u64,
 }
 
 impl UpdateProgress {
-    fn new(downloaded: u64, total: u64) -> Self {
+    fn new(downloaded: u64, total: u64, bytes_per_second: u64) -> Self {
         let percent = downloaded
             .saturating_mul(100)
             .checked_div(total)
@@ -197,6 +211,7 @@ impl UpdateProgress {
             downloaded,
             total,
             percent,
+            bytes_per_second,
         }
     }
 }
@@ -237,6 +252,7 @@ struct GitHubAsset {
 pub struct Updater {
     client: Client,
     api_base: String,
+    api_timeout: Duration,
 }
 
 impl Updater {
@@ -254,15 +270,26 @@ impl Updater {
 
     /// Build the updater against a specific API origin, for tests.
     pub fn with_api_base(api_base: impl Into<String>) -> Result<Self> {
+        Self::with_timeouts(api_base, API_TIMEOUT, READ_TIMEOUT)
+    }
+
+    /// Build with explicit timeouts, so tests can prove the download path is
+    /// not capped by the API request deadline.
+    fn with_timeouts(
+        api_base: impl Into<String>,
+        api_timeout: Duration,
+        read_timeout: Duration,
+    ) -> Result<Self> {
         let client = Client::builder()
             .user_agent(USER_AGENT)
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(read_timeout)
             .build()
             .context("could not build the update HTTP client")?;
         Ok(Self {
             client,
             api_base: api_base.into().trim_end_matches('/').to_string(),
+            api_timeout,
         })
     }
 
@@ -286,6 +313,7 @@ impl Updater {
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(self.api_timeout)
             .send()
             .await
             .with_context(|| format!("could not reach {url}"))?;
@@ -394,6 +422,10 @@ impl Updater {
         let part_path = dir.join(format!("{safe_name}.part"));
         let _ = tokio::fs::remove_file(&part_path).await;
 
+        // No total deadline here: installers can be large, and a slow but
+        // healthy connection may legitimately take longer than the API
+        // timeout. The client's read timeout still catches stalled transfers.
+        let started = std::time::Instant::now();
         let mut response = self
             .client
             .get(&asset.url)
@@ -413,7 +445,7 @@ impl Updater {
         let mut hasher = Sha256::new();
         let mut downloaded = 0u64;
 
-        on_progress(UpdateProgress::new(0, total));
+        on_progress(UpdateProgress::new(0, total, 0));
 
         let result = async {
             use tokio::io::AsyncWriteExt;
@@ -422,7 +454,13 @@ impl Updater {
                 downloaded += chunk.len() as u64;
                 hasher.update(&chunk);
                 file.write_all(&chunk).await?;
-                on_progress(UpdateProgress::new(downloaded, total));
+                let elapsed = started.elapsed().as_secs_f64();
+                let bytes_per_second = if elapsed > 0.0 {
+                    (downloaded as f64 / elapsed) as u64
+                } else {
+                    0
+                };
+                on_progress(UpdateProgress::new(downloaded, total, bytes_per_second));
             }
             file.flush().await?;
             Ok::<(), anyhow::Error>(())
@@ -468,6 +506,7 @@ impl Updater {
             .client
             .get(url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .timeout(self.api_timeout)
             .send()
             .await
             .with_context(|| format!("could not download {CHECKSUMS_ASSET}"))?;
@@ -865,6 +904,52 @@ mod tests {
         assert_eq!(downloaded.version, "99.0.0");
         assert_eq!(std::fs::read(&downloaded.path).unwrap(), bytes);
         assert!(seen.iter().any(|p| p.percent == 100));
+        let _ = std::fs::remove_file(&downloaded.path);
+    }
+
+    #[tokio::test]
+    async fn a_slow_download_is_not_capped_by_the_api_timeout() {
+        let server = MockServer::start().await;
+        let name = "Kitsune-99.0.0-slow.AppImage";
+        let bytes = b"slow but healthy update";
+        let hash = hex::encode(Sha256::digest(bytes));
+
+        Mock::given(method("GET"))
+            .and(path("/app.asset"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(300))
+                    .set_body_bytes(bytes.to_vec()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/SHA256SUMS"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!("{hash}  {name}\n")))
+            .mount(&server)
+            .await;
+
+        let update = update_info(
+            name,
+            format!("{}/app.asset", server.uri()),
+            Some(format!("{}/SHA256SUMS", server.uri())),
+        );
+        let updater = Updater::with_timeouts(
+            server.uri(),
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let mut last = None;
+        let downloaded = updater
+            .download(&update, |progress| last = Some(progress))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&downloaded.path).unwrap(), bytes);
+        let last = last.unwrap();
+        assert_eq!(last.downloaded, bytes.len() as u64);
+        assert!(last.bytes_per_second > 0, "{last:?}");
         let _ = std::fs::remove_file(&downloaded.path);
     }
 

@@ -171,21 +171,31 @@ Popup {
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.leftMargin: 24
-            Layout.rightMargin: 12
+            Layout.rightMargin: 24
             Layout.topMargin: 14
             Layout.bottomMargin: 8
             clip: true
-            ScrollBar.vertical.policy: ScrollBar.AsNeeded
+            ScrollBar.vertical.policy: ScrollBar.AlwaysOff
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
 
             Text {
+                id: notesText
                 width: notesScroll.availableWidth
                 text: dialog.notesText()
                 textFormat: Text.MarkdownText
                 color: Theme.inkMuted
-                linkColor: Theme.accent
+                linkColor: notesText.hoveredLink.length > 0
+                    ? Qt.darker(Theme.accent, 1.25)
+                    : Theme.accent
                 font.pixelSize: 12
                 lineHeight: 1.35
                 wrapMode: Text.WordWrap
+
+                HoverHandler {
+                    cursorShape: notesText.hoveredLink.length > 0
+                        ? Qt.PointingHandCursor
+                        : Qt.ArrowCursor
+                }
 
                 onLinkActivated: function(link) {
                     dialog.openLink(link)

@@ -292,6 +292,11 @@ To exercise the update UI without cutting a release, serve a fake one:
 
     node scripts/mock-update.mjs
 
+To verify that a download is no longer capped by the old 30-second deadline,
+slow the mock stream so an 8 MiB asset takes about 38 seconds:
+
+    node scripts/mock-update.mjs --bytes 8388608 --delay-ms 600
+
 Then run Kitsune with the printed `KITSUNE_UPDATE_API_BASE` and
 `KITSUNE_UPDATE_INSTALL_KIND` values. The install-kind override also lets a
 `cargo run` build pretend to be an AppImage or a package-managed install; see

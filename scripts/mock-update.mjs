@@ -4,6 +4,11 @@
 // Usage:
 //   node scripts/mock-update.mjs
 //   node scripts/mock-update.mjs --version 9.9.9 --port 8765 --bytes 8388608
+//   node scripts/mock-update.mjs --bytes 8388608 --delay-ms 600
+//
+// `--delay-ms` controls the gap between 128 KiB chunks. The default is 40ms;
+// use 600ms to make an 8 MiB asset take longer than the old 30-second
+// download deadline and verify that slow downloads now finish.
 //
 // Then run Kitsune against it:
 //
@@ -36,6 +41,7 @@ function arg(name, fallback) {
 const PORT = Number(arg("port", process.env.PORT || 8765));
 const VERSION = arg("version", "9.9.9");
 const TOTAL_BYTES = Number(arg("bytes", 8 * 1024 * 1024));
+const DELAY_MS = Math.max(0, Number(arg("delay-ms", 40)));
 const INSTANT = argv.includes("--instant");
 const HOST = "127.0.0.1";
 const BASE = `http://${HOST}:${PORT}`;
@@ -158,7 +164,7 @@ function streamAsset(res, asset) {
     return;
   }
 
-  // 128 KiB every 40ms, so the progress bar moves through several steps
+  // 128 KiB per tick, so the progress bar moves through several steps
   // instead of jumping from 0 to 100 in one frame.
   const chunk = 128 * 1024;
   let offset = 0;
@@ -170,7 +176,7 @@ function streamAsset(res, asset) {
       clearInterval(timer);
       res.end();
     }
-  }, 40);
+  }, DELAY_MS);
 
   res.on("close", () => clearInterval(timer));
 }
@@ -203,6 +209,7 @@ const server = createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`mock update server: ${BASE}`);
   console.log(`release: v${VERSION} (${(TOTAL_BYTES / 1024 / 1024).toFixed(1)} MiB assets)`);
+  console.log(`stream: 128 KiB every ${DELAY_MS}ms (${(TOTAL_BYTES / 1024 / 128 * DELAY_MS / 1000).toFixed(1)}s total)`);
   console.log("body: detailed Markdown notes for the release-details popup");
   console.log("");
   console.log("Run Kitsune against it:");
