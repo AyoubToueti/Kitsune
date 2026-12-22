@@ -391,6 +391,30 @@ Item {
                     }
                 }
 
+                RowLayout {
+                    visible: bar.castDiscovering
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 6
+
+                    Item {
+                        Layout.preferredWidth: 20
+                        Layout.preferredHeight: 20
+
+                        CastRadarPulse {
+                            anchors.centerIn: parent
+                            active: bar.castDiscovering && castPopup.visible
+                            scale: 0.72
+                        }
+                    }
+
+                    Text {
+                        text: "Scanning network…"
+                        color: Theme.inkMuted
+                        font.pixelSize: 10
+                        font.weight: Font.DemiBold
+                    }
+                }
+
                 Item { Layout.fillWidth: true }
 
                 Rectangle {
@@ -623,36 +647,25 @@ Item {
                         spacing: 6
 
                         RowLayout {
-                            visible: bar.castDiscovering
-                                     || (bar.castDevices.length === 0
-                                         && bar.castError.length === 0
-                                         && bar.castWarning.length === 0)
+                            visible: !bar.castDiscovering
+                                     && bar.castDevices.length === 0
+                                     && bar.castError.length === 0
+                                     && bar.castWarning.length === 0
                             Layout.topMargin: 16
                             Layout.bottomMargin: 16
                             Layout.alignment: Qt.AlignHCenter
                             spacing: 10
 
-                            // Only shown while discovering. Invisible layout
-                            // children take no space, so when the tab falls
-                            // back to "No cast devices found" the text stays
-                            // centred with no phantom gap.
-                            CastRadarPulse {
-                                Layout.alignment: Qt.AlignVCenter
-                                visible: bar.castDiscovering
-                                active: bar.castDiscovering && castPopup.visible
-                            }
-
                             Text {
                                 Layout.alignment: Qt.AlignVCenter
-                                text: bar.castDiscovering ? "Scanning network…"
-                                                          : "No cast devices found"
+                                text: "No cast devices found"
                                 color: Theme.inkMuted
                                 font.pixelSize: 11
                             }
                         }
 
                         Repeater {
-                            model: bar.castDiscovering ? [] : bar.castDevices
+                            model: bar.castDevices
 
                             delegate: Rectangle {
                                 id: castDeviceRow
@@ -1581,7 +1594,7 @@ Item {
         target: bar.backend
 
         function onCastDevicesReady(json) {
-            bar.castDiscovering = false
+            if (!bar.castDiscovering) return
             try {
                 bar.castDevices = JSON.parse(json) || []
             } catch (e) {
@@ -1590,7 +1603,13 @@ Item {
             }
         }
 
+        function onCastDiscoveryFinished() {
+            if (!bar.castDiscovering) return
+            bar.castDiscovering = false
+        }
+
         function onCastDiscoveryFailed(message) {
+            if (!bar.castDiscovering) return
             bar.castDiscovering = false
             bar.castDevices = []
             bar.castError = message
@@ -1917,6 +1936,7 @@ Item {
     function chooseCastDevice(location, name, protocol) {
         const target = String(location || "").trim()
         if (target.length === 0) return
+        if (bar.castDiscovering) bar.stopCastDiscovery()
         const resolved = String(protocol || "").toLowerCase()
                          || bar.castProtocolForLocation(target)
         if (resolved === "chromecast") {
@@ -2090,8 +2110,15 @@ Item {
         bar.backend.discoverCastDevices()
     }
 
+    function stopCastDiscovery() {
+        if (!bar.castDiscovering) return
+        bar.castDiscovering = false
+        if (bar.backend !== null) bar.backend.stopCastDiscovery()
+    }
+
     function startCast(location, name, protocol) {
         if (bar.backend === null || location.length === 0) return
+        if (bar.castDiscovering) bar.stopCastDiscovery()
         const targetProtocol = String(protocol || "").toLowerCase()
                                || bar.castProtocolForLocation(location)
         const targetIsChromecast = targetProtocol === "chromecast"

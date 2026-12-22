@@ -264,11 +264,19 @@ pub mod qobject {
 
         /// Search the LAN for DLNA renderers and Chromecast devices.
         ///
-        /// Emits `castDevicesReady` with a JSON array of
-        /// `{ name, udn, deviceType, location }`, or `castDiscoveryFailed`.
+        /// Emits `castDevicesReady` with a cumulative JSON array of
+        /// `{ name, udn, deviceType, location }` as devices are found,
+        /// then `castDiscoveryFinished` when the scan ends. Emits
+        /// `castDiscoveryFailed` if nothing was found and discovery failed.
         #[qinvokable]
         #[cxx_name = "discoverCastDevices"]
         fn discover_cast_devices(self: Pin<&mut Self>);
+
+        /// Stop an in-flight renderer discovery scan, e.g. once a device has
+        /// been selected.
+        #[qinvokable]
+        #[cxx_name = "stopCastDiscovery"]
+        fn stop_cast_discovery(self: Pin<&mut Self>);
 
         /// Firewall and discovery help for the configured cast port range.
         ///
@@ -1046,10 +1054,15 @@ pub mod qobject {
         #[cxx_name = "streamUrlFailed"]
         fn stream_url_failed(self: Pin<&mut Self>, message: QString);
 
-        /// Renderers found on the LAN, as a JSON array.
+        /// Renderers found on the LAN so far, as a cumulative JSON array.
         #[qsignal]
         #[cxx_name = "castDevicesReady"]
         fn cast_devices_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Renderer discovery finished (timeout reached or cancelled).
+        #[qsignal]
+        #[cxx_name = "castDiscoveryFinished"]
+        fn cast_discovery_finished(self: Pin<&mut Self>);
 
         /// Renderer discovery failed (no network, no usable LAN address, ...).
         #[qsignal]
@@ -1258,7 +1271,9 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
-use kitsune_core::cast::{CastLoadOptions, CastManager, CastSession, MediaDetails};
+use kitsune_core::cast::{
+    CastDiscoveryCancel, CastLoadOptions, CastManager, CastSession, MediaDetails,
+};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -1349,6 +1364,37 @@ struct CastDeviceJson {
     device_type: String,
     location: String,
     protocol: String,
+}
+
+fn cast_devices_json(devices: &[kitsune_core::cast::CastDevice]) -> String {
+    let rows: Vec<CastDeviceJson> = devices
+        .iter()
+        .map(|device| CastDeviceJson {
+            name: device.friendly_name.clone(),
+            udn: device.udn.clone(),
+            device_type: device.device_type.clone(),
+            location: device.location.clone(),
+            protocol: device.protocol.as_str().to_string(),
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+}
+
+fn cancel_cast_discovery(
+    epoch: &AtomicU64,
+    slot: &std::sync::Mutex<Option<(u64, CastDiscoveryCancel)>>,
+) -> bool {
+    epoch.fetch_add(1, Ordering::SeqCst);
+    let handle = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((_, cancel)) = handle {
+        cancel.cancel();
+        true
+    } else {
+        false
+    }
 }
 
 /// A cast request from QML.
@@ -1446,6 +1492,12 @@ pub struct BackendRust {
     /// superseded (the popup closed, another device was picked) and stop the
     /// renderer it just started instead of reviving a stale cast.
     cast_epoch: Arc<AtomicU64>,
+    /// Bumped whenever discovery starts or is cancelled so a stale scan cannot
+    /// keep updating the device list after the reader picked a device.
+    cast_discovery_epoch: Arc<AtomicU64>,
+    /// Cancellation handle for the discovery currently in flight, paired with
+    /// the epoch that owns it.
+    cast_discovery_cancel: Arc<std::sync::Mutex<Option<(u64, CastDiscoveryCancel)>>>,
     /// The work the reader most recently opened, for the Continue Watching
     /// sort and the resume disc.
     last_played: Arc<LastPlayedStore>,
@@ -1581,6 +1633,8 @@ impl Default for BackendRust {
             player: Arc::new(PlayerState::with_settings(settings.clone())),
             active_cast: Arc::new(std::sync::Mutex::new(None)),
             cast_epoch: Arc::new(AtomicU64::new(0)),
+            cast_discovery_epoch: Arc::new(AtomicU64::new(0)),
+            cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
             indexers: Arc::new(IndexerRegistry::new()),
             releases: Arc::new(ReleaseCache::new()),
@@ -3224,36 +3278,76 @@ impl qobject::Backend {
     fn discover_cast_devices(self: Pin<&mut Self>) {
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
+        let discovery_epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let discovery_cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        let token = discovery_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = CastDiscoveryCancel::new();
+        {
+            let mut slot = discovery_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, previous)) = slot.replace((token, cancel.clone())) {
+                previous.cancel();
+            }
+        }
 
         runtime.spawn(async move {
-            match CastManager::new()
-                .discover_devices(std::time::Duration::from_secs(5))
-                .await
-            {
-                Ok(devices) => {
-                    let rows: Vec<CastDeviceJson> = devices
-                        .into_iter()
-                        .map(|device| CastDeviceJson {
-                            name: device.friendly_name,
-                            udn: device.udn,
-                            device_type: device.device_type,
-                            location: device.location,
-                            protocol: device.protocol.as_str().to_string(),
-                        })
-                        .collect();
-                    let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.cast_devices_ready(QString::from(&json)));
-                }
-                Err(err) => {
-                    tracing::warn!("cast discovery failed: {err:#}");
-                    let message = err.to_string();
-                    let _ = qt_thread.queue(move |qobject| {
-                        qobject.cast_discovery_failed(QString::from(&message))
-                    });
+            let callback_thread = qt_thread.clone();
+            let callback_epoch = Arc::clone(&discovery_epoch);
+            let result = CastManager::new()
+                .discover_devices_streaming(
+                    std::time::Duration::from_secs(5),
+                    cancel.clone(),
+                    move |devices| {
+                        if callback_epoch.load(Ordering::SeqCst) != token {
+                            return;
+                        }
+                        let json = cast_devices_json(devices);
+                        let thread = callback_thread.clone();
+                        let _ = thread
+                            .queue(move |qobject| qobject.cast_devices_ready(QString::from(&json)));
+                    },
+                )
+                .await;
+
+            let current = discovery_epoch.load(Ordering::SeqCst) == token;
+            if current {
+                match result {
+                    Ok(devices) => {
+                        let json = cast_devices_json(&devices);
+                        let _ = qt_thread.queue(move |mut qobject| {
+                            qobject.as_mut().cast_devices_ready(QString::from(&json));
+                            qobject.as_mut().cast_discovery_finished();
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("cast discovery failed: {err:#}");
+                        let message = err.to_string();
+                        let _ = qt_thread.queue(move |qobject| {
+                            qobject.cast_discovery_failed(QString::from(&message))
+                        });
+                    }
                 }
             }
+
+            let mut slot = discovery_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|(slot_token, _)| *slot_token == token)
+            {
+                slot.take();
+            }
         });
+    }
+
+    fn stop_cast_discovery(self: Pin<&mut Self>) {
+        let epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        if cancel_cast_discovery(&epoch, &cancel) {
+            self.cast_discovery_finished();
+        }
     }
 
     fn get_cast_help(self: Pin<&mut Self>) {
@@ -3391,6 +3485,11 @@ impl qobject::Backend {
         let player = Arc::clone(&self.rust().player);
         let active_cast = Arc::clone(&self.rust().active_cast);
         let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let discovery_epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let discovery_cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        if cancel_cast_discovery(&discovery_epoch, &discovery_cancel) {
+            self.cast_discovery_finished();
+        }
         let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
         runtime.spawn(async move {

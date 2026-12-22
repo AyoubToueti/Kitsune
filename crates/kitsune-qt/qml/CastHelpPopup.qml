@@ -121,14 +121,18 @@ Popup {
 
         function onCastDevicesReady(json) {
             if (!popup.opened || !popup.searching) return
-            popup.searching = false
-            popup.searched = true
             try {
                 popup.devices = JSON.parse(json) || []
             } catch (e) {
                 popup.devices = []
                 popup.searchError = "Could not read the renderer list."
             }
+        }
+
+        function onCastDiscoveryFinished() {
+            if (!popup.opened || !popup.searching) return
+            popup.searching = false
+            popup.searched = true
         }
 
         function onCastDiscoveryFailed(message) {
@@ -373,11 +377,12 @@ Popup {
             }
 
             Column {
-                visible: popup.searched
+                visible: popup.searched || popup.devices.length > 0
                 width: parent.width
                 spacing: 4
 
                 Text {
+                    visible: popup.searched
                     width: parent.width
                     text: popup.devices.length > 0
                             ? "Found " + popup.devices.length + " device(s). Close this and use the player Cast menu."

@@ -166,7 +166,9 @@ Open an episode, then use the cast button in the player controls. Kitsune
 searches the LAN for DLNA MediaRenderers and Chromecast devices over mDNS
 (`_googlecast._tcp.local.`), and also accepts a direct description URL (for
 example `http://192.168.1.20:49152/description.xml`) or a Chromecast address
-(for example `chromecast://192.168.1.20:8009`). Playback starts on the TV at
+(for example `chromecast://192.168.1.20:8009`). Devices appear in the Cast
+menu as soon as they respond while the scan keeps running in the background;
+choosing a device stops the scan at that point. Playback starts on the TV at
 the local player's current timestamp. The local
 video is unloaded while casting and the player area becomes a focused
 remote-control overlay. The regular player bar is hidden; the overlay itself

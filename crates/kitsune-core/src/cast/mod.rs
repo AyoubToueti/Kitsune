@@ -52,6 +52,56 @@ pub enum CastProtocol {
     Chromecast,
 }
 
+/// Cancellation handle for an in-flight renderer discovery scan.
+///
+/// Clones share the same state, so the backend can keep one and call
+/// [`CastDiscoveryCancel::cancel`] when the reader picks a device or starts a
+/// new scan.
+#[derive(Clone)]
+pub struct CastDiscoveryCancel {
+    cancelled: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for CastDiscoveryCancel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CastDiscoveryCancel {
+    pub fn new() -> Self {
+        let (sender, _) = tokio::sync::watch::channel(false);
+        Self {
+            cancelled: Arc::new(sender),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    async fn cancelled(&self) {
+        let mut receiver = self.cancelled.subscribe();
+        loop {
+            if *receiver.borrow() {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+enum DiscoveryEvent {
+    Device(CastDevice),
+    Finished { error: Option<String> },
+}
+
 impl CastProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -922,6 +972,21 @@ impl CastManager {
         discover_devices(timeout).await
     }
 
+    /// Discover renderers while reporting each cumulative device list as soon
+    /// as something is found. Continues until `timeout` expires or `cancel` is
+    /// triggered.
+    pub async fn discover_devices_streaming<F>(
+        &self,
+        timeout: Duration,
+        cancel: CastDiscoveryCancel,
+        on_devices: F,
+    ) -> Result<Vec<CastDevice>>
+    where
+        F: FnMut(&[CastDevice]),
+    {
+        discover_devices_streaming(timeout, cancel, on_devices).await
+    }
+
     pub async fn discover_dlna_devices(&self, timeout: Duration) -> Result<Vec<CastDevice>> {
         discover_dlna_devices(timeout).await
     }
@@ -1078,46 +1143,239 @@ fn chromecast_session(device: CastDevice, state: SharedChromecast) -> CastSessio
 }
 
 pub async fn discover_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
-    let (dlna, chromecast) = tokio::join!(
-        discover_dlna_devices(timeout),
-        discover_chromecast_devices(timeout)
-    );
+    discover_devices_streaming(timeout, CastDiscoveryCancel::new(), |_| {}).await
+}
+
+pub async fn discover_devices_streaming<F>(
+    timeout: Duration,
+    cancel: CastDiscoveryCancel,
+    on_devices: F,
+) -> Result<Vec<CastDevice>>
+where
+    F: FnMut(&[CastDevice]),
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let dlna_tx = tx.clone();
+    let dlna_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let result = discover_dlna_streaming(deadline, dlna_cancel, dlna_tx.clone()).await;
+        let error = result
+            .err()
+            .map(|err| format!("DLNA discovery failed: {err:#}"));
+        let _ = dlna_tx.send(DiscoveryEvent::Finished { error });
+    });
+
+    let chromecast_tx = tx.clone();
+    let chromecast_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let blocking_tx = chromecast_tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            discover_chromecast_blocking_streaming(deadline, chromecast_cancel, blocking_tx)
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("Chromecast discovery failed: {err:#}")),
+            Err(err) => Some(format!("Chromecast discovery failed: {err}")),
+        };
+        let _ = chromecast_tx.send(DiscoveryEvent::Finished { error });
+    });
+
+    drop(tx);
+    run_discovery_stream(deadline, cancel, 2, rx, on_devices).await
+}
+
+pub async fn discover_dlna_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let cancel = CastDiscoveryCancel::new();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task_tx = tx.clone();
+    let task_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let result = discover_dlna_streaming(deadline, task_cancel, task_tx.clone()).await;
+        let error = result
+            .err()
+            .map(|err| format!("DLNA discovery failed: {err:#}"));
+        let _ = task_tx.send(DiscoveryEvent::Finished { error });
+    });
+    drop(tx);
+    run_discovery_stream(deadline, cancel, 1, rx, |_| {}).await
+}
+
+pub async fn discover_chromecast_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let cancel = CastDiscoveryCancel::new();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task_tx = tx.clone();
+    let task_cancel = cancel.clone();
+    tokio::spawn(async move {
+        let blocking_tx = task_tx.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            discover_chromecast_blocking_streaming(deadline, task_cancel, blocking_tx)
+        })
+        .await;
+        let error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(format!("Chromecast discovery failed: {err:#}")),
+            Err(err) => Some(format!("Chromecast discovery failed: {err}")),
+        };
+        let _ = task_tx.send(DiscoveryEvent::Finished { error });
+    });
+    drop(tx);
+    run_discovery_stream(deadline, cancel, 1, rx, |_| {}).await
+}
+
+async fn run_discovery_stream<F>(
+    deadline: tokio::time::Instant,
+    cancel: CastDiscoveryCancel,
+    source_count: usize,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<DiscoveryEvent>,
+    mut on_devices: F,
+) -> Result<Vec<CastDevice>>
+where
+    F: FnMut(&[CastDevice]),
+{
+    // Give tasks a brief moment past the scan deadline to report their final
+    // status; the protocol loops themselves stop at `deadline`.
+    let hard_deadline = deadline + Duration::from_millis(100);
+    let mut remaining = source_count;
     let mut devices = Vec::new();
+    let mut seen = HashSet::new();
     let mut errors = Vec::new();
+    let mut cancelled = false;
 
-    match dlna {
-        Ok(found) => devices.extend(found),
-        Err(err) => errors.push(format!("DLNA discovery failed: {err:#}")),
-    }
-    match chromecast {
-        Ok(found) => devices.extend(found),
-        Err(err) => errors.push(format!("Chromecast discovery failed: {err:#}")),
+    while remaining > 0 {
+        let event = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                break;
+            }
+            _ = tokio::time::sleep_until(hard_deadline) => break,
+            event = rx.recv() => event,
+        };
+        let Some(event) = event else {
+            break;
+        };
+        match event {
+            DiscoveryEvent::Device(device) => {
+                if seen.insert((device.protocol, device.udn.clone())) {
+                    devices.push(device);
+                    on_devices(&devices);
+                }
+            }
+            DiscoveryEvent::Finished { error } => {
+                remaining = remaining.saturating_sub(1);
+                if let Some(error) = error {
+                    errors.push(error);
+                }
+            }
+        }
     }
 
-    if devices.is_empty() && !errors.is_empty() {
+    // Tell any task still running (timeout or user cancellation) to stop.
+    cancel.cancel();
+
+    if devices.is_empty() && !cancelled && !errors.is_empty() {
         bail!("{}", errors.join("; "));
     }
 
     Ok(devices)
 }
 
-pub async fn discover_dlna_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
-    let mut devices = discover_target(&SearchTarget::URN(AV_TRANSPORT.clone()), timeout).await?;
+async fn discover_dlna_streaming(
+    deadline: tokio::time::Instant,
+    cancel: CastDiscoveryCancel,
+    tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>,
+) -> Result<()> {
+    // Search both SSDP targets concurrently. A renderer that only answers the
+    // MediaRenderer device search is still found, and the whole scan stays
+    // within one timeout instead of potentially running two back-to-back.
+    let av_transport = SearchTarget::URN(AV_TRANSPORT.clone());
+    let media_renderer = SearchTarget::URN(MEDIA_RENDERER.clone());
+    let (av, renderer) = tokio::join!(
+        discover_target_streaming(&av_transport, deadline, &cancel, &tx),
+        discover_target_streaming(&media_renderer, deadline, &cancel, &tx),
+    );
+    match (av, renderer) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Err(err), Ok(_)) | (Ok(_), Err(err)) if cancel.is_cancelled() => {
+            tracing::debug!("DLNA discovery cancelled: {err:#}");
+            Ok(())
+        }
+        (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+        (Err(first), Err(_)) => Err(first),
+    }
+}
 
-    if devices.is_empty() {
-        devices = discover_target(&SearchTarget::URN(MEDIA_RENDERER.clone()), timeout).await?;
+async fn discover_target_streaming(
+    search_target: &SearchTarget,
+    deadline: tokio::time::Instant,
+    cancel: &CastDiscoveryCancel,
+    tx: &tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>,
+) -> Result<usize> {
+    const EXTRA_KEYS: &[&str] = &["UDN"];
+
+    if cancel.is_cancelled() {
+        return Ok(0);
+    }
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Ok(0);
     }
 
-    Ok(devices)
+    let stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok(0),
+        result = rupnp::discover_with_properties(search_target, remaining, None, EXTRA_KEYS) => {
+            result.context("SSDP discovery failed")?
+        }
+    };
+    let mut stream = std::pin::pin!(stream);
+    let mut seen = HashSet::new();
+    let mut found = 0;
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            next = stream.next() => next,
+        };
+        let Some(result) = next else {
+            break;
+        };
+        let device = match result {
+            Ok(device) => device,
+            Err(err) => {
+                tracing::debug!("skipping UPnP device: {err:#}");
+                continue;
+            }
+        };
+
+        let Some(device) = cast_device_from_device(device) else {
+            continue;
+        };
+
+        if !seen.insert(device.udn.clone()) {
+            continue;
+        }
+
+        found += 1;
+        if tx.send(DiscoveryEvent::Device(device)).is_err() {
+            break;
+        }
+    }
+
+    Ok(found)
 }
 
-pub async fn discover_chromecast_devices(timeout: Duration) -> Result<Vec<CastDevice>> {
-    tokio::task::spawn_blocking(move || discover_chromecast_blocking(timeout))
-        .await
-        .context("Chromecast discovery task failed")?
-}
-
-fn discover_chromecast_blocking(timeout: Duration) -> Result<Vec<CastDevice>> {
+fn discover_chromecast_blocking_streaming(
+    deadline: tokio::time::Instant,
+    cancel: CastDiscoveryCancel,
+    tx: tokio::sync::mpsc::UnboundedSender<DiscoveryEvent>,
+) -> Result<()> {
     let daemon = mdns_sd::ServiceDaemon::new().context("failed to start mDNS discovery")?;
     let predicate = mdns_sd::IfPredicate::new(|interface| {
         let name = interface.name.as_str();
@@ -1134,17 +1392,24 @@ fn discover_chromecast_blocking(timeout: Duration) -> Result<Vec<CastDevice>> {
     let receiver = daemon
         .browse("_googlecast._tcp.local.")
         .context("failed to browse for Chromecast devices")?;
-    let deadline = std::time::Instant::now() + timeout;
     let mut seen = HashSet::new();
-    let mut devices = Vec::new();
+    let mut found = 0;
 
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if cancel.is_cancelled() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let Ok(event) = receiver.recv_timeout(remaining) else {
-            break;
+        // Slice the wait so a cancelled scan shuts the mDNS daemon down
+        // promptly instead of blocking for the whole timeout.
+        let wait = remaining.min(Duration::from_millis(100));
+        let event = match receiver.recv_timeout(wait) {
+            Ok(event) => event,
+            Err(_) if receiver.is_disconnected() => break,
+            Err(_) => continue,
         };
         let mdns_sd::ServiceEvent::ServiceResolved(service) = event else {
             continue;
@@ -1184,7 +1449,8 @@ fn discover_chromecast_blocking(timeout: Duration) -> Result<Vec<CastDevice>> {
             "chromecast discovery: resolved {:?} at {ip}:{port} id={udn}",
             friendly_name
         );
-        devices.push(CastDevice {
+        found += 1;
+        let device = CastDevice {
             friendly_name,
             udn,
             location: format!("chromecast://{ip}:{port}"),
@@ -1195,12 +1461,15 @@ fn discover_chromecast_blocking(timeout: Duration) -> Result<Vec<CastDevice>> {
             rendering_control: None,
             chromecast_host: Some(ip.to_string()),
             chromecast_port: Some(port),
-        });
+        };
+        if tx.send(DiscoveryEvent::Device(device)).is_err() {
+            break;
+        }
     }
 
     let _ = daemon.shutdown();
-    tracing::info!("chromecast discovery: found {} device(s)", devices.len());
-    Ok(devices)
+    tracing::info!("chromecast discovery: found {} device(s)", found);
+    Ok(())
 }
 
 pub async fn device_from_location(location: &str) -> Result<CastDevice> {
@@ -1274,42 +1543,6 @@ fn cast_device_from_device(device: Device) -> Option<CastDevice> {
         chromecast_host: None,
         chromecast_port: None,
     })
-}
-
-async fn discover_target(
-    search_target: &SearchTarget,
-    timeout: Duration,
-) -> Result<Vec<CastDevice>> {
-    const EXTRA_KEYS: &[&str] = &["UDN"];
-
-    let stream = rupnp::discover_with_properties(search_target, timeout, None, EXTRA_KEYS)
-        .await
-        .context("SSDP discovery failed")?;
-    let mut stream = std::pin::pin!(stream);
-    let mut seen = HashSet::new();
-    let mut devices = Vec::new();
-
-    while let Some(result) = stream.next().await {
-        let device = match result {
-            Ok(device) => device,
-            Err(err) => {
-                tracing::debug!("skipping UPnP device: {err:#}");
-                continue;
-            }
-        };
-
-        let Some(device) = cast_device_from_device(device) else {
-            continue;
-        };
-
-        if !seen.insert(device.udn.clone()) {
-            continue;
-        }
-
-        devices.push(device);
-    }
-
-    Ok(devices)
 }
 
 #[cfg(test)]
