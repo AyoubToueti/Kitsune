@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
                                 None,
                             );
                             println!("Extracting {}...", track.label);
-                            let bytes = extract_subtitle(&source, 0, 0).await?;
+                            let bytes = extract_subtitle(&source, 0, 0.0).await?;
                             bridge.subtitle_cache().insert(cache_key, bytes);
                             chromecast_subtitle_url_for(
                                 &host,

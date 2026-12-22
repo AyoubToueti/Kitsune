@@ -1755,8 +1755,13 @@ Item {
             if (shouldResume && bar.player !== null && url.length > 0) {
                 // Hand the renderer's clock back to libmpv in one loadfile so
                 // there is no visible black flash at 00:00 first.
-                bar.player.command(["loadfile", url, "replace",
-                                    "start=" + String(Math.max(0, resumeAt))])
+                // `start` is set as a property: passed inside `loadfile`,
+                // mpv 0.38+ reads it as the playlist index and rejects the
+                // whole command, leaving the player stopped.
+                bar.player.setProperty("start",
+                                       String(Math.max(0, resumeAt)))
+                bar.player.command(["loadfile", url, "replace"])
+                startReset.restart()
                 bar.triggerOSD("play", "Resumed at " + bar.fmt(resumeAt))
             } else {
                 bar.triggerOSD("cast", "Cast stopped")
@@ -2158,6 +2163,19 @@ Item {
         if (location.length === 0) return
         bar.chooseCastDevice(location, "",
                              bar.castProtocolForLocation(location))
+    }
+
+    // Clears the one-off resume position once the file has loaded, so the
+    // next episode starts from its own beginning.
+    Timer {
+        id: startReset
+        interval: 400
+        repeat: true
+        onTriggered: {
+            if (!bar.player || (bar.player.duration || 0) <= 0) return
+            bar.player.setProperty("start", "none")
+            stop()
+        }
     }
 
     function stopCast(resume) {

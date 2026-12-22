@@ -442,6 +442,10 @@ pub fn remux_args_for_audio(
         args.push("1".into());
         args.push("-ss".into());
         args.push(start_secs.to_string());
+        // Video is copied, so it can only start on a keyframe. Without this
+        // the audio is trimmed to the exact second instead, leaving a gap
+        // that the Chromecast plays straight through: audio ahead of video.
+        args.push("-noaccurate_seek".into());
     }
     let audio_map = audio_stream_index
         .map(|stream_index| format!("0:{stream_index}"))
@@ -470,10 +474,36 @@ pub fn remux_args_for_audio(
     args
 }
 
-pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: u64) -> Vec<String> {
+/// Where a copied video stream really starts when asked to start at
+/// `start_secs`: the timestamp of the keyframe at or before it. Subtitles
+/// must be cut at this same point to line up with the video. Falls back to
+/// `start_secs` if it cannot be read.
+pub async fn keyframe_before(video_url: &str, start_secs: u64) -> f64 {
+    let requested = start_secs as f64;
+    if start_secs == 0 {
+        return requested;
+    }
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-read_intervals"])
+        .arg(format!("{start_secs}%+#1"))
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(video_url)
+        .kill_on_drop(true)
+        .output();
+    let Ok(Ok(output)) = tokio::time::timeout(SUBTITLE_EXTRACT_TIMEOUT, probe).await else {
+        return requested;
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split([',', '\n', '\r'])
+        .find_map(|field| field.parse::<f64>().ok())
+        .filter(|keyframe| *keyframe >= 0.0 && *keyframe <= requested)
+        .unwrap_or(requested)
+}
+
+pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: f64) -> Vec<String> {
     let mut args = vec!["-nostdin".into(), "-hide_banner".into(), "-loglevel".into()];
     args.push("error".into());
-    if start_secs > 0 {
+    if start_secs > 0.0 {
         args.push("-seek_timestamp".into());
         args.push("1".into());
         args.push("-ss".into());
@@ -855,7 +885,7 @@ pub fn remux_body_for_audio(
     spawn_process(command, "ffmpeg")
 }
 
-pub fn subtitle_body(source_url: &str, stream_index: usize, start_secs: u64) -> Result<Body> {
+pub fn subtitle_body(source_url: &str, stream_index: usize, start_secs: f64) -> Result<Body> {
     let mut command = Command::new("ffmpeg");
     command.args(subtitle_args(source_url, stream_index, start_secs));
     spawn_process(command, "ffmpeg")
@@ -864,7 +894,7 @@ pub fn subtitle_body(source_url: &str, stream_index: usize, start_secs: u64) -> 
 pub async fn extract_subtitle(
     source_url: &str,
     stream_index: usize,
-    start_secs: u64,
+    start_secs: f64,
 ) -> Result<Vec<u8>> {
     let output = tokio::time::timeout(
         SUBTITLE_EXTRACT_TIMEOUT,
@@ -1057,7 +1087,9 @@ mod tests {
     fn remux_args_seek_before_input_and_copy_video() {
         let args = remux_args("http://127.0.0.1:1/a", 42);
         let joined = args.join(" ");
-        assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a"));
+        assert!(
+            joined.contains("-seek_timestamp 1 -ss 42 -noaccurate_seek -i http://127.0.0.1:1/a")
+        );
         assert!(joined.contains("-c:v copy"));
         assert!(joined.contains("-c:a aac"));
         assert!(joined.contains("-f mp4 pipe:1"));
@@ -1065,7 +1097,7 @@ mod tests {
 
     #[test]
     fn subtitle_args_map_the_requested_stream() {
-        let args = subtitle_args("http://127.0.0.1:1/a", 3, 42);
+        let args = subtitle_args("http://127.0.0.1:1/a", 3, 42.0);
         let joined = args.join(" ");
         assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a"));
         assert!(joined.contains("-map 0:3"));

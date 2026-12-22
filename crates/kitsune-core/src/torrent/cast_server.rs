@@ -16,8 +16,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use super::ffmpeg;
-use super::pacing::{Pacer, Role};
 use super::http_bridge::{mime_type_for_filename, BridgeStats};
+use super::pacing::{Pacer, Role};
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 const DLNA_CONTENT_FEATURES: &str =
@@ -389,8 +389,11 @@ async fn chromecast_subtitle(
         "chromecast subtitle conversion requested"
     );
 
+    let video_source = ffmpeg::source_url(app.port, torrent_id, path.file_id);
+    let start_at = ffmpeg::keyframe_before(&video_source, start).await;
+
     if matches!(key, SubtitleCacheKey::Embedded { .. }) {
-        return match ffmpeg::subtitle_body(&source, stream_index, start) {
+        return match ffmpeg::subtitle_body(&source, stream_index, start_at) {
             Ok(body) => (StatusCode::OK, response_headers, body).into_response(),
             Err(err) => {
                 tracing::warn!(
@@ -406,7 +409,7 @@ async fn chromecast_subtitle(
         };
     }
 
-    match ffmpeg::extract_subtitle(&source, stream_index, start).await {
+    match ffmpeg::extract_subtitle(&source, stream_index, start_at).await {
         Ok(bytes) => {
             app.subtitle_cache.insert(key, bytes.clone());
             response_headers.insert(

@@ -141,7 +141,14 @@ mod tests {
         let pacer = Pacer::default();
         let start = LEN - MIB;
         let mut follow = pacer
-            .body((1, 0), Role::Follow, tokio::io::repeat(0).take(MIB), start, LEN, CHUNK)
+            .body(
+                (1, 0),
+                Role::Follow,
+                tokio::io::repeat(0).take(MIB),
+                start,
+                LEN,
+                CHUNK,
+            )
             .into_data_stream();
         assert!(take(&mut follow).await.is_some());
     }
