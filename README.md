@@ -166,7 +166,9 @@ Open an episode, then use the cast button in the player controls. Kitsune
 searches the LAN for DLNA MediaRenderers and Chromecast devices over mDNS
 (`_googlecast._tcp.local.`), and also accepts a direct description URL (for
 example `http://192.168.1.20:49152/description.xml`) or a Chromecast address
-(for example `chromecast://192.168.1.20:8009`). Playback starts on the TV at
+(for example `chromecast://192.168.1.20:8009`). Devices appear in the Cast
+menu as soon as they respond while the scan keeps running in the background;
+choosing a device stops the scan at that point. Playback starts on the TV at
 the local player's current timestamp. The local
 video is unloaded while casting and the player area becomes a focused
 remote-control overlay. The regular player bar is hidden; the overlay itself
@@ -174,7 +176,12 @@ shows play/pause, 10-second seek buttons, a draggable timeline with
 elapsed/total time, and **Stop Casting**. Stopping a cast hands the TV's
 current timestamp back to libmpv, which resumes on this device. If the
 renderer resets its clock while stopping, Kitsune falls back to the last
-position it polled or seeked to instead of restarting at 00:00.
+position it polled or seeked to instead of restarting at 00:00. If playback
+ends on the TV on its own (the renderer stops or unloads the media, the
+Chromecast app closes, or the media session goes idle), Kitsune detects it
+within a couple of status polls, clears the casting overlay, and returns to
+the local player at the last known position. Stop Casting always clears the
+local cast even when the TV has already gone away or cannot be reached.
 
 Some DLNA renderers delegate video to another app. BubbleUPnP's Local Renderer,
 for example, uses its configured external video player: VLC accepts remote

@@ -6,6 +6,7 @@ pub mod ffmpeg;
 pub mod http_bridge;
 pub mod lan;
 pub mod magnet;
+mod pacing;
 pub mod ram_storage;
 
 pub use cast_server::{SubtitleCache, SubtitleCacheKey};
@@ -16,7 +17,7 @@ pub use engine::{
 pub use ffmpeg::{
     chromecast_mode, chromecast_mode_with_audio, collect_audio_tracks, collect_subtitle_tracks,
     default_audio_track, default_subtitle_track, extract_subtitle, find_external_subtitle,
-    find_external_subtitles, is_direct_playable_with_audio, keyframe_start_before,
+    find_external_subtitles, is_direct_playable_with_audio, keyframe_before, keyframe_start_before,
     parse_probe_json, probe_url, resolve_audio_selection, resolve_subtitle_selection,
     AudioSelection, AudioTrack, ChromecastMode, EmbeddedAudio, EmbeddedSubtitle, MediaProbe,
     MediaTracks, SubtitleSelection, SubtitleSource, SubtitleTrack,

@@ -19,11 +19,11 @@ use crate::settings::SettingsStore;
 use crate::torrent::{
     api_for, chromecast_embedded_subtitle_url_for, chromecast_mode_with_audio,
     chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
-    collect_subtitle_tracks, default_audio_track, extract_subtitle, keyframe_start_before,
-    local_lan_interface, probe_url, resolve_audio_selection, resolve_subtitle_selection,
-    stream_url_for, AudioSelection, BridgeStats, ChromecastMode, EngineConfig, HttpBridge,
-    MediaTracks, RamBufferConfig, SubtitleCacheKey, SubtitleSelection, SubtitleSource,
-    SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
+    collect_subtitle_tracks, default_audio_track, extract_subtitle, keyframe_before,
+    keyframe_start_before, local_lan_interface, probe_url, resolve_audio_selection,
+    resolve_subtitle_selection, stream_url_for, AudioSelection, BridgeStats, ChromecastMode,
+    EngineConfig, HttpBridge, MediaTracks, RamBufferConfig, SubtitleCacheKey, SubtitleSelection,
+    SubtitleSource, SubtitleTrack, TorrentEngine, TorrentProgress, CAST_PORT_RANGE,
 };
 
 use super::resolve_player;
@@ -1513,7 +1513,15 @@ impl PlayerState {
                                 subtitle = %track.label,
                                 "chromecast external subtitle pre-extraction started"
                             );
-                            let bytes = extract_subtitle(&subtitle_source, 0, subtitle_start)
+                            let video_source = stream_url_for(
+                                "127.0.0.1",
+                                bridge.port(),
+                                torrent_id,
+                                file_idx,
+                                None,
+                            );
+                            let cut_at = keyframe_before(&video_source, subtitle_start).await;
+                            let bytes = extract_subtitle(&subtitle_source, 0, cut_at)
                                 .await
                                 .with_context(|| {
                                     format!(

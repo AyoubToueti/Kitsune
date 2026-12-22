@@ -264,11 +264,19 @@ pub mod qobject {
 
         /// Search the LAN for DLNA renderers and Chromecast devices.
         ///
-        /// Emits `castDevicesReady` with a JSON array of
-        /// `{ name, udn, deviceType, location }`, or `castDiscoveryFailed`.
+        /// Emits `castDevicesReady` with a cumulative JSON array of
+        /// `{ name, udn, deviceType, location }` as devices are found,
+        /// then `castDiscoveryFinished` when the scan ends. Emits
+        /// `castDiscoveryFailed` if nothing was found and discovery failed.
         #[qinvokable]
         #[cxx_name = "discoverCastDevices"]
         fn discover_cast_devices(self: Pin<&mut Self>);
+
+        /// Stop an in-flight renderer discovery scan, e.g. once a device has
+        /// been selected.
+        #[qinvokable]
+        #[cxx_name = "stopCastDiscovery"]
+        fn stop_cast_discovery(self: Pin<&mut Self>);
 
         /// Firewall and discovery help for the configured cast port range.
         ///
@@ -1046,10 +1054,15 @@ pub mod qobject {
         #[cxx_name = "streamUrlFailed"]
         fn stream_url_failed(self: Pin<&mut Self>, message: QString);
 
-        /// Renderers found on the LAN, as a JSON array.
+        /// Renderers found on the LAN so far, as a cumulative JSON array.
         #[qsignal]
         #[cxx_name = "castDevicesReady"]
         fn cast_devices_ready(self: Pin<&mut Self>, json: QString);
+
+        /// Renderer discovery finished (timeout reached or cancelled).
+        #[qsignal]
+        #[cxx_name = "castDiscoveryFinished"]
+        fn cast_discovery_finished(self: Pin<&mut Self>);
 
         /// Renderer discovery failed (no network, no usable LAN address, ...).
         #[qsignal]
@@ -1109,12 +1122,20 @@ pub mod qobject {
         #[cxx_name = "castFailed"]
         fn cast_failed(self: Pin<&mut Self>, message: QString);
 
-        /// The active cast was stopped. `position_secs` is the renderer's last
-        /// reported position, or the last cached/seeked position when the
-        /// renderer resets its clock during Stop.
+        /// The active cast was stopped by the user or by navigation.
+        /// `position_secs` is the renderer's last reported position, or the
+        /// last cached/seeked position when the renderer resets its clock
+        /// during Stop.
         #[qsignal]
         #[cxx_name = "castStopped"]
         fn cast_stopped(self: Pin<&mut Self>, position_secs: f64);
+
+        /// The TV stopped playback on its own, closed the cast app, or stopped
+        /// answering. `reason` is a short tag: "stopped", "finished",
+        /// "interrupted", "app_closed", "failed" or "unreachable".
+        #[qsignal]
+        #[cxx_name = "castRemoteEnded"]
+        fn cast_remote_ended(self: Pin<&mut Self>, position_secs: f64, reason: QString);
 
         /// The play fell back to RAM because the disk was too full.
         ///
@@ -1250,7 +1271,9 @@ use cxx_qt_lib::QString;
 
 use kitsune_core::auth::LastPlayedStore;
 use kitsune_core::auth::{flow, TokenStore};
-use kitsune_core::cast::{CastLoadOptions, CastManager, CastSession, MediaDetails};
+use kitsune_core::cast::{
+    CastDiscoveryCancel, CastLoadOptions, CastManager, CastSession, MediaDetails,
+};
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
@@ -1297,7 +1320,21 @@ struct ActiveCast {
     name: String,
     session: Arc<CastSession>,
     stopping: bool,
+    started_at: std::time::Instant,
+    seen_active: bool,
+    ended_strikes: u8,
+    unreachable_strikes: u8,
 }
+
+/// Consecutive status polls that must report the same condition before the
+/// local cast is torn down. This keeps a single transient STOPPED/IDLE reading
+/// during a seek or startup from ending a healthy cast.
+const CAST_END_CONFIRM_POLLS: u8 = 2;
+const CAST_UNREACHABLE_POLLS: u8 = 3;
+/// Grace period after start during which STOPPED/IDLE (or a failed first
+/// status read) is ignored until playback has actually been seen active.
+const CAST_START_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+const CAST_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 fn active_cast_session(
     slot: &Arc<std::sync::Mutex<Option<ActiveCast>>>,
@@ -1327,6 +1364,37 @@ struct CastDeviceJson {
     device_type: String,
     location: String,
     protocol: String,
+}
+
+fn cast_devices_json(devices: &[kitsune_core::cast::CastDevice]) -> String {
+    let rows: Vec<CastDeviceJson> = devices
+        .iter()
+        .map(|device| CastDeviceJson {
+            name: device.friendly_name.clone(),
+            udn: device.udn.clone(),
+            device_type: device.device_type.clone(),
+            location: device.location.clone(),
+            protocol: device.protocol.as_str().to_string(),
+        })
+        .collect();
+    serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
+}
+
+fn cancel_cast_discovery(
+    epoch: &AtomicU64,
+    slot: &std::sync::Mutex<Option<(u64, CastDiscoveryCancel)>>,
+) -> bool {
+    epoch.fetch_add(1, Ordering::SeqCst);
+    let handle = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some((_, cancel)) = handle {
+        cancel.cancel();
+        true
+    } else {
+        false
+    }
 }
 
 /// A cast request from QML.
@@ -1424,6 +1492,12 @@ pub struct BackendRust {
     /// superseded (the popup closed, another device was picked) and stop the
     /// renderer it just started instead of reviving a stale cast.
     cast_epoch: Arc<AtomicU64>,
+    /// Bumped whenever discovery starts or is cancelled so a stale scan cannot
+    /// keep updating the device list after the reader picked a device.
+    cast_discovery_epoch: Arc<AtomicU64>,
+    /// Cancellation handle for the discovery currently in flight, paired with
+    /// the epoch that owns it.
+    cast_discovery_cancel: Arc<std::sync::Mutex<Option<(u64, CastDiscoveryCancel)>>>,
     /// The work the reader most recently opened, for the Continue Watching
     /// sort and the resume disc.
     last_played: Arc<LastPlayedStore>,
@@ -1559,6 +1633,8 @@ impl Default for BackendRust {
             player: Arc::new(PlayerState::with_settings(settings.clone())),
             active_cast: Arc::new(std::sync::Mutex::new(None)),
             cast_epoch: Arc::new(AtomicU64::new(0)),
+            cast_discovery_epoch: Arc::new(AtomicU64::new(0)),
+            cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
             indexers: Arc::new(IndexerRegistry::new()),
             releases: Arc::new(ReleaseCache::new()),
@@ -3202,36 +3278,76 @@ impl qobject::Backend {
     fn discover_cast_devices(self: Pin<&mut Self>) {
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
+        let discovery_epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let discovery_cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        let token = discovery_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let cancel = CastDiscoveryCancel::new();
+        {
+            let mut slot = discovery_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, previous)) = slot.replace((token, cancel.clone())) {
+                previous.cancel();
+            }
+        }
 
         runtime.spawn(async move {
-            match CastManager::new()
-                .discover_devices(std::time::Duration::from_secs(5))
-                .await
-            {
-                Ok(devices) => {
-                    let rows: Vec<CastDeviceJson> = devices
-                        .into_iter()
-                        .map(|device| CastDeviceJson {
-                            name: device.friendly_name,
-                            udn: device.udn,
-                            device_type: device.device_type,
-                            location: device.location,
-                            protocol: device.protocol.as_str().to_string(),
-                        })
-                        .collect();
-                    let json = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.cast_devices_ready(QString::from(&json)));
-                }
-                Err(err) => {
-                    tracing::warn!("cast discovery failed: {err:#}");
-                    let message = err.to_string();
-                    let _ = qt_thread.queue(move |qobject| {
-                        qobject.cast_discovery_failed(QString::from(&message))
-                    });
+            let callback_thread = qt_thread.clone();
+            let callback_epoch = Arc::clone(&discovery_epoch);
+            let result = CastManager::new()
+                .discover_devices_streaming(
+                    std::time::Duration::from_secs(5),
+                    cancel.clone(),
+                    move |devices| {
+                        if callback_epoch.load(Ordering::SeqCst) != token {
+                            return;
+                        }
+                        let json = cast_devices_json(devices);
+                        let thread = callback_thread.clone();
+                        let _ = thread
+                            .queue(move |qobject| qobject.cast_devices_ready(QString::from(&json)));
+                    },
+                )
+                .await;
+
+            let current = discovery_epoch.load(Ordering::SeqCst) == token;
+            if current {
+                match result {
+                    Ok(devices) => {
+                        let json = cast_devices_json(&devices);
+                        let _ = qt_thread.queue(move |mut qobject| {
+                            qobject.as_mut().cast_devices_ready(QString::from(&json));
+                            qobject.as_mut().cast_discovery_finished();
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("cast discovery failed: {err:#}");
+                        let message = err.to_string();
+                        let _ = qt_thread.queue(move |qobject| {
+                            qobject.cast_discovery_failed(QString::from(&message))
+                        });
+                    }
                 }
             }
+
+            let mut slot = discovery_cancel
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|(slot_token, _)| *slot_token == token)
+            {
+                slot.take();
+            }
         });
+    }
+
+    fn stop_cast_discovery(self: Pin<&mut Self>) {
+        let epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        if cancel_cast_discovery(&epoch, &cancel) {
+            self.cast_discovery_finished();
+        }
     }
 
     fn get_cast_help(self: Pin<&mut Self>) {
@@ -3369,6 +3485,11 @@ impl qobject::Backend {
         let player = Arc::clone(&self.rust().player);
         let active_cast = Arc::clone(&self.rust().active_cast);
         let cast_epoch = Arc::clone(&self.rust().cast_epoch);
+        let discovery_epoch = Arc::clone(&self.rust().cast_discovery_epoch);
+        let discovery_cancel = Arc::clone(&self.rust().cast_discovery_cancel);
+        if cancel_cast_discovery(&discovery_epoch, &discovery_cancel) {
+            self.cast_discovery_finished();
+        }
         let token = cast_epoch.fetch_add(1, Ordering::SeqCst) + 1;
 
         runtime.spawn(async move {
@@ -3471,6 +3592,10 @@ impl qobject::Backend {
                             name: name.clone(),
                             session: Arc::clone(&session),
                             stopping: false,
+                            started_at: std::time::Instant::now(),
+                            seen_active: false,
+                            ended_strikes: 0,
+                            unreachable_strikes: 0,
                         });
                     }
 
@@ -3580,49 +3705,50 @@ impl qobject::Backend {
             // The core reads the renderer clock and sends Stop in one
             // serialized action, falling back to the last polled/seeked
             // position if the renderer resets RelTime to zero on Stop.
-            let result = session.stop_and_report().await;
+            //
+            // A failed or unreachable renderer must never keep the local cast
+            // alive: once the user asks to stop, the overlay and active session
+            // are always cleared. The remote Stop is best-effort within a
+            // bounded timeout so a dead TV cannot wedge the button.
+            let result = tokio::time::timeout(CAST_STOP_TIMEOUT, session.stop_and_report()).await;
+            let (position_secs, remote_error) = match result {
+                Ok(Ok(position)) => (position, None),
+                Ok(Err(err)) => (session.last_known_position_secs(), Some(err.to_string())),
+                Err(_) => (
+                    session.last_known_position_secs(),
+                    Some(format!(
+                        "renderer stop timed out after {}s",
+                        CAST_STOP_TIMEOUT.as_secs()
+                    )),
+                ),
+            };
+            if let Some(err) = remote_error {
+                tracing::warn!(
+                    "cast stop on {name} did not reach the renderer; clearing locally: {err}"
+                );
+            }
 
-            match result {
-                Ok(position_secs) => {
-                    let position = position_secs as f64;
-                    let still_current = cast_epoch.load(Ordering::SeqCst) == token;
-                    let cleared = active_cast
-                        .lock()
-                        .ok()
-                        .map(|mut slot| {
-                            let matches = slot
-                                .as_ref()
-                                .map(|cast| {
-                                    cast.location == location
-                                        && Arc::ptr_eq(&cast.session, &session)
-                                })
-                                .unwrap_or(false);
-                            if matches {
-                                *slot = None;
-                            }
-                            matches
+            let position = position_secs as f64;
+            let still_current = cast_epoch.load(Ordering::SeqCst) == token;
+            let cleared = active_cast
+                .lock()
+                .ok()
+                .map(|mut slot| {
+                    let matches = slot
+                        .as_ref()
+                        .map(|cast| {
+                            cast.location == location && Arc::ptr_eq(&cast.session, &session)
                         })
                         .unwrap_or(false);
-                    if still_current && cleared {
-                        tracing::info!("cast stopped on {name} at {position}s");
-                        let _ = qt_thread.queue(move |qobject| qobject.cast_stopped(position));
+                    if matches {
+                        *slot = None;
                     }
-                }
-                Err(err) => {
-                    if let Ok(mut slot) = active_cast.lock() {
-                        if let Some(cast) = slot.as_mut() {
-                            if cast.location == location && Arc::ptr_eq(&cast.session, &session) {
-                                cast.stopping = false;
-                            }
-                        }
-                    }
-                    if cast_epoch.load(Ordering::SeqCst) == token {
-                        let message = err.to_string();
-                        tracing::warn!("cast stop failed: {message}");
-                        let _ = qt_thread
-                            .queue(move |qobject| qobject.cast_failed(QString::from(&message)));
-                    }
-                }
+                    matches
+                })
+                .unwrap_or(false);
+            if still_current && cleared {
+                tracing::info!("cast stopped on {name} at {position}s");
+                let _ = qt_thread.queue(move |qobject| qobject.cast_stopped(position));
             }
         });
     }
@@ -3723,13 +3849,107 @@ impl qobject::Backend {
     }
 
     fn get_cast_status(self: Pin<&mut Self>) {
-        let Some(session) = active_cast_session(&self.rust().active_cast) else {
-            return;
-        };
+        let active_cast = Arc::clone(&self.rust().active_cast);
+        let cast_epoch = Arc::clone(&self.rust().cast_epoch);
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
+        let Some(session) = active_cast_session(&active_cast) else {
+            let _ = qt_thread
+                .queue(|qobject| qobject.cast_status_ready(QString::from("{\"stale\":true}")));
+            return;
+        };
+
         runtime.spawn(async move {
             let snapshot = session.snapshot().await;
+            let mut auto_end: Option<(String, String, f64)> = None;
+            let still_active = {
+                let mut slot = match active_cast.lock() {
+                    Ok(slot) => slot,
+                    Err(_) => {
+                        let _ = qt_thread.queue(|qobject| {
+                            qobject.cast_status_ready(QString::from("{\"stale\":true}"))
+                        });
+                        return;
+                    }
+                };
+                let mut clear = false;
+                let active = match slot.as_mut() {
+                    Some(cast) if Arc::ptr_eq(&cast.session, &session) && !cast.stopping => {
+                        let active_state = snapshot.status_ok
+                            && snapshot.remote_ended.is_none()
+                            && (snapshot.state.contains("PLAYING")
+                                || snapshot.state.contains("PAUSED")
+                                || snapshot.state.contains("BUFFERING")
+                                || snapshot.state.contains("TRANSITIONING"));
+                        if active_state {
+                            cast.seen_active = true;
+                        }
+                        let in_grace =
+                            !cast.seen_active && cast.started_at.elapsed() < CAST_START_GRACE;
+
+                        if snapshot.remote_ended.is_some() {
+                            cast.unreachable_strikes = 0;
+                            if in_grace {
+                                cast.ended_strikes = 0;
+                            } else {
+                                cast.ended_strikes = cast.ended_strikes.saturating_add(1);
+                                if cast.ended_strikes >= CAST_END_CONFIRM_POLLS {
+                                    let reason = snapshot
+                                        .remote_ended
+                                        .map(|reason| reason.as_str().to_string())
+                                        .unwrap_or_else(|| "stopped".to_string());
+                                    let position = session
+                                        .last_known_position_secs()
+                                        .max(snapshot.last_known_position_secs)
+                                        as f64;
+                                    auto_end = Some((cast.name.clone(), reason, position));
+                                    clear = true;
+                                }
+                            }
+                        } else if !snapshot.status_ok {
+                            cast.ended_strikes = 0;
+                            if !in_grace {
+                                cast.unreachable_strikes =
+                                    cast.unreachable_strikes.saturating_add(1);
+                                if cast.unreachable_strikes >= CAST_UNREACHABLE_POLLS {
+                                    let position = session.last_known_position_secs() as f64;
+                                    auto_end = Some((
+                                        cast.name.clone(),
+                                        "unreachable".to_string(),
+                                        position,
+                                    ));
+                                    clear = true;
+                                }
+                            }
+                        } else {
+                            cast.ended_strikes = 0;
+                            cast.unreachable_strikes = 0;
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+                if clear {
+                    *slot = None;
+                }
+                active
+            };
+
+            if let Some((name, reason, position)) = auto_end {
+                cast_epoch.fetch_add(1, Ordering::SeqCst);
+                tracing::info!("cast ended on {name}: {reason} at {position}s");
+                let reason_for_signal = reason;
+                let _ = qt_thread.queue(move |qobject| {
+                    qobject.cast_remote_ended(position, QString::from(&reason_for_signal))
+                });
+                return;
+            }
+            if !still_active {
+                let _ = qt_thread
+                    .queue(|qobject| qobject.cast_status_ready(QString::from("{\"stale\":true}")));
+                return;
+            }
+
             let position_secs = snapshot
                 .position_secs
                 .map(|secs| secs as f64)

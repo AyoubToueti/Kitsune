@@ -322,6 +322,7 @@ Item {
                 }
                 deviceName: playerBar.castDeviceName
                 connecting: playerBar.castConnecting
+                busy: playerBar.castBusy
                 paused: playerBar.castActive && playerBar.castPaused
                 controllable: playerBar.castActive
                 position: playerBar.pos()
