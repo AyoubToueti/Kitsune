@@ -15,8 +15,8 @@ use anyhow::{ensure, Context, Result};
 use kitsune_core::torrent::{
     api_for, chromecast_embedded_subtitle_url_for, chromecast_stream_url_for,
     chromecast_stream_url_for_audio, chromecast_subtitle_url_for, collect_audio_tracks,
-    collect_subtitle_tracks, keyframe_start_before, probe_url, stream_url_for, EngineConfig,
-    HttpBridge, SubtitleSource, TorrentEngine,
+    collect_subtitle_tracks, extract_subtitle, keyframe_start_before, probe_url, stream_url_for,
+    EngineConfig, HttpBridge, SubtitleSource, TorrentEngine,
 };
 
 const TITLE: &str = "Kitsune chromecast test.mkv";
@@ -96,6 +96,34 @@ fn generate_media(dir: &std::path::Path) -> Result<()> {
         .context("ffmpeg is required for the Chromecast bridge test")?;
     ensure!(status.success(), "ffmpeg failed to generate the test media");
     Ok(())
+}
+
+/// The longest stretch between two consecutive audio packets, in seconds.
+fn largest_audio_gap(path: &std::path::Path) -> Result<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .context("ffprobe is required for the Chromecast bridge test")?;
+    ensure!(
+        output.status.success(),
+        "ffprobe failed to list audio packets"
+    );
+    let times: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches(',').parse().ok())
+        .collect();
+    ensure!(times.len() > 1, "remux produced no audio");
+    Ok(times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max))
 }
 
 async fn wait_until_seeded(handle: &librqbit::ManagedTorrent) -> Result<()> {
@@ -445,7 +473,57 @@ async fn chromecast_remux_and_subtitle_routes_serve_media() -> Result<()> {
         "seeked embedded subtitle dropped the cue at the offset: {seek_embedded_vtt:?}"
     );
 
+    // Mid-episode cast from between two keyframes (they fall every 2 s).
+    // Audio must start with the video and continue without a hole.
+    let mid_url = chromecast_stream_url_for("127.0.0.1", bridge.port(), id, video_idx, 3);
+    let mid = client.get(&mid_url).send().await?;
+    ensure!(mid.status() == 200, "mid-GOP GET must answer 200");
+    let mid_path = tmp.path().join("mid-gop.mp4");
+    std::fs::write(&mid_path, mid.bytes().await?)?;
+    let gap = largest_audio_gap(&mid_path)?;
+    ensure!(gap < 0.2, "mid-GOP remux has a {gap:.3}s hole in its audio");
+
+    // Subtitles must be cut where the video really starts (2 s, not 3 s), so
+    // the cue at 4 s of the episode shows at 2 s of the cast.
+    for url in [
+        chromecast_embedded_subtitle_url_for(
+            "127.0.0.1",
+            bridge.port(),
+            id,
+            video_idx,
+            3,
+            embedded_index,
+        ),
+        chromecast_subtitle_url_for("127.0.0.1", bridge.port(), id, video_idx, 3, subtitle_idx),
+    ] {
+        let vtt = client.get(&url).send().await?.text().await?;
+        ensure!(
+            vtt.contains("00:02.000 --> 00:03.500\nThird cue"),
+            "mid-GOP subtitles are out of step with the video: {vtt:?}"
+        );
+    }
+
     bridge.shutdown();
     engine.stop().await;
+    Ok(())
+}
+
+/// Seeking into the middle of a line must not push the later ones back.
+#[tokio::test]
+#[ignore = "spawns ffmpeg; run explicitly"]
+async fn seeked_subtitles_keep_their_timing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("cues.srt");
+    std::fs::write(
+        &path,
+        "1\n00:00:02,000 --> 00:00:03,500\nSpanning\n\n\
+         2\n00:00:04,000 --> 00:00:05,500\nLater\n",
+    )?;
+    let vtt = extract_subtitle(path.to_str().context("non-UTF8 temp path")?, 0, 3.0).await?;
+    let vtt = String::from_utf8(vtt)?.replace('\r', "");
+    ensure!(
+        vtt.contains("00:01.000 --> 00:02.500\nLater"),
+        "cue timing shifted after a seek: {vtt:?}"
+    );
     Ok(())
 }

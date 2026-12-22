@@ -509,9 +509,15 @@ pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: f64) -> 
         args.push("-ss".into());
         args.push(start_secs.to_string());
     }
+    args.extend(["-i".into(), source_url.to_string()]);
+    if start_secs > 0.0 {
+        // The input seek can still hand over a line from before the start.
+        // ffmpeg would then shift every cue later to keep that one at zero or
+        // above; dropping it on the output side keeps the timing true.
+        args.push("-ss".into());
+        args.push("0".into());
+    }
     args.extend([
-        "-i".into(),
-        source_url.to_string(),
         "-map".into(),
         format!("0:{stream_index}"),
         "-c:s".into(),
@@ -1099,7 +1105,7 @@ mod tests {
     fn subtitle_args_map_the_requested_stream() {
         let args = subtitle_args("http://127.0.0.1:1/a", 3, 42.0);
         let joined = args.join(" ");
-        assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a"));
+        assert!(joined.contains("-seek_timestamp 1 -ss 42 -i http://127.0.0.1:1/a -ss 0"));
         assert!(joined.contains("-map 0:3"));
         assert!(joined.contains("-f webvtt pipe:1"));
     }
