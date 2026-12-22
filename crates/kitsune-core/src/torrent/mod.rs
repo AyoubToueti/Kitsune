@@ -6,6 +6,7 @@ pub mod ffmpeg;
 pub mod http_bridge;
 pub mod lan;
 pub mod magnet;
+mod pacing;
 pub mod ram_storage;
 
 pub use cast_server::{SubtitleCache, SubtitleCacheKey};

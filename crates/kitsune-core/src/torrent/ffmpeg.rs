@@ -486,6 +486,9 @@ pub fn subtitle_args(source_url: &str, stream_index: usize, start_secs: u64) -> 
         format!("0:{stream_index}"),
         "-c:s".into(),
         "webvtt".into(),
+        // Hand each cue over as it is read, not when a 32 KiB buffer fills.
+        "-flush_packets".into(),
+        "1".into(),
         "-f".into(),
         "webvtt".into(),
         "pipe:1".into(),

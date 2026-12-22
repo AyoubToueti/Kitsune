@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use super::ffmpeg;
+use super::pacing::{Pacer, Role};
 use super::http_bridge::{mime_type_for_filename, BridgeStats};
 
 const READ_CHUNK_BYTES: usize = 64 * 1024;
@@ -34,6 +35,11 @@ struct StreamPath {
 struct ChromecastPath {
     id: TorrentIdOrHash,
     file_id: usize,
+}
+
+#[derive(Default, Deserialize)]
+struct PaceQuery {
+    pace: Option<Role>,
 }
 
 #[derive(Default, Deserialize)]
@@ -80,6 +86,7 @@ struct AppState {
     stats: Arc<BridgeStats>,
     port: u16,
     subtitle_cache: Arc<SubtitleCache>,
+    pacer: Pacer,
 }
 
 pub fn router(
@@ -108,6 +115,7 @@ pub fn router(
             stats,
             port,
             subtitle_cache,
+            pacer: Pacer::default(),
         })
 }
 
@@ -121,11 +129,13 @@ async fn root() -> impl IntoResponse {
 async fn stream(
     State(app): State<AppState>,
     Path(path): Path<StreamPath>,
+    Query(query): Query<PaceQuery>,
     method: Method,
     headers: HeaderMap,
 ) -> Response {
     app.stats.note_stream_request();
-    match stream_response(&app.api, &path, &method, &headers, None, true).await {
+    let pace = query.pace.map(|role| (&app.pacer, role));
+    match stream_response(&app.api, &path, &method, &headers, None, true, pace).await {
         Ok(response) => response,
         Err((status, message)) => (status, message).into_response(),
     }
@@ -182,6 +192,7 @@ async fn chromecast_stream_impl(
     };
     let filename = file_name(&app.api, id, file_id).unwrap_or_default();
     let source = ffmpeg::source_url(app.port, torrent_id, file_id);
+    app.pacer.reset((torrent_id, file_id));
     tracing::info!(
         torrent = torrent_id,
         file = file_id,
@@ -236,15 +247,25 @@ async fn chromecast_stream_impl(
             file_id: file_id,
             filename: Some(filename),
         };
-        return match stream_response(&app.api, &path, &method, &headers, Some("video/mp4"), false)
-            .await
+        let pace = Some((&app.pacer, Role::Lead));
+        return match stream_response(
+            &app.api,
+            &path,
+            &method,
+            &headers,
+            Some("video/mp4"),
+            false,
+            pace,
+        )
+        .await
         {
             Ok(response) => response,
             Err((status, message)) => (status, message).into_response(),
         };
     }
 
-    match ffmpeg::remux_body_for_audio(&source, start, audio_stream_index) {
+    let video_source = format!("{source}?pace=lead");
+    match ffmpeg::remux_body_for_audio(&video_source, start, audio_stream_index) {
         Ok(body) => {
             tracing::info!(
                 torrent = torrent_id,
@@ -348,7 +369,10 @@ async fn chromecast_subtitle(
 
     let (source, stream_index) = match key {
         SubtitleCacheKey::Embedded { stream_index, .. } => (
-            ffmpeg::source_url(app.port, torrent_id, path.file_id),
+            format!(
+                "{}?pace=follow",
+                ffmpeg::source_url(app.port, torrent_id, path.file_id)
+            ),
             stream_index,
         ),
         SubtitleCacheKey::External {
@@ -428,6 +452,7 @@ async fn stream_response(
     headers: &HeaderMap,
     content_type_override: Option<&str>,
     dlna: bool,
+    pace: Option<(&Pacer, Role)>,
 ) -> Result<Response, (StatusCode, String)> {
     let mut stream = api.api_stream(path.id, path.file_id).await.map_err(|err| {
         (
@@ -497,6 +522,18 @@ async fn stream_response(
             .seek(SeekFrom::Start(start))
             .await
             .map_err(|err| (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+    }
+
+    if let (Some((pacer, role)), Some(torrent_id)) = (pace, torrent_id(path.id)) {
+        let body = pacer.body(
+            (torrent_id, path.file_id),
+            role,
+            stream.take(length),
+            start,
+            file_len,
+            READ_CHUNK_BYTES,
+        );
+        return Ok((status, response_headers, body).into_response());
     }
 
     if range.is_some() {
