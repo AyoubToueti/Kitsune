@@ -156,6 +156,16 @@ Item {
         onTriggered: bar.tickCastClock()
     }
 
+    // A status request should always be answered by the backend now, but if
+    // one is ever lost the poll loop must not stay blocked forever.
+    Timer {
+        id: castStatusWatchdog
+        interval: 7000
+        repeat: false
+        running: bar.castStatusPending && bar.castActive
+        onTriggered: bar.castStatusPending = false
+    }
+
     Timer {
         id: castErrorClear
         interval: 8000
@@ -1621,6 +1631,7 @@ Item {
             bar.castBusy = false
             bar.castConnecting = false
             bar.castActive = true
+            bar.castStatusPending = false
             bar.clearCastSelection()
             bar.castTracksLoading = false
             bar.castDeviceName = name
@@ -1690,6 +1701,8 @@ Item {
             bar.castStatusPending = false
             try {
                 const status = JSON.parse(json) || {}
+                if (status.stale === true) return
+                if (!bar.castActive) return
                 const stale = Date.now() < bar.castStatusGuardUntil
                 if (!stale
                         && status.positionSecs !== undefined
@@ -1717,55 +1730,23 @@ Item {
         }
 
         function onCastStopped(positionSecs) {
-            const resumeAt = (positionSecs > 0)
-                            ? positionSecs
-                            : (bar.castLastPosition > 0
-                               ? bar.castLastPosition
-                               : (positionSecs >= 0 ? positionSecs : 0))
-            const shouldResume = bar.castResumeOnStop && bar.castLocalStopped
-            const url = bar.playingUrl
+            bar.finishCast(positionSecs, bar.castResumeOnStop, "Cast stopped")
+        }
 
-            bar.castBusy = false
-            bar.castActive = false
-            bar.castConnecting = false
-            bar.clearCastSelection()
-            bar.castDeviceName = ""
-            bar.castPendingName = ""
-            bar.castError = ""
-            bar.castWarning = ""
-            bar.castReachable = false
-            bar.castTestUrl = ""
-            bar.castHelpSummary = ""
-            bar.castHelpCommands = []
-            bar.castPaused = false
-            bar.castDuration = 0
-            bar.castPosition = 0
-            bar.castLastPosition = 0
-            bar.castVolumeSupported = true
-            bar.castStatusPending = false
-            bar.castDisplayPosition = 0
-            bar.castClockAnchor = 0
-            bar.castClockStartedAt = 0
-            bar.castStatusGuardUntil = 0
-            bar.castResumeOnStop = false
-            bar.castLocalStopped = false
-            castErrorClear.stop()
-            if (castPopup.visible) castPopup.close()
-
-            if (shouldResume && bar.player !== null && url.length > 0) {
-                // Hand the renderer's clock back to libmpv in one loadfile so
-                // there is no visible black flash at 00:00 first.
-                // `start` is set as a property: passed inside `loadfile`,
-                // mpv 0.38+ reads it as the playlist index and rejects the
-                // whole command, leaving the player stopped.
-                bar.player.setProperty("start",
-                                       String(Math.max(0, resumeAt)))
-                bar.player.command(["loadfile", url, "replace"])
-                startReset.restart()
-                bar.triggerOSD("play", "Resumed at " + bar.fmt(resumeAt))
-            } else {
-                bar.triggerOSD("cast", "Cast stopped")
-            }
+        function onCastRemoteEnded(positionSecs, reason) {
+            if (!bar.castActive && !bar.castConnecting) return
+            let message = "Playback ended on TV"
+            if (reason === "finished")
+                message = "Playback finished on TV"
+            else if (reason === "app_closed")
+                message = "The TV closed the cast app"
+            else if (reason === "unreachable")
+                message = "Lost connection to TV"
+            else if (reason === "failed")
+                message = "Playback failed on TV"
+            else if (reason === "interrupted")
+                message = "Playback was interrupted on TV"
+            bar.finishCast(positionSecs, reason !== "finished", message)
         }
     }
 
@@ -2178,10 +2159,66 @@ Item {
         }
     }
 
+    function finishCast(positionSecs, allowResume, message) {
+        const resumeAt = (positionSecs > 0)
+                        ? positionSecs
+                        : (bar.castLastPosition > 0
+                           ? bar.castLastPosition
+                           : (positionSecs >= 0 ? positionSecs : 0))
+        const shouldResume = allowResume && bar.castLocalStopped
+        const url = bar.playingUrl
+
+        bar.castBusy = false
+        bar.castActive = false
+        bar.castConnecting = false
+        bar.clearCastSelection()
+        bar.castDeviceName = ""
+        bar.castPendingName = ""
+        bar.castError = ""
+        bar.castWarning = ""
+        bar.castReachable = false
+        bar.castTestUrl = ""
+        bar.castHelpSummary = ""
+        bar.castHelpCommands = []
+        bar.castPaused = false
+        bar.castDuration = 0
+        bar.castPosition = 0
+        bar.castLastPosition = 0
+        bar.castVolumeSupported = true
+        bar.castStatusPending = false
+        bar.castDisplayPosition = 0
+        bar.castClockAnchor = 0
+        bar.castClockStartedAt = 0
+        bar.castStatusGuardUntil = 0
+        bar.castResumeOnStop = false
+        bar.castLocalStopped = false
+        castErrorClear.stop()
+        if (castPopup.visible) castPopup.close()
+
+        if (shouldResume && bar.player !== null && url.length > 0) {
+            // Hand the renderer's clock back to libmpv in one loadfile so
+            // there is no visible black flash at 00:00 first.
+            // `start` is set as a property: passed inside `loadfile`,
+            // mpv 0.38+ reads it as the playlist index and rejects the
+            // whole command, leaving the player stopped.
+            bar.player.setProperty("start",
+                                   String(Math.max(0, resumeAt)))
+            bar.player.command(["loadfile", url, "replace"])
+            startReset.restart()
+            const label = (message.length > 0 && message !== "Cast stopped")
+                          ? message
+                          : "Resumed at " + bar.fmt(resumeAt)
+            bar.triggerOSD("play", label)
+        } else {
+            bar.triggerOSD("cast", message.length > 0 ? message : "Cast stopped")
+        }
+    }
+
     function stopCast(resume) {
         if (bar.backend === null
                 || (!bar.castActive && !bar.castBusy && !bar.castConnecting))
             return
+        if (bar.castActive && bar.castBusy) return
         bar.castResumeOnStop = resume !== false
         bar.castBusy = true
         bar.castError = ""
@@ -3207,7 +3244,7 @@ Item {
                         id: stopCastLabel
                         anchors.centerIn: parent
                         text: bar.castConnecting ? "Cancel Casting"
-                                                 : "Stop Casting"
+                              : (bar.castBusy ? "Stopping…" : "Stop Casting")
                         color: stopCastMouse.containsMouse
                                ? Theme.healthRed : Theme.inkMuted
                         font.pixelSize: 10
@@ -3218,6 +3255,7 @@ Item {
                         id: stopCastMouse
                         anchors.fill: parent
                         hoverEnabled: true
+                        enabled: !bar.castBusy || bar.castConnecting
                         cursorShape: Qt.PointingHandCursor
                         onClicked: bar.stopCast()
                     }

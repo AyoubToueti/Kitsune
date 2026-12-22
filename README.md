@@ -174,7 +174,12 @@ shows play/pause, 10-second seek buttons, a draggable timeline with
 elapsed/total time, and **Stop Casting**. Stopping a cast hands the TV's
 current timestamp back to libmpv, which resumes on this device. If the
 renderer resets its clock while stopping, Kitsune falls back to the last
-position it polled or seeked to instead of restarting at 00:00.
+position it polled or seeked to instead of restarting at 00:00. If playback
+ends on the TV on its own (the renderer stops or unloads the media, the
+Chromecast app closes, or the media session goes idle), Kitsune detects it
+within a couple of status polls, clears the casting overlay, and returns to
+the local player at the last known position. Stop Casting always clears the
+local cast even when the TV has already gone away or cannot be reached.
 
 Some DLNA renderers delegate video to another app. BubbleUPnP's Local Renderer,
 for example, uses its configured external video player: VLC accepts remote

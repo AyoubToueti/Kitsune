@@ -13,6 +13,7 @@ Item {
     property string episodeTitle: ""
     property string deviceName: ""
     property bool connecting: false
+    property bool busy: false
     property bool paused: false
     property bool controllable: true
     property string error: ""
@@ -485,7 +486,9 @@ Item {
             Text {
                 id: stopLabel
                 anchors.centerIn: parent
-                text: root.connecting ? "CANCEL CASTING" : "STOP CASTING"
+                text: root.connecting
+                      ? "CANCEL CASTING"
+                      : (root.busy ? "STOPPING…" : "STOP CASTING")
                 color: stopMouse.containsMouse ? Theme.danger : Theme.inkMuted
                 font.pixelSize: 10
                 font.bold: true
@@ -496,6 +499,7 @@ Item {
                 id: stopMouse
                 anchors.fill: parent
                 hoverEnabled: true
+                enabled: root.connecting || !root.busy
                 cursorShape: Qt.PointingHandCursor
                 onClicked: {
                     if (root.connecting) root.cancelCast()

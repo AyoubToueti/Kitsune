@@ -2285,6 +2285,7 @@ Popup {
                             }
                             deviceName: bottomControls.castDeviceName
                             connecting: bottomControls.castConnecting
+                            busy: bottomControls.castBusy
                             paused: bottomControls.castActive && bottomControls.castPaused
                             controllable: bottomControls.castActive
                             position: bottomControls.pos()

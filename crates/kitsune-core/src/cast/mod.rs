@@ -15,7 +15,9 @@ pub mod didl;
 pub mod firewall;
 pub mod time;
 
-use chromecast::{ChromecastMedia, ChromecastState, SharedChromecast};
+use chromecast::{
+    ChromecastEndReason, ChromecastMedia, ChromecastState, ChromecastStatus, SharedChromecast,
+};
 pub use didl::{build_didl_metadata, build_set_av_transport_uri_args, xml_escape, MediaDetails};
 pub use firewall::{
     cast_help_info, firewall_help, firewall_help_for, firewall_help_range, firewall_help_range_for,
@@ -28,6 +30,20 @@ const RENDERING_CONTROL: URN = URN::service("schemas-upnp-org", "RenderingContro
 const MEDIA_RENDERER: URN = URN::device("schemas-upnp-org", "MediaRenderer", 1);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(4);
 const SEEK_READY_TIMEOUT: Duration = Duration::from_secs(4);
+const CAST_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const CAST_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const CAST_STOP_LOCK_TIMEOUT: Duration = Duration::from_secs(4);
+const CAST_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn cast_timeout<T>(
+    duration: Duration,
+    label: &str,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(duration, future)
+        .await
+        .map_err(|_| anyhow::anyhow!("{label} timed out after {}s", duration.as_secs()))?
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CastProtocol {
@@ -184,6 +200,49 @@ pub struct CastLoadOptions {
     pub remux: bool,
 }
 
+/// Why the renderer stopped playing without the app asking it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastRemoteEnd {
+    Stopped,
+    Finished,
+    Interrupted,
+    AppClosed,
+    Failed,
+}
+
+impl CastRemoteEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::Finished => "finished",
+            Self::Interrupted => "interrupted",
+            Self::AppClosed => "app_closed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl From<ChromecastEndReason> for CastRemoteEnd {
+    fn from(reason: ChromecastEndReason) -> Self {
+        match reason {
+            ChromecastEndReason::AppClosed => Self::AppClosed,
+            ChromecastEndReason::SessionGone => Self::Stopped,
+            ChromecastEndReason::Idle(rust_cast::channels::media::IdleReason::Cancelled) => {
+                Self::Stopped
+            }
+            ChromecastEndReason::Idle(rust_cast::channels::media::IdleReason::Finished) => {
+                Self::Finished
+            }
+            ChromecastEndReason::Idle(rust_cast::channels::media::IdleReason::Interrupted) => {
+                Self::Interrupted
+            }
+            ChromecastEndReason::Idle(rust_cast::channels::media::IdleReason::Error) => {
+                Self::Failed
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CastSnapshot {
     pub position_secs: Option<u64>,
@@ -193,6 +252,11 @@ pub struct CastSnapshot {
     pub status: String,
     pub speed: String,
     pub last_known_position_secs: u64,
+    /// True when the renderer answered the status query. False means the
+    /// device could not be reached or timed out.
+    pub status_ok: bool,
+    /// Set when the renderer reports that playback is no longer active.
+    pub remote_ended: Option<CastRemoteEnd>,
 }
 
 impl CastSession {
@@ -251,7 +315,9 @@ impl CastSession {
                 self.av_action_locked("Play", "<InstanceID>0</InstanceID><Speed>1</Speed>")
                     .await?;
             }
-            CastTransport::Chromecast(state) => state.play().await?,
+            CastTransport::Chromecast(state) => {
+                cast_timeout(CAST_COMMAND_TIMEOUT, "Chromecast play", state.play()).await?
+            }
         }
         self.paused.store(false, Ordering::Relaxed);
         Ok(())
@@ -263,7 +329,9 @@ impl CastSession {
                 self.av_action_locked("Pause", "<InstanceID>0</InstanceID>")
                     .await?;
             }
-            CastTransport::Chromecast(state) => state.pause().await?,
+            CastTransport::Chromecast(state) => {
+                cast_timeout(CAST_COMMAND_TIMEOUT, "Chromecast pause", state.pause()).await?
+            }
         }
         self.paused.store(true, Ordering::Relaxed);
         Ok(())
@@ -326,7 +394,9 @@ impl CastSession {
                 self.av_action_locked("Stop", "<InstanceID>0</InstanceID>")
                     .await?;
             }
-            CastTransport::Chromecast(state) => state.stop().await?,
+            CastTransport::Chromecast(state) => {
+                cast_timeout(CAST_COMMAND_TIMEOUT, "Chromecast stop", state.stop()).await?
+            }
         }
         self.paused.store(false, Ordering::Relaxed);
         Ok(())
@@ -350,7 +420,12 @@ impl CastSession {
                 .await?;
             }
             CastTransport::Chromecast(state) => {
-                state.seek(position_secs).await?;
+                cast_timeout(
+                    CAST_COMMAND_TIMEOUT,
+                    "Chromecast seek",
+                    state.seek(position_secs),
+                )
+                .await?;
             }
         }
         self.remember_position(position_secs);
@@ -448,20 +523,65 @@ impl CastSession {
         self.get_transport_info_locked().await
     }
 
+    fn cached_position_info(&self) -> PositionInfo {
+        let position = self.last_known_position_secs();
+        let duration = self.last_known_duration_secs();
+        PositionInfo {
+            track: "1".to_string(),
+            duration_secs: (duration > 0).then_some(duration),
+            position_secs: (position > 0).then_some(position),
+            rel_time: format_hms(position),
+        }
+    }
+
+    fn chromecast_position_info(
+        &self,
+        entry: Option<&rust_cast::channels::media::StatusEntry>,
+        offset: u64,
+    ) -> PositionInfo {
+        let position_secs = entry
+            .and_then(|entry| entry.current_time)
+            .map(|seconds| seconds.max(0.0).round() as u64 + offset);
+        let duration_secs = entry
+            .and_then(|entry| entry.media.as_ref())
+            .and_then(|media| media.duration)
+            .map(|seconds| seconds.max(0.0).round() as u64)
+            .filter(|seconds| *seconds > 0)
+            .or_else(|| {
+                (self.last_known_duration_secs() > 0).then(|| self.last_known_duration_secs())
+            });
+
+        if let Some(position_secs) = position_secs {
+            if position_secs > 0 || self.last_known_position_secs() == 0 {
+                self.remember_position(position_secs);
+            }
+        }
+        if let Some(duration_secs) = duration_secs {
+            self.remember_duration(duration_secs);
+        }
+
+        PositionInfo {
+            track: "1".to_string(),
+            duration_secs,
+            position_secs,
+            rel_time: format_hms(position_secs.unwrap_or_default()),
+        }
+    }
+
     async fn get_transport_info_locked(&self) -> Result<TransportInfo> {
         if let CastTransport::Chromecast(state) = &self.transport {
-            let entry = state.status().await?;
-            return Ok(TransportInfo {
-                state: entry
-                    .as_ref()
-                    .map(|entry| chromecast::player_state_label(entry.player_state).to_string())
-                    .unwrap_or_default(),
-                status: "OK".to_string(),
-                speed: entry
-                    .as_ref()
-                    .map(|entry| entry.playback_rate.to_string())
-                    .unwrap_or_default(),
-            });
+            return match poll_chromecast_status(state).await? {
+                ChromecastStatus::Active(entry) => Ok(TransportInfo {
+                    state: chromecast::player_state_label(entry.player_state).to_string(),
+                    status: "OK".to_string(),
+                    speed: entry.playback_rate.to_string(),
+                }),
+                ChromecastStatus::Ended(_) => Ok(TransportInfo {
+                    state: "IDLE".to_string(),
+                    status: "OK".to_string(),
+                    speed: String::new(),
+                }),
+            };
         }
 
         let response = self
@@ -488,37 +608,13 @@ impl CastSession {
 
     async fn get_position_info_locked(&self) -> Result<PositionInfo> {
         if let CastTransport::Chromecast(state) = &self.transport {
-            let entry = state.status().await?;
             let offset = state.position_offset_secs();
-            let position_secs = entry
-                .as_ref()
-                .and_then(|entry| entry.current_time)
-                .map(|seconds| seconds.max(0.0).round() as u64 + offset);
-            let duration_secs = entry
-                .as_ref()
-                .and_then(|entry| entry.media.as_ref())
-                .and_then(|media| media.duration)
-                .map(|seconds| seconds.max(0.0).round() as u64)
-                .filter(|seconds| *seconds > 0)
-                .or_else(|| {
-                    (self.last_known_duration_secs() > 0).then(|| self.last_known_duration_secs())
-                });
-
-            if let Some(position_secs) = position_secs {
-                if position_secs > 0 || self.last_known_position_secs() == 0 {
-                    self.remember_position(position_secs);
+            return match poll_chromecast_status(state).await? {
+                ChromecastStatus::Active(entry) => {
+                    Ok(self.chromecast_position_info(Some(&entry), offset))
                 }
-            }
-            if let Some(duration_secs) = duration_secs {
-                self.remember_duration(duration_secs);
-            }
-
-            return Ok(PositionInfo {
-                track: "1".to_string(),
-                duration_secs,
-                position_secs,
-                rel_time: format_hms(position_secs.unwrap_or_default()),
-            });
+                ChromecastStatus::Ended(_) => Ok(self.cached_position_info()),
+            };
         }
 
         let response = self
@@ -549,10 +645,66 @@ impl CastSession {
         Ok(info)
     }
 
+    fn unreachable_snapshot(&self) -> CastSnapshot {
+        CastSnapshot {
+            last_known_position_secs: self.last_known_position_secs(),
+            status_ok: false,
+            ..Default::default()
+        }
+    }
+
     /// One serialized poll for the HUD. Position and transport are read back
     /// to back so a control action cannot slip between them.
     pub async fn snapshot(&self) -> CastSnapshot {
-        let _guard = self.io.lock().await;
+        let _guard = match tokio::time::timeout(CAST_SNAPSHOT_TIMEOUT, self.io.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => return self.unreachable_snapshot(),
+        };
+        match tokio::time::timeout(CAST_SNAPSHOT_TIMEOUT, self.snapshot_locked()).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => self.unreachable_snapshot(),
+        }
+    }
+
+    async fn snapshot_locked(&self) -> CastSnapshot {
+        if let CastTransport::Chromecast(state) = &self.transport {
+            return match poll_chromecast_status(state).await {
+                Ok(ChromecastStatus::Active(entry)) => {
+                    let offset = state.position_offset_secs();
+                    let position = self.chromecast_position_info(Some(&entry), offset);
+                    CastSnapshot {
+                        position_secs: position.position_secs,
+                        duration_secs: position.duration_secs,
+                        rel_time: position.rel_time,
+                        state: chromecast::player_state_label(entry.player_state).to_string(),
+                        status: "OK".to_string(),
+                        speed: entry.playback_rate.to_string(),
+                        last_known_position_secs: self.last_known_position_secs(),
+                        status_ok: true,
+                        remote_ended: None,
+                    }
+                }
+                Ok(ChromecastStatus::Ended(reason)) => {
+                    let position = self.cached_position_info();
+                    CastSnapshot {
+                        position_secs: position.position_secs,
+                        duration_secs: position.duration_secs,
+                        rel_time: position.rel_time,
+                        state: "IDLE".to_string(),
+                        status: "OK".to_string(),
+                        speed: String::new(),
+                        last_known_position_secs: self.last_known_position_secs(),
+                        status_ok: true,
+                        remote_ended: Some(reason.into()),
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!("cast status poll failed: {err:#}");
+                    self.unreachable_snapshot()
+                }
+            };
+        }
+
         let position = self.get_position_info_locked().await;
         let transport = self.get_transport_info_locked().await;
 
@@ -563,6 +715,15 @@ impl CastSession {
             tracing::debug!("cast transport poll failed: {err:#}");
         }
 
+        let state = transport
+            .as_ref()
+            .map(|info| info.state.clone())
+            .unwrap_or_default();
+        let remote_ended = transport
+            .as_ref()
+            .ok()
+            .and_then(|info| dlna_remote_end(&info.state));
+
         CastSnapshot {
             position_secs: position.as_ref().ok().and_then(|info| info.position_secs),
             duration_secs: position.as_ref().ok().and_then(|info| info.duration_secs),
@@ -570,10 +731,7 @@ impl CastSession {
                 .as_ref()
                 .map(|info| info.rel_time.clone())
                 .unwrap_or_default(),
-            state: transport
-                .as_ref()
-                .map(|info| info.state.clone())
-                .unwrap_or_default(),
+            state,
             status: transport
                 .as_ref()
                 .map(|info| info.status.clone())
@@ -583,6 +741,8 @@ impl CastSession {
                 .map(|info| info.speed.clone())
                 .unwrap_or_default(),
             last_known_position_secs: self.last_known_position_secs(),
+            status_ok: position.is_ok() || transport.is_ok(),
+            remote_ended,
         }
     }
 
@@ -590,11 +750,14 @@ impl CastSession {
     /// If the final read is unavailable or reset to zero, hand back the last
     /// position cached during polling or seeking.
     pub async fn stop_and_report(&self) -> Result<u64> {
-        let _guard = self.io.lock().await;
-        let fresh = self
-            .get_position_info_locked()
+        let _guard = match tokio::time::timeout(CAST_STOP_LOCK_TIMEOUT, self.io.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => bail!("renderer poll did not finish before stop"),
+        };
+        let fresh = tokio::time::timeout(CAST_STATUS_TIMEOUT, self.get_position_info_locked())
             .await
             .ok()
+            .and_then(|result| result.ok())
             .and_then(|info| info.position_secs);
         let position = handback_position(fresh, self.last_known_position_secs());
         self.stop_locked().await?;
@@ -611,7 +774,12 @@ impl CastSession {
         }
         let _guard = self.io.lock().await;
         if let CastTransport::Chromecast(state) = &self.transport {
-            let volume = state.get_volume().await?;
+            let volume = cast_timeout(
+                CAST_COMMAND_TIMEOUT,
+                "Chromecast volume read",
+                state.get_volume(),
+            )
+            .await?;
             return Ok(volume
                 .and_then(|volume| volume.level)
                 .map(|level| (level * 100.0).round().clamp(0.0, 100.0) as u8));
@@ -635,7 +803,12 @@ impl CastSession {
         let volume = volume.min(100);
         let _guard = self.io.lock().await;
         if let CastTransport::Chromecast(state) = &self.transport {
-            state.set_volume(f32::from(volume) / 100.0).await?;
+            cast_timeout(
+                CAST_COMMAND_TIMEOUT,
+                "Chromecast volume write",
+                state.set_volume(f32::from(volume) / 100.0),
+            )
+            .await?;
             return Ok(());
         }
         self.device
@@ -655,7 +828,12 @@ impl CastSession {
         }
         let _guard = self.io.lock().await;
         if let CastTransport::Chromecast(state) = &self.transport {
-            let volume = state.get_volume().await?;
+            let volume = cast_timeout(
+                CAST_COMMAND_TIMEOUT,
+                "Chromecast mute read",
+                state.get_volume(),
+            )
+            .await?;
             return Ok(volume.and_then(|volume| volume.muted));
         }
         let response = self
@@ -676,7 +854,12 @@ impl CastSession {
         }
         let _guard = self.io.lock().await;
         if let CastTransport::Chromecast(state) = &self.transport {
-            state.set_muted(muted).await?;
+            cast_timeout(
+                CAST_COMMAND_TIMEOUT,
+                "Chromecast mute write",
+                state.set_muted(muted),
+            )
+            .await?;
             return Ok(());
         }
         let desired = u8::from(muted);
@@ -689,6 +872,24 @@ impl CastSession {
             )
             .await?;
         Ok(())
+    }
+}
+
+async fn poll_chromecast_status(state: &SharedChromecast) -> Result<ChromecastStatus> {
+    cast_timeout(
+        CAST_STATUS_TIMEOUT,
+        "Chromecast status",
+        state.poll_status(),
+    )
+    .await
+}
+
+fn dlna_remote_end(state: &str) -> Option<CastRemoteEnd> {
+    let state = state.trim().to_ascii_uppercase();
+    if state.contains("NO_MEDIA_PRESENT") || state.contains("STOPPED") {
+        Some(CastRemoteEnd::Stopped)
+    } else {
+        None
     }
 }
 
@@ -1114,7 +1315,8 @@ async fn discover_target(
 #[cfg(test)]
 mod tests {
     use super::{
-        handback_position, parse_chromecast_location, parse_upnp_bool, CastManager, CastProtocol,
+        dlna_remote_end, handback_position, parse_chromecast_location, parse_upnp_bool,
+        CastManager, CastProtocol, CastRemoteEnd,
     };
     use std::str::FromStr;
 
@@ -1128,6 +1330,19 @@ mod tests {
         assert_eq!(parse_upnp_bool("No\n"), Some(false));
         assert_eq!(parse_upnp_bool(""), None);
         assert_eq!(parse_upnp_bool("2"), None);
+    }
+
+    #[test]
+    fn dlna_stopped_states_mean_the_renderer_left_playback() {
+        assert_eq!(dlna_remote_end("STOPPED"), Some(CastRemoteEnd::Stopped));
+        assert_eq!(
+            dlna_remote_end("NO_MEDIA_PRESENT"),
+            Some(CastRemoteEnd::Stopped)
+        );
+        assert_eq!(dlna_remote_end("PLAYING"), None);
+        assert_eq!(dlna_remote_end("PAUSED_PLAYBACK"), None);
+        assert_eq!(dlna_remote_end("TRANSITIONING"), None);
+        assert_eq!(dlna_remote_end(""), None);
     }
 
     #[test]
