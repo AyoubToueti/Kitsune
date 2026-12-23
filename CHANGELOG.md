@@ -2,6 +2,24 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.5.2 (2026-12-23)
+
+### Features
+
+**cast**
+
+- show discovered devices while scanning ([01a6afd](https://github.com/AyoubToueti/Kitsune/commit/01a6afd86c9b4b5f6cd1d4477b53ae2c2e8fae3c), 2026-12-22)
+
+### Fixes
+
+**cast**
+
+- keep the subtitle reader close to the video reader ([1784515](https://github.com/AyoubToueti/Kitsune/commit/178451594a1f432e534d5a71e50b309b85b747d3), 2026-12-22)
+- detect remote end and stop casts cleanly ([27da2ad](https://github.com/AyoubToueti/Kitsune/commit/27da2ad0eec36470f74ad89aec49c9031142e7f3), 2026-12-22)
+- keep seeked subtitles in time, and test the cast fixes ([56a0fb8](https://github.com/AyoubToueti/Kitsune/commit/56a0fb8966722ed7765e4821f0b8bc8453c9c289), 2026-12-22)
+- resume local playback and sync audio on mid-episode casts ([e18ee5d](https://github.com/AyoubToueti/Kitsune/commit/e18ee5dbfbd54a5a4762815dbbb523276bb1fe0c), 2026-12-22)
+
+
 ## 1.5.1 (2026-12-19)
 
 ### Fixes
@@ -9,7 +27,6 @@ All notable changes to Kitsune, generated from the git history. v1.0.0 is the fi
 **update**
 
 - allow slow downloads and show progress speed ([796dbe4](https://github.com/AyoubToueti/Kitsune/commit/796dbe4256a3ad1ef3fdf3c966835068cd3ab59a), 2026-12-19)
-
 
 ## 1.3.1 (2026-12-11)
 
