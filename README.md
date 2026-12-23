@@ -304,6 +304,12 @@ slow the mock stream so an 8 MiB asset takes about 38 seconds:
 
     node scripts/mock-update.mjs --bytes 8388608 --delay-ms 600
 
+Windows CI also runs the real self-update path end to end on every run:
+`ci.yml` installs the current build, serves a synthetic newer installer from
+`scripts/mock-update.mjs`, and verifies the app closes, the NSIS installer
+waits for it, replaces the binary, and relaunches the new version. See
+`scripts/ci-windows-updater-e2e.ps1`.
+
 Then run Kitsune with the printed `KITSUNE_UPDATE_API_BASE` and
 `KITSUNE_UPDATE_INSTALL_KIND` values. The install-kind override also lets a
 `cargo run` build pretend to be an AppImage or a package-managed install; see

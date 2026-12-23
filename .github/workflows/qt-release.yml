@@ -471,117 +471,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $stage = Join-Path $PWD "stage"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target/release/kitsune.exe $stage
-
-          # windeployqt copies the Qt DLLs and, crucially, the plugin and QML
-          # directories. --qmldir makes it scan the QML sources so every module
-          # actually imported is included.
-          #
-          # --no-compiler-runtime: windeployqt's default is to copy whatever CRT
-          # DLLs it finds on the build machine. Qt's docs are explicit that those
-          # individual files "are not intended or licensed for redistribution";
-          # the supported path is the official redistributable, which we copy
-          # from VCToolsRedistDir below.
-          windeployqt --release --no-translations --no-compiler-runtime `
-            --qmldir crates/kitsune-qt/qml `
-            (Join-Path $stage "kitsune.exe")
-          if ($LASTEXITCODE -ne 0) { throw "windeployqt failed" }
-
-          # The SVG image-format plugin is what decodes both assets/logo.svg and
-          # the inline SVG data URIs in NavBar.qml. windeployqt does not always
-          # pick it up, because it is a runtime plugin rather than a link-time
-          # import, so copy it explicitly from the kit if it is absent.
-          $svgPlugin = Join-Path $stage "imageformats\qsvg.dll"
-          if (-not (Test-Path $svgPlugin)) {
-            $src = Join-Path $env:QT_ROOT_DIR "plugins\imageformats\qsvg.dll"
-            if (-not (Test-Path $src)) {
-              throw "qsvg.dll not found in the deployed tree or in $env:QT_ROOT_DIR\plugins\imageformats"
-            }
-            New-Item -ItemType Directory -Force -Path (Split-Path $svgPlugin) | Out-Null
-            Copy-Item $src $svgPlugin
-            Write-Host "copied qsvg.dll from the Qt kit (windeployqt missed it)"
-          }
-
-          # libmpv and its ffmpeg dependencies.
-          #
-          # Both come from the RUNTIME archive, not from MPV_DIR. MPV_DIR is the
-          # dev archive, which carries the import library and headers but not
-          # the ffmpeg DLLs libmpv loads at runtime -- mixing the two would pair
-          # an import library with a DLL from a different build.
-          #
-          # `-Recurse` is load-bearing: the shinchiro .7z extracts into a nested
-          # folder, so a non-recursive Get-ChildItem matches nothing and copies
-          # zero files. That is what produced an installer with no libmpv at all.
-          # Header defined locally: PowerShell variables do not survive between
-          # workflow steps, so $ghHeaders from the earlier fetch step is gone.
-          $runtime = Invoke-RestMethod `
-            -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" `
-            -Headers @{
-              "User-Agent"    = "kitsune-ci"
-              "Authorization" = "Bearer $env:GITHUB_TOKEN"
-              "Accept"        = "application/vnd.github+json"
-            }
-          $rtAsset = $runtime.assets |
-            Where-Object { $_.name -match '^mpv-x86_64-\d+-git-[0-9a-f]+\.7z$' } |
-            Select-Object -First 1
-          if (-not $rtAsset) { throw "no mpv-x86_64 asset found in $($runtime.tag_name)" }
-          Invoke-WebRequest -Uri $rtAsset.browser_download_url -OutFile mpv.7z
-          7z x mpv.7z -ompv-rt -y | Out-Null
-
-          # Search BOTH archives. The shinchiro runtime archive is a standalone
-          # player build -- mpv.exe with its dependencies linked in -- so it may
-          # carry no loose DLLs at all, while the dev archive ships libmpv-2.dll
-          # and its headers. Rather than assume a layout, take every DLL from
-          # both trees; duplicate names are identical files, and the verify step
-          # below fails loudly if a required one is still absent.
-          foreach ($tree in @("mpv-rt", "mpv-dev")) {
-            if (-not (Test-Path $tree)) { continue }
-            Write-Host "--- $tree contents ---"
-            Get-ChildItem -Path $tree -Recurse -File |
-              ForEach-Object { $_.FullName.Substring((Resolve-Path $tree).Path.Length + 1) }
-          }
-
-          $mpvDlls = @(
-            foreach ($tree in @("mpv-rt", "mpv-dev")) {
-              if (-not (Test-Path $tree)) { continue }
-              Get-ChildItem -Path $tree -Recurse -Filter *.dll -File
-            }
-          )
-          if ($mpvDlls.Count -eq 0) {
-            throw "neither the mpv runtime archive nor the dev archive contained any DLLs"
-          }
-          $mpvDlls | Copy-Item -Destination $stage -Force
-          Write-Host "copied $($mpvDlls.Count) DLLs from the mpv archives:"
-          $mpvDlls | ForEach-Object { Write-Host "  $($_.Name)" }
-
-          # The MSVC runtime. windeployqt does NOT bundle this for release MSVC
-          # builds -- by design. Qt's deployment docs say the tool "expects the
-          # application installer to include the official Visual C++
-          # Redistributable Packages", and the individual DLLs it may copy from a
-          # developer machine are not licensed for redistribution.
-          #
-          # kitsune.exe imports MSVCP140.dll and VCRUNTIME140.dll directly (see
-          # its PE import table), and Qt6Core.dll additionally needs
-          # VCRUNTIME140_1.dll. Without these the app fails to start with a
-          # "DLL not found" dialog before any of our code runs.
-          #
-          # Shipping vc_redist.x64.exe instead would need elevation, which this
-          # per-user installer deliberately avoids. App-local deployment of the
-          # CRT DLLs is permitted by Microsoft's redistributable licence.
-          #
-          # ucrtbase.dll is NOT copied: the Universal CRT is an OS component on
-          # Windows 10 and later, and shipping a copy would shadow the system one.
-          $crtDir = Get-ChildItem -Path $env:VCToolsRedistDir -Recurse -Directory `
-            -Filter "Microsoft.VC*.CRT" |
-            Where-Object { $_.FullName -match '\\x64\\' } |
-            Select-Object -First 1
-          if (-not $crtDir) {
-            throw "could not find the x64 Microsoft.VC*.CRT redist directory under $env:VCToolsRedistDir"
-          }
-          Write-Host "CRT source: $($crtDir.FullName)"
-          Copy-Item (Join-Path $crtDir.FullName "*.dll") $stage -Force
+          # Shared with ci.yml so the updater end-to-end test packages exactly
+          # the same payload as a release. See scripts/windows-package.ps1.
+          & scripts\windows-package.ps1 -Action Stage `
+            -Stage (Join-Path $PWD "stage") `
+            -Exe "target\release\kitsune.exe" `
+            -QmlDir "crates\kitsune-qt\qml"
 
       # The only check that stood here before was "platforms\qwindows.dll
       # exists", which a payload missing the CRT, libmpv and every ffmpeg DLL
@@ -717,20 +612,14 @@ jobs:
         run: |
           $version = "${{ steps.ver.outputs.version }}"
           $out = "Kitsune_${version}_x64-setup.exe"
-          # ICONFILE must be a real .ico. MUI_ICON used to point at kitsune.exe,
-          # which has no embedded icon resource (the Qt build has no .rc file),
-          # so makensis aborted with "invalid icon file".
           $icon = Join-Path $PWD "crates\kitsune-qt\assets\icon.ico"
           if (-not (Test-Path $icon)) { throw "installer icon not found: $icon" }
 
-          & "C:\Program Files (x86)\NSIS\makensis.exe" `
-            "/DVERSION=$version" `
-            "/DSRCDIR=$PWD\stage" `
-            "/DOUTFILE=$PWD\$out" `
-            "/DICONFILE=$icon" `
-            "crates\kitsune-qt\packaging\windows\kitsune-qt.nsi"
-          if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
-          if (-not (Test-Path $out)) { throw "installer was not produced" }
+          & scripts\windows-package.ps1 -Action Installer `
+            -Stage (Join-Path $PWD "stage") `
+            -Version $version `
+            -OutFile (Join-Path $PWD $out) `
+            -IconFile $icon
 
       - name: Smoke test installer
         shell: pwsh

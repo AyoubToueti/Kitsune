@@ -2,8 +2,9 @@
 //!
 //! The core crate decides *whether* an update exists and downloads it. This
 //! module owns the part that touches the installation itself: replacing an
-//! AppImage and relaunching it, or handing the NSIS installer to a detached
-//! helper on Windows so the app can exit first.
+//! AppImage and relaunching it, or starting the NSIS installer on Windows in
+//! update mode so it waits for this process to exit, installs, and relaunches
+//! the app itself.
 //!
 //! A `.deb`/`.rpm` install is deliberately unsupported here: those files are
 //! owned by the package manager, and silently replacing them would desync
@@ -18,14 +19,9 @@ use kitsune_core::update::{DownloadedUpdate, InstallKind};
 
 use crate::platcompat;
 
-/// The helper embedded from the packaging tree. Keeping it as a real file
-/// makes it reviewable and lets PowerShell parse it in a normal editor; the
-/// binary carries a copy so the release does not need a loose script.
-#[cfg(windows)]
-const WINDOWS_HELPER: &str = include_str!("../packaging/windows/apply-update.ps1");
-
 /// Apply `download`, then quit. On success this normally does not return to a
-/// live window: the platform helper either relaunches or quits the event loop.
+/// live window: the AppImage path relaunches a replacement, and the Windows
+/// installer path starts the installer which relaunches after installing.
 pub fn install(download: &DownloadedUpdate) -> Result<()> {
     match download.install_kind {
         InstallKind::AppImage => install_appimage(&download.path),
@@ -119,45 +115,31 @@ fn install_appimage_at(
     Ok(())
 }
 
-/// Spawn a detached PowerShell helper that waits for this process to exit,
-/// runs the installer with `/S`, and reopens the app.
+/// Start the downloaded installer in update mode, then quit.
+///
+/// The installer itself is the helper: it waits for this PID to exit before
+/// replacing files and relaunches the installed app when done. Spawning it
+/// directly avoids the PowerShell/script handoff that could silently die on
+/// Windows before it ran anything.
 #[cfg(windows)]
 fn install_windows(installer: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
 
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // A separate process group keeps a console Ctrl+C aimed at the app from
+    // also hitting the installer. No console is created because the NSIS
+    // installer is a GUI-subsystem executable.
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-    let app_exe = std::env::current_exe().context("could not find the running executable")?;
-    let dir = std::env::temp_dir().join("kitsune-updates");
-    std::fs::create_dir_all(&dir).with_context(|| format!("could not create {}", dir.display()))?;
-    let helper = dir.join("apply-update.ps1");
-    std::fs::write(&helper, WINDOWS_HELPER)
-        .with_context(|| format!("could not write {}", helper.display()))?;
-
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-        ])
-        .arg(&helper)
-        .arg("-ParentPid")
-        .arg(std::process::id().to_string())
-        .arg("-Installer")
-        .arg(installer)
-        .arg("-AppExe")
-        .arg(&app_exe)
-        .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+    // `spawn` only proves the installer started. It waits for this PID, so
+    // quitting now is what lets it replace the running executable.
+    let child = Command::new(installer)
+        .arg("/S")
+        .arg(format!("/KITSUNE_UPDATE_PID={}", std::process::id()))
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
         .spawn()
-        .context("could not start the update helper")?;
+        .with_context(|| format!("could not start the installer at {}", installer.display()))?;
+    drop(child);
 
-    // `spawn` only proves the helper started. The script itself waits for this
-    // PID, so quitting now is what lets it replace files.
-    let _ = status;
     platcompat::quit_app();
     Ok(())
 }

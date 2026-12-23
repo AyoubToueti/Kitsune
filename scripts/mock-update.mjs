@@ -28,9 +28,17 @@
 // The fake installer is ordinary bytes, not a real executable: this script is
 // for checking the banner, progress, confirmation, and error paths. Installing
 // from it would fail (as it should).
+//
+// For the Windows CI updater end-to-end test, `--windows-installer <path>`
+// serves a real built installer instead, with its real size and SHA-256, so
+// the app downloads, verifies, and runs it exactly like a published release:
+//
+//   node scripts/mock-update.mjs --version 99.9.9 --instant \
+//     --windows-installer Kitsune_99.9.9_x64-setup.exe
 
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const argv = process.argv.slice(2);
 function arg(name, fallback) {
@@ -43,6 +51,7 @@ const VERSION = arg("version", "9.9.9");
 const TOTAL_BYTES = Number(arg("bytes", 8 * 1024 * 1024));
 const DELAY_MS = Math.max(0, Number(arg("delay-ms", 40)));
 const INSTANT = argv.includes("--instant");
+const WINDOWS_INSTALLER = arg("windows-installer", "");
 const HOST = "127.0.0.1";
 const BASE = `http://${HOST}:${PORT}`;
 const REPO = "AyoubToueti/Kitsune";
@@ -56,7 +65,10 @@ const assets = [
   {
     kind: "windows",
     name: `Kitsune_${VERSION}_x64-setup.exe`,
-    bytes: Buffer.alloc(TOTAL_BYTES, 0x42),
+    bytes: WINDOWS_INSTALLER
+      ? readFileSync(WINDOWS_INSTALLER)
+      : Buffer.alloc(TOTAL_BYTES, 0x42),
+    instant: Boolean(WINDOWS_INSTALLER),
   },
   {
     kind: "deb",
@@ -159,7 +171,7 @@ function streamAsset(res, asset) {
     "Cache-Control": "no-store",
   });
 
-  if (INSTANT) {
+  if (INSTANT || asset.instant) {
     res.end(asset.bytes);
     return;
   }
@@ -208,7 +220,10 @@ const server = createServer((req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`mock update server: ${BASE}`);
-  console.log(`release: v${VERSION} (${(TOTAL_BYTES / 1024 / 1024).toFixed(1)} MiB assets)`);
+  console.log(`release: v${VERSION} (${(TOTAL_BYTES / 1024 / 1024).toFixed(1)} MiB synthetic assets)`);
+  if (WINDOWS_INSTALLER) {
+    console.log(`windows installer: real ${WINDOWS_INSTALLER}`);
+  }
   console.log(`stream: 128 KiB every ${DELAY_MS}ms (${(TOTAL_BYTES / 1024 / 128 * DELAY_MS / 1000).toFixed(1)}s total)`);
   console.log("body: detailed Markdown notes for the release-details popup");
   console.log("");
