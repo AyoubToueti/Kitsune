@@ -102,7 +102,7 @@ jobs:
         if: matrix.name == 'windows'
         run: |
           # Needed for libclang (cxx-qt-build) and for dumpbin/lib below.
-          choco install llvm --no-progress -y
+          choco install llvm nsis --no-progress -y
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> "$env:GITHUB_ENV"
 
       - name: Set up MSVC developer environment
@@ -231,91 +231,6 @@ jobs:
       - name: Run tests
         run: cargo test -p kitsune-core -p kitsune-qt
 
-      - name: Test the Windows update helper
-        if: matrix.name == 'windows'
-        shell: pwsh
-        run: |
-          $tmp = Join-Path $env:RUNNER_TEMP "kitsune-update-helper"
-          Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path $tmp | Out-Null
-
-          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          if (-not (Test-Path $csc)) { throw "csc.exe not found" }
-
-          $installerSource = Join-Path $tmp "FakeInstaller.cs"
-          Set-Content -LiteralPath $installerSource -Encoding ascii -Value @(
-            'using System;',
-            'using System.IO;',
-            'public class FakeInstaller {',
-            '    public static int Main(string[] args) {',
-            '        File.WriteAllText(Environment.GetEnvironmentVariable("KITSUNE_TEST_INSTALLER_MARKER"), "ran");',
-            '        if (!File.Exists(Environment.GetEnvironmentVariable("KITSUNE_TEST_PARENT_MARKER"))) return 9;',
-            '        return int.Parse(Environment.GetEnvironmentVariable("KITSUNE_TEST_INSTALLER_EXIT"));',
-            '    }',
-            '}'
-          )
-          $installer = Join-Path $tmp "fake-installer.exe"
-          & $csc /nologo /target:exe "/out:$installer" $installerSource
-          if ($LASTEXITCODE -ne 0) { throw "failed to compile fake installer" }
-
-          $appSource = Join-Path $tmp "FakeApp.cs"
-          Set-Content -LiteralPath $appSource -Encoding ascii -Value @(
-            'using System;',
-            'using System.IO;',
-            'public class FakeApp {',
-            '    public static void Main(string[] args) {',
-            '        File.WriteAllText(Environment.GetEnvironmentVariable("KITSUNE_TEST_APP_MARKER"), "ran");',
-            '    }',
-            '}'
-          )
-          $app = Join-Path $tmp "fake-app.exe"
-          & $csc /nologo /target:exe "/out:$app" $appSource
-          if ($LASTEXITCODE -ne 0) { throw "failed to compile fake app" }
-
-          $parentMarker = Join-Path $tmp "parent-done.txt"
-          $installerMarker = Join-Path $tmp "installer-ran.txt"
-          $appMarker = Join-Path $tmp "app-ran.txt"
-          $env:KITSUNE_TEST_PARENT_MARKER = $parentMarker
-          $env:KITSUNE_TEST_INSTALLER_MARKER = $installerMarker
-          $env:KITSUNE_TEST_APP_MARKER = $appMarker
-          $env:KITSUNE_TEST_INSTALLER_EXIT = "0"
-
-          $escapedParentMarker = $parentMarker.Replace("'", "''")
-          $parentCommand = "Start-Sleep -Milliseconds 1500; Set-Content -LiteralPath '$escapedParentMarker' -Value done"
-          $parent = Start-Process -FilePath "powershell.exe" `
-            -ArgumentList @("-NoProfile", "-Command", $parentCommand) -PassThru
-
-          $helper = "crates\kitsune-qt\packaging\windows\apply-update.ps1"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper `
-            -ParentPid $parent.Id -Installer $installer -AppExe $app `
-            -LogPath (Join-Path $tmp "success.log")
-          if ($LASTEXITCODE -ne 0) { throw "update helper failed with exit $LASTEXITCODE" }
-          if ((Get-Content $installerMarker -Raw).Trim() -ne "ran") {
-            throw "fake installer did not run"
-          }
-          $deadline = (Get-Date).AddSeconds(5)
-          while (-not (Test-Path $appMarker) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 100
-          }
-          if (-not (Test-Path $appMarker)) { throw "update helper did not relaunch the app" }
-
-          Remove-Item $installerMarker, $appMarker -Force
-          $env:KITSUNE_TEST_INSTALLER_EXIT = "7"
-          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $helper `
-            -ParentPid $parent.Id -Installer $installer -AppExe $app `
-            -LogPath (Join-Path $tmp "failure.log")
-          if ($LASTEXITCODE -ne 2) { throw "update helper did not report installer failure" }
-          $deadline = (Get-Date).AddSeconds(5)
-          while (-not (Test-Path $appMarker) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 100
-          }
-          if (-not (Test-Path $appMarker)) { throw "update helper did not relaunch after a failed install" }
-          $log = Get-Content (Join-Path $tmp "failure.log") -Raw
-          if ($log -notmatch "installer exited 7") { throw "helper log does not record the installer exit code" }
-          if ($log -notmatch "update failed") { throw "helper log does not record the failed update" }
-          Write-Host "update helper success and failure paths passed"
-          exit 0
-
       # Not gated on warnings: the crate has pre-existing dead-code warnings
       # from the CXX-Qt bridge, and failing on those would hide real errors.
       - name: Clippy
@@ -351,6 +266,70 @@ jobs:
             target/release/kitsune
             target/release/kitsune.exe
           if-no-files-found: ignore
+
+      # Real Windows self-update path, in CI so it does not have to wait for a
+      # release. Build the installed version and a synthetic next version,
+      # serve the latter from a local mock GitHub release, then let the real
+      # app check, download, verify, install, quit, and relaunch itself.
+      #
+      # This runs after the artifact upload on purpose: bumping the workspace
+      # version to build the synthetic installer would otherwise change the
+      # uploaded binary's reported version.
+      - name: "Windows updater E2E: stage and build old installer"
+        if: matrix.name == 'windows'
+        id: old
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $section = (Get-Content Cargo.toml -Raw) -split '(?m)^\[' |
+            Where-Object { $_ -like 'workspace.package]*' } | Select-Object -First 1
+          $version = [regex]::Match($section, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $version) { throw "could not read [workspace.package] version" }
+          "base_version=$version" >> $env:GITHUB_OUTPUT
+
+          Copy-Item target/release/kitsune.exe (Join-Path $env:RUNNER_TEMP "kitsune-old.exe") -Force
+          & scripts\windows-package.ps1 -Action Stage `
+            -Stage (Join-Path $PWD "stage") `
+            -Exe "target\release\kitsune.exe" `
+            -QmlDir "crates\kitsune-qt\qml"
+          & scripts\windows-package.ps1 -Action Installer `
+            -Stage (Join-Path $PWD "stage") `
+            -Version $version `
+            -OutFile (Join-Path $PWD "Kitsune_${version}_x64-setup.exe") `
+            -IconFile (Join-Path $PWD "crates\kitsune-qt\assets\icon.ico")
+
+      - name: "Windows updater E2E: build synthetic next release"
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $newVersion = "99.9.9"
+          $manifest = Get-Content Cargo.toml -Raw
+          $updated = $manifest -replace '(?m)^version\s*=\s*"[^"]+"', ('version = "' + $newVersion + '"')
+          if ($updated -eq $manifest) {
+            throw "could not bump workspace version for the synthetic release"
+          }
+          Set-Content -LiteralPath Cargo.toml -Value $updated -Encoding ascii -NoNewline
+          cargo build -p kitsune-qt --release
+          Copy-Item target/release/kitsune.exe (Join-Path $env:RUNNER_TEMP "kitsune-new.exe") -Force
+          Copy-Item target/release/kitsune.exe (Join-Path $PWD "stage\kitsune.exe") -Force
+          & scripts\windows-package.ps1 -Action Installer `
+            -Stage (Join-Path $PWD "stage") `
+            -Version $newVersion `
+            -OutFile (Join-Path $PWD "Kitsune_${newVersion}_x64-setup.exe") `
+            -IconFile (Join-Path $PWD "crates\kitsune-qt\assets\icon.ico")
+
+      - name: "Windows updater E2E: run end-to-end update"
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          & scripts\ci-windows-updater-e2e.ps1 `
+            -OldInstaller (Join-Path $PWD "Kitsune_${{ steps.old.outputs.base_version }}_x64-setup.exe") `
+            -NewInstaller (Join-Path $PWD "Kitsune_99.9.9_x64-setup.exe") `
+            -OldExe (Join-Path $env:RUNNER_TEMP "kitsune-old.exe") `
+            -NewExe (Join-Path $env:RUNNER_TEMP "kitsune-new.exe") `
+            -OldVersion "${{ steps.old.outputs.base_version }}" `
+            -NewVersion "99.9.9"
 
   update-manifest:
     name: update manifest

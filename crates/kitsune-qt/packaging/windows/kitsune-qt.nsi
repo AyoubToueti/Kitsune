@@ -48,9 +48,22 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT"
 
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
 
-; Installer and uninstaller icons.
+; Update mode.
 ;
+; The running app starts this installer with
+;   /S /KITSUNE_UPDATE_PID=<app pid>
+; and then quits. The installer waits for that PID to disappear before it
+; touches $INSTDIR (Windows locks the running exe), installs silently, and
+; launches the freshly installed kitsune.exe.
+;
+; This replaces the old PowerShell helper: powershell.exe could be blocked or
+; die before its script ran, leaving the app closed and nothing installed.
+; The installer is already a native executable, so it is the helper itself.
+Var UpdateMode
+Var UpdateParentPid
+
 ; These MUST point at a .ico, not at kitsune.exe. NSIS can extract an icon
 ; resource from an executable, but the Qt build has no .rc file and therefore
 ; no icon resource embedded -- so pointing MUI_ICON at the exe fails with
@@ -68,6 +81,88 @@ VIAddVersionKey "LegalCopyright" "MIT"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+; Append one line to %TEMP%\kitsune-updates\apply-update.log. The caller pushes
+; the message before `Call WriteUpdateLog`; the function uses only scratch
+; registers that it restores, so callers do not have to preserve them.
+Function WriteUpdateLog
+  Exch $R0
+  Push $R1
+  CreateDirectory "$TEMP\kitsune-updates"
+  ClearErrors
+  FileOpen $R1 "$TEMP\kitsune-updates\apply-update.log" a
+  IfErrors writeLogDone
+  FileSeek $R1 0 END
+  FileWrite $R1 "$R0$\r$\n"
+  FileClose $R1
+writeLogDone:
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; Log that the new app is being started and launch it. Runs only in update
+; mode; a normal interactive install leaves the user to open the app.
+Function LaunchUpdatedApp
+  Push $R0
+  IfFileExists "$INSTDIR\${APP_EXE}" 0 launchMissing
+  Push "installed; launching $INSTDIR\${APP_EXE}"
+  Call WriteUpdateLog
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  Exec '"$INSTDIR\${APP_EXE}"'
+  IfErrors launchFailed
+  Push "relaunched $INSTDIR\${APP_EXE}"
+  Call WriteUpdateLog
+  Goto launchDone
+launchFailed:
+  Push "could not launch $INSTDIR\${APP_EXE}"
+  Call WriteUpdateLog
+  Goto launchDone
+launchMissing:
+  Push "app not found after update: $INSTDIR\${APP_EXE}"
+  Call WriteUpdateLog
+launchDone:
+  Pop $R0
+FunctionEnd
+
+Function .onInit
+  StrCpy $UpdateMode "0"
+  StrCpy $UpdateParentPid ""
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/KITSUNE_UPDATE_PID=" $R1
+  IfErrors updateInitDone
+  StrCpy $UpdateParentPid $R1
+  StrCpy $UpdateMode "1"
+  Push "waiting for pid $UpdateParentPid"
+  Call WriteUpdateLog
+
+  ; Wait for the old app to exit before overwriting its exe. A timeout keeps
+  ; a hung process from leaving an installer running forever; on timeout we
+  ; quit without touching the installation, so the running app stays usable.
+  System::Call 'kernel32::OpenProcess(i 0x00100000, i 0, i $UpdateParentPid) p .r2'
+  StrCmp $2 "" parentGone
+  StrCmp $2 0 parentGone
+  System::Call 'kernel32::WaitForSingleObject(p $2, i 300000) i .r3'
+  System::Call 'kernel32::CloseHandle(p $2)'
+  StrCmp $3 0 parentGone
+  Push "pid $UpdateParentPid is still running; not installing"
+  Call WriteUpdateLog
+  SetErrorLevel 1
+  Quit
+parentGone:
+  Push "parent pid $UpdateParentPid exited; installing"
+  Call WriteUpdateLog
+updateInitDone:
+FunctionEnd
+
+Function .onInstFailed
+  StrCmp $UpdateMode "1" 0 instFailedDone
+  Push "installer failed; leaving the existing installation in place"
+  Call WriteUpdateLog
+  Call LaunchUpdatedApp
+instFailedDone:
+FunctionEnd
 
 Section "Kitsune" SecMain
   SectionIn RO
@@ -124,6 +219,12 @@ Section "Kitsune" SecMain
   ; RequestExecutionLevel user), so this matches where the Start Menu entries
   ; above land. The shortcut picks up the exe's embedded icon automatically.
   CreateShortcut "$DESKTOP\Kitsune.lnk" "$INSTDIR\${APP_EXE}"
+
+  ; Update mode relaunches the app once the replacement is complete. Doing it
+  ; at the end of the section (rather than only in .onInstSuccess) works in
+  ; silent mode too.
+  StrCmp $UpdateMode "1" 0 +2
+    Call LaunchUpdatedApp
 SectionEnd
 
 Section "Uninstall"

@@ -81,6 +81,35 @@ fn main() {
         kitsune_core::diagnostics::logging::log_file_path().display()
     );
 
+    // CI-only hook for the Windows updater end-to-end test. Each launch
+    // appends `<pid> <version>` to the report file. The very first launch
+    // keeps KITSUNE_UPDATE_E2E_AUTO so it updates itself; the relaunched
+    // instance clears it, so it only reports its new version and stays open.
+    // Unset in every normal launch.
+    if let Some(report_path) = std::env::var_os("KITSUNE_UPDATE_E2E_REPORT") {
+        let report_path = std::path::PathBuf::from(report_path);
+        let first_launch = !report_path.exists();
+        if let Some(parent) = report_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut report) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&report_path)
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                report,
+                "{} {}",
+                std::process::id(),
+                kitsune_core::update::current_version()
+            );
+        }
+        if !first_launch {
+            std::env::remove_var("KITSUNE_UPDATE_E2E_AUTO");
+        }
+    }
+
     // Deep-link handling, before any Qt object exists.
     //
     // `kitsune://auth#access_token=...` is what AniList redirects to after the

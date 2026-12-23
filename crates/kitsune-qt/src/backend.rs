@@ -1304,6 +1304,16 @@ use kitsune_core::update::{
 /// The default page size, mirroring `commands::DEFAULT_LIMIT` in the Tauri app.
 const DEFAULT_LIMIT: u32 = 20;
 
+/// CI-only hook for the Windows updater end-to-end test.
+///
+/// When `KITSUNE_UPDATE_E2E_AUTO` is set, the startup check bypasses the
+/// daily throttle and, after finding an update, drives the same production
+/// `downloadUpdate` and `installUpdate` commands the UI buttons call. Unset in
+/// every normal launch, so it changes nothing for readers.
+fn update_e2e_auto() -> bool {
+    std::env::var_os("KITSUNE_UPDATE_E2E_AUTO").is_some()
+}
+
 /// Unix seconds, for the update-check throttle.
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -6465,9 +6475,10 @@ impl qobject::Backend {
             return;
         };
 
+        let e2e_auto = update_e2e_auto();
         let settings = self.rust().settings.read();
         let state_store = Arc::clone(&self.rust().update_state);
-        if silent {
+        if silent && !e2e_auto {
             let now = unix_now();
             if !settings.auto_check_updates || !state_store.read().is_due(now) {
                 return;
@@ -6526,6 +6537,10 @@ impl qobject::Backend {
                     let json = serde_json::to_string(&info).unwrap_or_else(|_| "null".into());
                     let _ = qt_thread
                         .queue(move |qobject| qobject.update_available(QString::from(&json)));
+                    if e2e_auto {
+                        let auto_thread = qt_thread.clone();
+                        let _ = auto_thread.queue(|qobject| qobject.download_update());
+                    }
                 }
                 Ok(CheckOutcome::UpToDate { current }) => {
                     if let Ok(mut slot) = available.lock() {
@@ -6581,6 +6596,7 @@ impl qobject::Backend {
             return;
         }
 
+        let e2e_auto = update_e2e_auto();
         let qt_thread = self.qt_thread();
         let runtime = Arc::clone(&self.rust().runtime);
         let downloaded = Arc::clone(&self.rust().downloaded_update);
@@ -6616,6 +6632,10 @@ impl qobject::Backend {
                     }
                     let _ = qt_thread
                         .queue(move |qobject| qobject.update_downloaded(QString::from(&json)));
+                    if e2e_auto {
+                        let auto_thread = qt_thread.clone();
+                        let _ = auto_thread.queue(|qobject| qobject.install_update());
+                    }
                 }
                 Err(err) => {
                     tracing::warn!("update download failed: {err:#}");
