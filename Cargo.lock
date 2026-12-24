@@ -1988,7 +1988,7 @@ dependencies = [
 
 [[package]]
 name = "kitsune-core"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "kitsune-qt"
-version = "1.5.2"
+version = "1.5.3"
 dependencies = [
  "anyhow",
  "cxx",

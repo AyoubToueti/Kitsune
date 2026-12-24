@@ -2,6 +2,15 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.5.3 (2026-12-24)
+
+### Fixes
+
+**updater**
+
+- hand Windows updates to the NSIS installer directly ([b77e665](https://github.com/AyoubToueti/Kitsune/commit/b77e665319d37f4de9f5c080d7e51b4699db4d34), 2026-12-23)
+
+
 ## 1.5.2 (2026-12-23)
 
 ### Features
@@ -18,7 +27,6 @@ All notable changes to Kitsune, generated from the git history. v1.0.0 is the fi
 - detect remote end and stop casts cleanly ([27da2ad](https://github.com/AyoubToueti/Kitsune/commit/27da2ad0eec36470f74ad89aec49c9031142e7f3), 2026-12-22)
 - keep seeked subtitles in time, and test the cast fixes ([56a0fb8](https://github.com/AyoubToueti/Kitsune/commit/56a0fb8966722ed7765e4821f0b8bc8453c9c289), 2026-12-22)
 - resume local playback and sync audio on mid-episode casts ([e18ee5d](https://github.com/AyoubToueti/Kitsune/commit/e18ee5dbfbd54a5a4762815dbbb523276bb1fe0c), 2026-12-22)
-
 
 ## 1.5.1 (2026-12-19)
 
