@@ -61,8 +61,29 @@ Popup {
     property bool resumePromptOpen: false
     property real resumeSeekTarget: -1
     property bool resumeHandled: false
+    // True only for an explicit episode open/resume. Selecting a file from a
+    // season pack, Next Ep and EOF auto-advance start a fresh episode and
+    // must not replay a saved position or show the continue prompt.
+    property bool resumeEligible: false
     property bool resumeLast: false
     property int resumeFileIdx: -1
+    // True from the moment the next episode/file is chosen until mpv reports
+    // it loaded. Controls and the HUD read 0/0 while this is set, and the
+    // recording timer is paused, so the previous episode's position can never
+    // leak into the new episode's display or saved progress.
+    property bool episodeLoading: false
+
+    // End-of-episode prompt/auto-next state.
+    readonly property bool autoPlayNext: modal.appSettings.autoPlayNext !== false
+    property bool nextEpisodeDismissed: false
+    // Set when mpv reports EOF so the card stays available for a manual
+    // Continue even if mpv clears position/duration while sitting idle.
+    property bool episodeEnded: false
+    // Episode catalogue keyed by anime-page episode number, used to fill the
+    // next-episode card with the same title/image the anime page shows.
+    property var episodeCatalogue: ({})
+    property string episodeCatalogueKey: ""
+    property bool episodeCatalogueRequested: false
 
     function fmtTime(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -85,6 +106,8 @@ Popup {
     // Reads `position`/`duration` here so the Text binding tracks them.
     function timecodeText() {
         const casting = bottomControls && bottomControls.castViewActive
+        if (modal.episodeLoading && !casting)
+            return fmtTime(0) + "  /  " + fmtTime(0)
         const item = playerLoader.item
         const position = casting ? bottomControls.pos() : (item ? (item.position || 0) : 0)
         const duration = casting ? bottomControls.dur() : (item ? (item.duration || 0) : 0)
@@ -101,6 +124,7 @@ Popup {
     }
 
     function requestResume() {
+        if (!modal.resumeEligible) return
         if (modal.backend) modal.backend.getWatchPositions()
     }
 
@@ -134,10 +158,10 @@ Popup {
         id: resumeApply
         interval: 400
         repeat: true
-        running: modal.resumeSeekTarget >= 0
+        running: modal.resumeSeekTarget >= 0 && !modal.episodeLoading
         onTriggered: {
             const p = playerLoader.item
-            if (!p) return
+            if (!p || modal.episodeLoading) return
             if ((p.duration || 0) > 0) {
                 p.command(["seek", String(modal.resumeSeekTarget), "absolute"])
                 modal.resumeSeekTarget = -1
@@ -207,22 +231,274 @@ Popup {
     property bool filesDrawerOpen: false
     property string fileFilter: ""
 
+    // Natural order key: pad every number so "2" sorts before "10". The
+    // torrent's own order is arbitrary (episode 01 can sit after 23).
+    function naturalNameKey(name) {
+        return String(name || "").toLowerCase().replace(/\d+/g, function (d) {
+            return ("0000000000" + d).slice(-10)
+        })
+    }
+
+    function isPlayableFile(file) {
+        if (!file) return false
+        if (file.playable !== undefined && file.playable !== null)
+            return file.playable === true
+        return /\.(mkv|mp4|avi|webm|mov|m4v)$/i.test(String(file.name || ""))
+    }
+
+    function episodeOfFile(file) {
+        if (!file) return 0
+        const n = Number(file.episode)
+        if (!isFinite(n) || n <= 0) return 0
+        return Math.round(n)
+    }
+
+    function fileByIdx(idx) {
+        for (let i = 0; i < modal.files.length; i++) {
+            if (modal.files[i].idx === idx) return modal.files[i]
+        }
+        return null
+    }
+
+    // Playable files in episode order. Known episode numbers come first and
+    // ascending; files whose names carried no number (extras, NCEDs) sort
+    // after them in natural filename order. Subtitle/cover rows are dropped.
+    function orderedPlayableFiles() {
+        const rows = modal.files.filter(function (f) {
+            return modal.isPlayableFile(f)
+        })
+        rows.sort(function (a, b) {
+            const ea = modal.episodeOfFile(a)
+            const eb = modal.episodeOfFile(b)
+            if (ea > 0 && eb > 0 && ea !== eb) return ea - eb
+            if (ea > 0 && eb === 0) return -1
+            if (ea === 0 && eb > 0) return 1
+            const ka = modal.naturalNameKey(a.name)
+            const kb = modal.naturalNameKey(b.name)
+            if (ka < kb) return -1
+            if (ka > kb) return 1
+            return (Number(a.idx) || 0) - (Number(b.idx) || 0)
+        })
+        return rows
+    }
+
+    // The playable episode `delta` steps from the one playing, or null.
+    // Numbered episodes only chain to other numbered episodes, so finishing
+    // the last episode never auto-plays an NCED or a preview extra.
+    function adjacentEpisodeFile(delta) {
+        const rows = modal.orderedPlayableFiles()
+        let pos = -1
+        for (let i = 0; i < rows.length; i++) {
+            if (rows[i].idx === modal.chosenIdx) { pos = i; break }
+        }
+        if (pos < 0) return null
+        const currentEp = modal.episodeOfFile(rows[pos])
+        if (currentEp > 0) {
+            for (let i = pos + delta; i >= 0 && i < rows.length; i += delta) {
+                const ep = modal.episodeOfFile(rows[i])
+                if (ep <= 0) continue
+                if ((delta > 0 && ep > currentEp) || (delta < 0 && ep < currentEp))
+                    return rows[i]
+            }
+            return null
+        }
+        return rows[pos + delta] || null
+    }
+
+    readonly property var nextEpisodeFile: modal.adjacentEpisodeFile(1)
+    readonly property var previousEpisodeFile: modal.adjacentEpisodeFile(-1)
+    readonly property bool hasNextEpisode: modal.nextEpisodeFile !== null
+    readonly property string nextEpisodeLabel: {
+        const f = modal.nextEpisodeFile
+        if (!f) return ""
+        const ep = modal.nextEpisodeNumber()
+        return ep > 0 ? "Episode " + ep : (f.name || "")
+    }
+
+    function episodeKey() {
+        return String(modal.animeProvider || "anilist") + ":"
+            + String(modal.animeId || 0)
+    }
+
+    function adoptEpisodeCatalogue(json) {
+        let payload = null
+        try { payload = JSON.parse(json) } catch (e) { payload = null }
+        const info = (payload && payload.info) ? payload.info : []
+        const map = ({})
+        for (let i = 0; i < info.length; i++) {
+            const entry = info[i]
+            if (!entry || entry.number === undefined || entry.number === null)
+                continue
+            map[String(entry.number)] = {
+                "title": entry.title || "",
+                "thumbnail": entry.thumbnail || ""
+            }
+        }
+        modal.episodeCatalogue = map
+        modal.episodeCatalogueKey = modal.episodeKey()
+        modal.episodeCatalogueRequested = false
+    }
+
+    // Ask for the episode catalogue only once per open, reusing DetailPage's
+    // cache so the usual Detail -> Play path makes no extra request.
+    function ensureEpisodeCatalogue() {
+        if (!modal.backend || modal.animeId <= 0) return
+        const key = modal.episodeKey()
+        if (modal.episodeCatalogueKey === key) return
+        if (modal.episodeCatalogueRequested) return
+        const cached = DetailCache.episodes(key)
+        if (cached !== "") {
+            modal.adoptEpisodeCatalogue(cached)
+            return
+        }
+        modal.episodeCatalogueRequested = true
+        modal.backend.getEpisodes(modal.animeId, modal.animeProvider)
+    }
+
+    // The anime-page episode number of the next file. Mirrors
+    // `applySelectedEpisode`: a file-number delta preserves an absolute
+    // numbering offset, so the prompt and catalogue lookup stay in the same
+    // numbering as the Detail page.
+    function nextEpisodeNumber() {
+        const nextFile = modal.nextEpisodeFile
+        if (!nextFile) return 0
+        const nextParsed = modal.episodeOfFile(nextFile)
+        const currentFile = modal.fileByIdx(modal.chosenIdx)
+        const currentParsed = modal.episodeOfFile(currentFile)
+        if (currentParsed > 0 && nextParsed > 0)
+            return Math.max(1, modal.episodeNumber + (nextParsed - currentParsed))
+        if (modal.episodeNumber > 0) return modal.episodeNumber + 1
+        return nextParsed
+    }
+
+    function cleanEpisodeTitle(title, number) {
+        let t = String(title || "").trim()
+        if (t === "") return ""
+        const prefix = new RegExp(
+            "^ep(?:isode)?\\.?\\s*" + number + "\\b[\\s:\\-\\u2013\\u2014]*", "i")
+        return t.replace(prefix, "").trim()
+    }
+
+    function nextEpisodeTitle() {
+        const number = modal.nextEpisodeNumber()
+        const entry = modal.episodeCatalogue[String(number)]
+        let title = entry ? modal.cleanEpisodeTitle(entry.title, number) : ""
+        if (title.length === 0) title = modal.animeTitle || ""
+        return title
+    }
+
+    function nextEpisodeThumbnail() {
+        const number = modal.nextEpisodeNumber()
+        const entry = modal.episodeCatalogue[String(number)]
+        if (entry && entry.thumbnail) return entry.thumbnail
+        return modal.episodeThumbnail || modal.animeBanner || ""
+    }
+
+    // Start time of the chapter currently playing, when it is the ending/ED.
+    function endingChapterStart(p) {
+        if (!p) return -1
+        const chapters = p.chapterList
+        if (!chapters || chapters.length === undefined || chapters.length === 0)
+            return -1
+        const pos = p.position || 0
+        let current = null
+        for (let i = 0; i < chapters.length; i++) {
+            const ch = chapters[i]
+            if (!ch) continue
+            const time = Number(ch.time)
+            if (!isFinite(time)) continue
+            if (time <= pos) current = ch
+            else break
+        }
+        if (!current || !current.title) return -1
+        if (!/ed|ending|outro/i.test(String(current.title))) return -1
+        const start = Number(current.time)
+        return isFinite(start) ? start : -1
+    }
+
+    // The card appears at the start of the ending chapter when one is
+    // detected, otherwise in the last 30 seconds (shorter for short files).
+    function nextPromptWindowStart() {
+        const p = playerLoader.item
+        if (!p || modal.episodeLoading) return -1
+        const dur = p.duration || 0
+        if (dur <= 0) return -1
+        const edStart = modal.endingChapterStart(p)
+        if (edStart >= 0 && edStart < dur) return edStart
+        const lead = Math.min(30, Math.max(3, dur * 0.15))
+        return Math.max(0, dur - lead)
+    }
+
+    function nextPromptActive() {
+        if (modal.stage !== "play" || modal.episodeLoading
+                || modal.nextEpisodeDismissed) return false
+        if (!modal.hasNextEpisode) return false
+        if (bottomControls && bottomControls.castActive) return false
+        if (modal.episodeEnded) return true
+        const p = playerLoader.item
+        if (!p) return false
+        const dur = p.duration || 0
+        if (dur <= 0) return false
+        const start = modal.nextPromptWindowStart()
+        if (start < 0) return false
+        return (p.position || 0) >= start
+    }
+
+    function nextPromptRemaining() {
+        if (modal.episodeEnded) return 0
+        const p = playerLoader.item
+        if (!p) return 0
+        return Math.max(0, (p.duration || 0) - (p.position || 0))
+    }
+
+    function nextPromptProgress() {
+        if (modal.episodeEnded) return 0
+        const p = playerLoader.item
+        if (!p) return 0
+        const dur = p.duration || 0
+        const start = modal.nextPromptWindowStart()
+        if (dur <= 0 || start < 0) return 0
+        const span = Math.max(0.001, dur - start)
+        return Math.max(0, Math.min(1,
+            (dur - (p.position || 0)) / span))
+    }
+
+    function continueToNextEpisode() {
+        if (modal.episodeLoading || !modal.hasNextEpisode) return
+        modal.advanceEpisode(1)
+    }
+
+    function cancelNextEpisodePrompt() {
+        modal.nextEpisodeDismissed = true
+    }
+
+    function fileDisplayLabel(file) {
+        if (!file) return ""
+        if (modal.localPlayback) return file.episodeLabel || file.name || ""
+        const ep = modal.episodeOfFile(file)
+        const name = file.name || ""
+        if (ep > 0)
+            return name.length > 0 ? "Episode " + ep + "  \u00b7  " + name
+                                   : "Episode " + ep
+        return name
+    }
+
     function visibleFiles() {
         const needle = modal.fileFilter.trim().toLowerCase()
-        // Natural order: pad every number so "2" sorts before "10". The
-        // torrent's own order is arbitrary (episode 01 can sit after 23).
-        function key(f) {
-            return String(f.name || "").toLowerCase().replace(/\d+/g, function (d) {
-                return ("0000000000" + d).slice(-10)
-            })
-        }
         const rows = modal.files.filter(function (f) {
             if (needle === "") return true
-            const label = String(f.episodeLabel || "") + " " + String(f.name || "")
+            const label = String(f.episodeLabel || "") + " "
+                + String(f.episode || "") + " " + String(f.name || "")
             return label.toLowerCase().indexOf(needle) >= 0
         })
         return rows.sort(function (a, b) {
-            const ka = key(a), kb = key(b)
+            const ea = modal.episodeOfFile(a)
+            const eb = modal.episodeOfFile(b)
+            if (ea > 0 && eb > 0 && ea !== eb) return ea - eb
+            if (ea > 0 && eb === 0) return -1
+            if (ea === 0 && eb > 0) return 1
+            const ka = modal.naturalNameKey(a.name)
+            const kb = modal.naturalNameKey(b.name)
             return ka < kb ? -1 : (ka > kb ? 1 : 0)
         })
     }
@@ -385,6 +661,7 @@ Popup {
     }
 
     function doSkipIntro() {
+        if (modal.episodeLoading) return
         if (bottomControls && bottomControls.castActive) return
         const p = playerLoader.item
         if (!p) return
@@ -409,6 +686,7 @@ Popup {
     }
 
     function doSkipEnding() {
+        if (modal.episodeLoading) return
         if (bottomControls && bottomControls.castActive) return
         const p = playerLoader.item
         if (!p) return
@@ -433,6 +711,7 @@ Popup {
     }
 
     function currentChapterTitle() {
+        if (modal.episodeLoading) return ""
         const p = playerLoader.item
         if (!p) return ""
         const chapters = p.chapterList
@@ -584,10 +863,10 @@ Popup {
     Timer {
         interval: 5000
         repeat: true
-        running: modal.stage === "play" && modal.opened
+        running: modal.stage === "play" && modal.opened && !modal.episodeLoading
         onTriggered: {
             const p = playerLoader.item
-            if (!p || !modal.backend || modal.animeId <= 0) return
+            if (!p || modal.episodeLoading || !modal.backend || modal.animeId <= 0) return
             const pos = p.position || 0
             const dur = p.duration || 0
             if (pos > 0) {
@@ -639,6 +918,13 @@ Popup {
         const s = Object.assign({}, modal.appSettings)
         s.resumeBehavior = behavior
         s.resumeRewindSeconds = Math.max(0, Math.round(rewind))
+        modal.appSettings = s
+        if (modal.backend) modal.backend.setSettings(JSON.stringify(s))
+    }
+
+    function setAutoPlayNext(enabled) {
+        const s = Object.assign({}, modal.appSettings)
+        s.autoPlayNext = enabled === true
         modal.appSettings = s
         if (modal.backend) modal.backend.setSettings(JSON.stringify(s))
     }
@@ -716,10 +1002,17 @@ Popup {
         modal.resumeLast = resumeLast === true
         modal.resumeFileIdx = -1
         modal.resumeHandled = false
+        modal.resumeEligible = true
         modal.resumePromptOpen = false
         modal.resumeSeekTarget = -1
         modal.pendingResume = null
+        modal.episodeLoading = false
         modal.lastPlayedRecorded = false
+        modal.nextEpisodeDismissed = false
+        modal.episodeEnded = false
+        modal.episodeCatalogue = ({})
+        modal.episodeCatalogueKey = ""
+        modal.episodeCatalogueRequested = false
 
         // Identity.
         modal.animeId = anime
@@ -728,6 +1021,7 @@ Popup {
         modal.absoluteEpisode = absolute
         modal.releaseMode = mode
 
+        modal.ensureEpisodeCatalogue()
         modal.open()
     }
 
@@ -765,7 +1059,14 @@ Popup {
         modal.loadedAnimeId = 0
         modal.loadedEpisode = 0
         modal.lastPlayedRecorded = false
+        modal.resumeEligible = true
+        modal.nextEpisodeDismissed = false
+        modal.episodeEnded = false
+        modal.episodeCatalogue = ({})
+        modal.episodeCatalogueKey = ""
+        modal.episodeCatalogueRequested = false
         modal.downloadStatus = ""
+        if (modal.animeId > 0) modal.ensureEpisodeCatalogue()
 
         let selected = -1
         for (let i = 0; i < modal.files.length; i++) {
@@ -823,7 +1124,8 @@ Popup {
         // and closing the popup moved the disc without anything having played.
         modal.savePositionNow()
         const p = playerLoader.item
-        if (!modal.lastPlayedRecorded && p && (p.duration || 0) > 0
+        if (!modal.episodeLoading && !modal.lastPlayedRecorded
+                && p && (p.duration || 0) > 0
                 && modal.backend && modal.animeId > 0) {
             modal.lastPlayedRecorded = true
             modal.backend.recordLastPlayed(
@@ -833,14 +1135,90 @@ Popup {
     }
 
     function savePositionNow() {
+        if (modal.episodeLoading) return
         const p = playerLoader.item
         if (!p || !modal.backend || modal.animeId <= 0) return
-        const pos = p.position || 0
+        const pos = (p.position || 0) > 0 ? p.position : (modal.lastPlayhead || 0)
         const dur = p.duration || 0
         if (pos > 0) {
             modal.backend.recordWatchPosition(
                 modal.animeId, modal.episodeNumber, pos, dur)
         }
+    }
+
+    // Persist where the episode being left actually stopped before its
+    // episode number is overwritten by the next file. Also records the
+    // Continue entry if the five-second timer had not fired yet.
+    function finishCurrentEpisode() {
+        if (modal.episodeLoading) return
+        const p = playerLoader.item
+        if (!p || !modal.backend || modal.animeId <= 0) return
+        modal.savePositionNow()
+        if (!modal.lastPlayedRecorded && (p.duration || 0) > 0) {
+            modal.lastPlayedRecorded = true
+            modal.backend.recordLastPlayed(
+                modal.animeId, modal.episodeNumber, modal.animeProvider)
+        }
+    }
+
+    // Per-episode state that must not carry from one file to the next.
+    function resetEpisodeState() {
+        modal.lastPlayedRecorded = false
+        modal.resumeHandled = false
+        modal.resumePromptOpen = false
+        modal.resumeSeekTarget = -1
+        modal.pendingResume = null
+        modal.reloadAttempts = 0
+        modal.reloadSeekTarget = -1
+        modal.lastPlayhead = 0
+        modal.nextEpisodeDismissed = false
+        modal.episodeEnded = false
+        modal.episodeLoading = true
+    }
+
+    // Adopt the selected file's episode number. An open that already knows
+    // its episode (a single-episode search, or a resume) keeps it and shifts
+    // by the file-number delta, preserving an absolute-numbering offset. A
+    // season pack opens with episode 0 and takes the number from the file.
+    function applySelectedEpisode(file, switching) {
+        if (!file) return
+        const parsed = modal.episodeOfFile(file)
+        if (parsed <= 0) return
+        if (modal.episodeNumber <= 0) {
+            modal.episodeNumber = parsed
+            modal.absoluteEpisode = parsed
+            return
+        }
+        if (!switching) return
+        const current = modal.fileByIdx(modal.chosenIdx)
+        const currentParsed = modal.episodeOfFile(current)
+        if (currentParsed > 0) {
+            const delta = parsed - currentParsed
+            if (delta !== 0) {
+                modal.episodeNumber = Math.max(1, modal.episodeNumber + delta)
+                modal.absoluteEpisode = Math.max(1, modal.absoluteEpisode + delta)
+            }
+        } else {
+            modal.episodeNumber = parsed
+            modal.absoluteEpisode = parsed
+        }
+    }
+
+    // Step to the adjacent episode in the same pack (or downloaded list).
+    // Returns false when there is nothing on that side.
+    function advanceEpisode(delta) {
+        const file = modal.adjacentEpisodeFile(delta)
+        if (!file) return false
+        modal.resumeEligible = false
+        if (modal.localPlayback) {
+            for (let i = 0; i < modal.files.length; i++) {
+                if (modal.files[i].idx === file.idx)
+                    return modal.playLocal(i)
+            }
+            return false
+        }
+        modal.play(file.idx)
+        return true
     }
 
     function displayTitle(item) {
@@ -1066,6 +1444,18 @@ Popup {
             return
         }
         if (torrentId < 0) return
+        const file = modal.fileByIdx(idx)
+        const wasPlaying = modal.stage === "play" && modal.chosenIdx >= 0
+            && modal.chosenIdx !== idx
+        // A pack open has episode 0 until a file is picked; that pick starts
+        // a fresh episode, just like a manual switch or Next Ep.
+        const packStart = !wasPlaying
+            && (modal.releaseMode === "packs" || modal.episodeNumber <= 0)
+        if (wasPlaying || packStart) modal.resumeEligible = false
+        if (wasPlaying) modal.finishCurrentEpisode()
+        modal.applySelectedEpisode(file, wasPlaying)
+        modal.resetEpisodeState()
+        if (wasPlaying) modal.stopCurrentFile()
         chosenIdx = idx
         // ONE call: select the file, wait for the engine to accept it, warm
         // both ends, then resolve the URL. See Backend::prepareStream.
@@ -1088,10 +1478,16 @@ Popup {
             return false
         }
         modal.localPlayback = true
-        modal.chosenIdx = file.idx !== undefined ? file.idx : idx
+        const nextIdx = file.idx !== undefined ? file.idx : idx
+        const wasPlaying = modal.stage === "play" && modal.chosenIdx >= 0
+            && modal.chosenIdx !== nextIdx
+        if (wasPlaying) modal.resumeEligible = false
+        if (wasPlaying) modal.finishCurrentEpisode()
+        modal.resetEpisodeState()
+        if (wasPlaying) modal.stopCurrentFile()
+        modal.chosenIdx = nextIdx
         modal.episodeNumber = file.episode || 0
         modal.absoluteEpisode = file.episode || 0
-        modal.lastPlayedRecorded = false
         modal.playingUrl = path
         modal.stage = "play"
         if (playerLoader.item) modal.loadStream()
@@ -1125,8 +1521,16 @@ Popup {
         }
     }
 
+    // Stop the file being left without tearing down the mpv core, so the next
+    // episode can load into the same player.
+    function stopCurrentFile() {
+        const p = playerLoader.item
+        if (p !== null) p.command(["stop"])
+    }
+
     function backToDownloads() {
         if (bottomControls) bottomControls.stopCast(false)
+        episodeLoading = false
         stopPlayer()
         chosenIdx = -1
         playingUrl = ""
@@ -1139,6 +1543,7 @@ Popup {
             return
         }
         if (bottomControls) bottomControls.stopCast(false)
+        episodeLoading = false
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1156,6 +1561,7 @@ Popup {
 
     function teardown() {
         if (bottomControls) bottomControls.stopCast(false)
+        episodeLoading = false
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1171,9 +1577,16 @@ Popup {
         resumeLast = false
         resumeFileIdx = -1
         resumeHandled = false
+        resumeEligible = false
         resumePromptOpen = false
         resumeSeekTarget = -1
         pendingResume = null
+        episodeLoading = false
+        nextEpisodeDismissed = false
+        episodeEnded = false
+        episodeCatalogue = ({})
+        episodeCatalogueKey = ""
+        episodeCatalogueRequested = false
         localPlayback = false
     }
 
@@ -1290,7 +1703,28 @@ Popup {
             modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
             modal.animeTitle = t.userPreferred || t.english || t.romaji
                                || modal.downloadTitle()
-            if (!modal.resumeLast) modal.search()
+            modal.ensureEpisodeCatalogue()
+            // A resume that opened straight into the player has nothing to
+            // search for, even if its metadata reply lands after `resumeLast`
+            // was consumed.
+            if (!modal.resumeLast && modal.stage !== "play") modal.search()
+        }
+
+        function onEpisodesReady(id, provider, json) {
+            if (Number(id) !== Number(modal.animeId)
+                    || String(provider) !== String(modal.animeProvider)) return
+            DetailCache.putEpisodes(modal.episodeKey(), json)
+            modal.adoptEpisodeCatalogue(json)
+        }
+
+        function onEpisodesFailed(id, provider, message) {
+            if (Number(id) !== Number(modal.animeId)
+                    || String(provider) !== String(modal.animeProvider)) return
+            // Remember that this work's catalogue is unavailable so the card
+            // falls back to the poster without reopening the request loop.
+            modal.episodeCatalogue = ({})
+            modal.episodeCatalogueKey = modal.episodeKey()
+            modal.episodeCatalogueRequested = false
         }
 
                 function onReleasesReady(tag, json) {
@@ -1508,19 +1942,21 @@ Popup {
                 // written, so Continue Watching silently stopped updating
                 // (it filters `progress > 0`). The disc kept working because
                 // it is fed from the timer below, a different function.
-                modal.backend.setListEntry(
-                    modal.animeId, "current", modal.episodeNumber, modal.animeProvider)
-                if (modal.releaseMagnet.length > 0) {
-                    // Per-episode: the backend keys on (provider, id, episode)
-                    // and derives the info hash from the magnet itself.
-                    modal.backend.recordLastRelease(
-                        modal.animeId, modal.animeProvider, modal.episodeNumber,
-                        modal.releaseMagnet, modal.chosenIdx,
-                        modal.fileNameFor(modal.chosenIdx))
+                if (modal.episodeNumber > 0) {
+                    modal.backend.setListEntry(
+                        modal.animeId, "current", modal.episodeNumber, modal.animeProvider)
+                    if (modal.releaseMagnet.length > 0) {
+                        // Per-episode: the backend keys on (provider, id, episode)
+                        // and derives the info hash from the magnet itself.
+                        modal.backend.recordLastRelease(
+                            modal.animeId, modal.animeProvider, modal.episodeNumber,
+                            modal.releaseMagnet, modal.chosenIdx,
+                            modal.fileNameFor(modal.chosenIdx))
+                    }
                 }
             }
             modal.resumeHandled = false
-            modal.requestResume()
+            if (modal.resumeEligible) modal.requestResume()
         }
 
         function onStreamingFallback(reason) {
@@ -1534,6 +1970,7 @@ Popup {
         }
 
         function onWatchPositionsReady(json) {
+            if (!modal.resumeEligible) return
             const all = JSON.parse(json) || {}
             const saved = all[String(modal.animeId)]
             if (!saved) return
@@ -1544,7 +1981,10 @@ Popup {
             modal.applyResume(saved)
         }
 
-        function onStreamUrlFailed(message) { modal.error = message }
+        function onStreamUrlFailed(message) {
+            modal.episodeLoading = false
+            modal.error = message
+        }
 
         function onTorrentStatsReady(json) {
             const next = JSON.parse(json)
@@ -2309,11 +2749,27 @@ Popup {
                             target: playerLoader.item
                             function onStateChanged() {
                                 const p = playerLoader.item
-                                if (p && (p.position || 0) > 0)
+                                if (p && !modal.episodeLoading && (p.position || 0) > 0)
                                     modal.lastPlayhead = p.position
                             }
+                            function onFileLoaded() {
+                                modal.episodeEnded = false
+                                if (modal.episodeLoading) modal.episodeLoading = false
+                            }
                             function onEndFile(reason, error) {
+                                if (reason === "eof") {
+                                    if (modal.episodeLoading) return
+                                    if (modal.stage !== "play"
+                                            || modal.playingUrl.length === 0) return
+                                    if (bottomControls && bottomControls.castActive) return
+                                    modal.episodeEnded = true
+                                    if (modal.hasNextEpisode && modal.autoPlayNext
+                                            && !modal.nextEpisodeDismissed)
+                                        modal.advanceEpisode(1)
+                                    return
+                                }
                                 if (reason !== "error") return
+                                if (modal.episodeLoading) modal.episodeLoading = false
                                 if (modal.localPlayback || modal.playingUrl.length === 0) return
                                 if (playerLoader.item === null) return
                                 if (modal.engineError !== "") return
@@ -2667,6 +3123,7 @@ Popup {
                             }
 
                             player: playerLoader.item
+                            loading: modal.episodeLoading
                             backend: modal.backend
                             playingUrl: modal.playingUrl
                             torrentId: modal.localPlayback ? -1 : modal.torrentId
@@ -2683,7 +3140,26 @@ Popup {
                             onTriggerOSD: (icon, label) => osdToast.trigger(icon, label)
                             onSkipIntro: modal.doSkipIntro()
                             onSkipEnding: modal.doSkipEnding()
+                            hasNextEpisode: modal.hasNextEpisode && !modal.episodeLoading
+                            nextEpisodeLabel: modal.nextEpisodeLabel
+                            onNextEpisode: if (!modal.episodeLoading) modal.advanceEpisode(1)
                             onOpenInfo: modal.infoOpen = !modal.infoOpen
+                        }
+
+                        NextEpisodeCard {
+                            id: nextEpisodeCard
+                            visible: modal.nextPromptActive()
+                            episodeNumber: modal.nextEpisodeNumber()
+                            episodeTitle: modal.nextEpisodeTitle()
+                            thumbnail: modal.nextEpisodeThumbnail()
+                            progress: modal.nextPromptProgress()
+                            remainingSeconds: modal.nextPromptRemaining()
+                            autoNext: modal.autoPlayNext
+                            fullscreen: modal.fullscreen
+                            controlsVisible: bottomControls.opacity > 0.01
+                            controlsHeight: bottomControls.height
+                            onContinueRequested: modal.continueToNextEpisode()
+                            onCancelRequested: modal.cancelNextEpisodePrompt()
                         }
 
                         GlassPanel {
@@ -2877,7 +3353,9 @@ Popup {
                             readonly property bool isOpTime: /op|opening/i.test(chap)
                             readonly property bool isEdTime: /ed|ending|outro/i.test(chap)
                             
-                            visible: modal.stage === "play" && modal.chromeVisible && (isOpTime || isEdTime)
+                            visible: modal.stage === "play" && !modal.episodeLoading
+                                && !modal.nextPromptActive()
+                                && modal.chromeVisible && (isOpTime || isEdTime)
 
                             RowLayout {
                                 id: skipOverlayRow
@@ -2983,7 +3461,8 @@ Popup {
                             width: Math.min(340, parent.width - 64)
                             height: bufferFox.implicitHeight + 24
 
-                            visible: modal.stage === "play" && modal.playerBuffering()
+                            visible: modal.stage === "play"
+                                && (modal.episodeLoading || modal.playerBuffering())
 
                             Rectangle {
                                 anchors.fill: parent
@@ -3000,10 +3479,13 @@ Popup {
                                 compact: true
                                 kind: "loading"
                                 showActions: false
-                                title: "Buffering\u2026"
-                                message: modal.localPlayback
+                                title: modal.episodeLoading
+                                    ? "Loading episode\u2026" : "Buffering\u2026"
+                                message: modal.episodeLoading
                                     ? ""
-                                    : (modal.percent(modal.fileFraction()) + "%")
+                                    : (modal.localPlayback
+                                        ? ""
+                                        : (modal.percent(modal.fileFraction()) + "%"))
                                 artWidth: 88
                             }
                         }
@@ -3127,9 +3609,7 @@ Popup {
                                     spacing: 1
                                     Text {
                                         Layout.fillWidth: true
-                                        text: modal.localPlayback
-                                            ? (modelData.episodeLabel || modelData.name)
-                                            : modelData.name
+                                        text: modal.fileDisplayLabel(modelData)
                                         color: Theme.ink
                                         font.pixelSize: 11
                                         elide: Text.ElideRight
@@ -3339,9 +3819,7 @@ Popup {
                                             spacing: 1
                                             Text {
                                                 Layout.fillWidth: true
-                                                text: modal.localPlayback
-                                                    ? (modelData.episodeLabel || modelData.name)
-                                                    : modelData.name
+                                                text: modal.fileDisplayLabel(modelData)
                                                 color: Theme.ink
                                                 font.pixelSize: 11
                                                 elide: Text.ElideRight
@@ -3493,6 +3971,7 @@ Popup {
             shortcuts: modal.shortcutMap
             resumeBehavior: modal.resumeBehavior
             resumeRewind: modal.resumeRewind
+            autoPlayNext: modal.autoPlayNext
             fullscreenTimecode: modal.fullscreenTimecode
             timecodeFormat: modal.timecodeFormat
             open: modal.settingsOpen
@@ -3502,6 +3981,7 @@ Popup {
             onCloseRequested: modal.settingsOpen = false
             onShortcutChanged: (action, sequence) => modal.setShortcut(action, sequence)
             onResumeChanged: (behavior, rewind) => modal.setResume(behavior, rewind)
+            onAutoPlayNextToggled: (enabled) => modal.setAutoPlayNext(enabled)
             onFullscreenTimecodeToggled: (enabled) => modal.setFullscreenTimecode(enabled)
             onTimecodeFormatSelected: (format) => modal.setTimecodeFormat(format)
         }
