@@ -503,14 +503,15 @@ Window {
         DetailPage {
             onBack: root.goBack()
             onOpenAnime: (id, provider) => root.openDetail(id, provider)
-            // An episode click always searches afresh: `openFor` clears the
-            // previous list and, critically, leaves `resumeLast` false so this
-            // cannot replay the last release from another work.
+            // An episode click tries a cached pack release for this work first
+            // (mapping the episode straight to its file), then falls back to a
+            // fresh normal search. `resumeLast` stays false so this can never
+            // replay another work's remembered release.
             onOpenWatch: (animeId, malId, episodeNumber, absoluteEpisode) => {
                 // `animeProvider` resolves to this DetailPage's own property,
                 // so the watch modal fetches from the same source as the page.
-                watchModal.openFor(animeId, malId, episodeNumber, absoluteEpisode,
-                    "episodes", false, animeProvider)
+                watchModal.openEpisode(animeId, malId, episodeNumber, absoluteEpisode,
+                    "episodes", animeProvider)
             }
             // The detail page's "Resume Ep N" CTA and its watched episode
             // cards: `resumeLast` asks the modal to replay the remembered

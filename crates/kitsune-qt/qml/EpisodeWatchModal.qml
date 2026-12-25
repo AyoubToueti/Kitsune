@@ -71,6 +71,11 @@ Popup {
     // player stage, so the release picker and pack-file list never flash in
     // between.
     property bool directResume: false
+    // Set only when the episode grid resolved this episode to a file inside a
+    // cached pack release. Consumed by `onOpened`; any failure falls back to
+    // the normal release search instead of surfacing a cache error.
+    property var pendingCachedSource: null
+    property bool cachedEpisodeOpen: false
     // True from the moment the next episode/file is chosen until mpv reports
     // it loaded. Controls and the HUD read 0/0 while this is set, and the
     // recording timer is paused, so the previous episode's position can never
@@ -975,7 +980,7 @@ Popup {
     // `provider` is the id's namespace, defaulting to AniList for callers that
     // predate the parameter. Without it the modal's own `getAnime` would ask
     // AniList for a Kitsu id and fetch a different work.
-    function openFor(anime, mal, episode, absolute, mode, resumeLast, provider) {
+    function openFor(anime, mal, episode, absolute, mode, resumeLast, provider, cachedSource) {
         // Per-open search state. The generation bump orphans any reply still
         // in flight from the previous open.
         modal.searchGeneration += 1
@@ -1006,6 +1011,13 @@ Popup {
         modal.resumeLast = resumeLast === true
         modal.resumeFileIdx = -1
         modal.directResume = false
+        modal.cachedEpisodeOpen = false
+        const hasCachedSource = !modal.resumeLast
+            && cachedSource && cachedSource.kind === "torrent"
+            && cachedSource.path
+            && cachedSource.fileIdx !== undefined && cachedSource.fileIdx !== null
+            && cachedSource.fileIdx >= 0
+        modal.pendingCachedSource = hasCachedSource ? cachedSource : null
         modal.resumeHandled = false
         modal.resumeEligible = true
         modal.resumePromptOpen = false
@@ -1016,6 +1028,12 @@ Popup {
             // Open directly into the player loading view. A resume must never
             // paint the release stage's "Searching indexers…" spinner while
             // the backend resolves the remembered source.
+            modal.searching = false
+            modal.stage = "play"
+            modal.episodeLoading = true
+        } else if (modal.pendingCachedSource !== null) {
+            // Same idea for an episode found inside a cached pack: go straight
+            // to the player loading view and never flash an indexer search.
             modal.searching = false
             modal.stage = "play"
             modal.episodeLoading = true
@@ -1036,6 +1054,75 @@ Popup {
 
         modal.ensureEpisodeCatalogue()
         modal.open()
+    }
+
+    // Open a clicked episode from the detail-page grid. When a previously
+    // played release for this work has cached `.torrent` metadata, match the
+    // episode to its file and play that file directly. Any miss or error falls
+    // through to `openFor(..., resumeLast=false)`, which searches normally.
+    function openEpisode(anime, mal, episode, absolute, mode, provider) {
+        let source = null
+        if (modal.backend && anime > 0 && episode > 0) {
+            try {
+                source = JSON.parse(modal.backend.resolveCachedEpisode(
+                    anime, provider || "anilist", episode,
+                    Math.max(0, absolute - episode)))
+            } catch (e) {
+                source = null
+            }
+        }
+        modal.openFor(anime, mal, episode, absolute, mode, false, provider, source)
+    }
+
+    // Begin a direct cached-pack open: already have the target file index, so
+    // keep the player loading stage until `onTorrentAdded` confirms the file.
+    function beginCachedEpisode(source) {
+        if (!source || source.kind !== "torrent" || !source.path
+                || source.fileIdx === undefined || source.fileIdx === null
+                || source.fileIdx < 0) return false
+        modal.resumeLast = false
+        modal.pendingCachedSource = null
+        modal.cachedEpisodeOpen = true
+        modal.directResume = true
+        modal.resumeFileIdx = source.fileIdx
+        modal.releaseTitle = source.name || ""
+        modal.releaseMagnet = source.magnet || ""
+        modal.searching = false
+        modal.episodeLoading = true
+        modal.stage = "play"
+        modal.loadedAnimeId = modal.animeId
+        modal.loadedEpisode = modal.episodeNumber
+        modal.backend.addTorrentFile(source.path)
+        return true
+    }
+
+    // A cached pack that cannot be opened must not replace the release list
+    // with an error: drop it and run the normal search for the clicked episode.
+    function fallbackCachedEpisodeToSearch() {
+        if (!modal.cachedEpisodeOpen) return
+        modal.cachedEpisodeOpen = false
+        modal.directResume = false
+        modal.resumeLast = false
+        modal.resumeFileIdx = -1
+        modal.episodeLoading = false
+        modal.error = ""
+        modal.searched = false
+        modal.searching = true
+        modal.releaseTitle = ""
+        modal.releaseMagnet = ""
+        modal.chosenIdx = -1
+        modal.playingUrl = ""
+        modal.files = []
+        modal.progress = null
+        if (modal.torrentId >= 0) {
+            modal.backend.releaseTorrent(modal.torrentId)
+            modal.backend.removeTorrent(modal.torrentId)
+            modal.torrentId = -1
+        }
+        modal.stage = "releases"
+        // Metadata may already be here (then search now) or still in flight
+        // (`onAnimeReady` fires the search once the stage is no longer play).
+        if (modal.titles.length > 0) modal.search()
     }
 
     // Opened from the Downloads page. The payload is a JSON object containing
@@ -1106,6 +1193,13 @@ Popup {
             // disk, so the backend picks between a finished file, cached
             // `.torrent` metadata and the remembered magnet.
             modal.backend.playResume(animeId, modal.animeProvider, modal.episodeNumber)
+            return
+        }
+        if (modal.pendingCachedSource !== null) {
+            // The episode grid already matched this episode inside a cached
+            // pack. Fetch metadata for the header while the known file loads.
+            modal.backend.getAnime(animeId, modal.animeProvider)
+            modal.beginCachedEpisode(modal.pendingCachedSource)
             return
         }
         // Guard on BOTH ids: a different episode of the same work needs its own
@@ -1590,6 +1684,8 @@ Popup {
         resumeLast = false
         resumeFileIdx = -1
         directResume = false
+        pendingCachedSource = null
+        cachedEpisodeOpen = false
         resumeHandled = false
         resumeEligible = false
         resumePromptOpen = false
@@ -1826,6 +1922,10 @@ Popup {
                 if (best >= 0) { modal.play(best); return }
             }
             if (handle === null) {
+                if (modal.cachedEpisodeOpen) {
+                    modal.fallbackCachedEpisodeToSearch()
+                    return
+                }
                 modal.resumeLast = false
                 modal.directResume = false
                 modal.episodeLoading = false
@@ -1848,7 +1948,7 @@ Popup {
             // Comparing it against `files.length` and indexing with it picked
             // the wrong file (or none) whenever the torrent's indices did not
             // happen to line up with the array order.
-            if (resuming && modal.resumeFileIdx >= 0) {
+            if ((resuming || modal.cachedEpisodeOpen) && modal.resumeFileIdx >= 0) {
                 const target = modal.resumeFileIdx
                 for (let i = 0; i < modal.files.length; i++) {
                     if (modal.files[i].idx === target) {
@@ -1857,6 +1957,12 @@ Popup {
                         return
                     }
                 }
+            }
+            // A cached-pack episode whose file vanished from the metadata is a
+            // cache miss, not a chooser: fall back to the normal search.
+            if (modal.cachedEpisodeOpen) {
+                modal.fallbackCachedEpisodeToSearch()
+                return
             }
             // A direct resume that could not find its remembered file (or
             // had no valid index) falls back to the normal chooser.
@@ -1933,6 +2039,19 @@ Popup {
                 modal.backend.addMagnet(source.magnet)
                 return
             }
+            // No exact record for this episode: a previously played pack for
+            // the work may still have cached metadata that lists it.
+            let cached = null
+            if (modal.backend && modal.animeId > 0 && modal.episodeNumber > 0) {
+                try {
+                    cached = JSON.parse(modal.backend.resolveCachedEpisode(
+                        modal.animeId, modal.animeProvider, modal.episodeNumber,
+                        modal.offset()))
+                } catch (e) {
+                    cached = null
+                }
+            }
+            if (modal.beginCachedEpisode(cached)) return
             // Nothing remembered: fall through to a normal search silently, so
             // the reader sees a release list rather than an error about a
             // resume that was never possible.
@@ -1950,6 +2069,10 @@ Popup {
             }
         }
         function onTorrentAddFailed(message) {
+            if (modal.cachedEpisodeOpen) {
+                modal.fallbackCachedEpisodeToSearch()
+                return
+            }
             modal.searching = false
             if (modal.directResume || modal.resumeLast) {
                 modal.directResume = false
@@ -1980,6 +2103,7 @@ Popup {
             modal.playingUrl = url
             modal.stage = "play"
             modal.directResume = false
+            modal.cachedEpisodeOpen = false
             modal.backend.holdTorrent(torrentId)
             modal.loadStream()
             if (modal.backend && modal.animeId > 0) {
@@ -2034,6 +2158,10 @@ Popup {
         }
 
         function onStreamUrlFailed(message) {
+            if (modal.cachedEpisodeOpen) {
+                modal.fallbackCachedEpisodeToSearch()
+                return
+            }
             modal.episodeLoading = false
             modal.searching = false
             modal.error = message
