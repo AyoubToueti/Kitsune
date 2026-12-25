@@ -2277,12 +2277,38 @@ fn download_files_json(
 ///
 /// A season pack lists `Show - 01.mkv`, `Show - 02.mkv`, ... and each record
 /// must carry its OWN number, or the Downloads page shows seven rows all
-/// claiming to be episode 1. Delegates to the indexer's parser so a file name
-/// is read exactly like a release name, with the same "delimited token"
-/// discipline that stops `1080p` matching as episode 1080.
+/// claiming to be episode 1. Shared with the player path so downloads and
+/// playback read file names the same way.
 fn episode_from_filename(file_name: &str) -> Option<u32> {
-    let parsed = kitsune_core::indexer::parse::parse_release(file_name);
-    parsed.episode
+    kitsune_core::torrent_files::episode_from_name(file_name)
+}
+
+/// A `TorrentHandle` as the QML file list expects it, with each file annotated
+/// with its parsed episode number and whether it is a playable video.
+///
+/// The player needs both to move to the next episode of a season pack without
+/// re-parsing names in JavaScript, and to keep subtitle/cover rows from
+/// becoming "next". Extra fields are additive: callers that only read
+/// `idx`/`name`/`lengthBytes` are unaffected.
+fn torrent_handle_json(handle: &kitsune_core::player::state::TorrentHandle) -> String {
+    let files: Vec<serde_json::Value> = handle
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "idx": file.idx,
+                "name": file.name,
+                "lengthBytes": file.length_bytes,
+                "episode": kitsune_core::torrent_files::episode_from_name(&file.name).unwrap_or(0),
+                "playable": kitsune_core::torrent_files::is_playable(&file.name),
+            })
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({
+        "id": handle.id,
+        "files": files,
+    }))
+    .unwrap_or_else(|_| "null".into())
 }
 
 /// Parse a QML-supplied download id (`""` or garbage becomes `0`).
@@ -3087,7 +3113,7 @@ impl qobject::Backend {
         runtime.spawn(async move {
             match player.add_magnet(&magnet_uri).await {
                 Ok(handle) => {
-                    let json = serde_json::to_string(&handle).unwrap_or_else(|_| "null".into());
+                    let json = torrent_handle_json(&handle);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
@@ -6856,7 +6882,7 @@ impl qobject::Backend {
             // torrent came from.
             match player.add_torrent(&path).await {
                 Ok(handle) => {
-                    let json = serde_json::to_string(&handle).unwrap_or_else(|_| "null".into());
+                    let json = torrent_handle_json(&handle);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
@@ -7098,5 +7124,32 @@ mod downloaded_for_anime_tests {
         let mut record = sample_record(1);
         record.output_path = path.display().to_string();
         assert_eq!(downloaded_views_for(&[record], 1, "anilist").len(), 0);
+    }
+
+    #[test]
+    fn torrent_handle_json_annotates_episode_and_playability() {
+        let handle = kitsune_core::player::state::TorrentHandle {
+            id: 7,
+            files: vec![
+                kitsune_core::player::state::TorrentFile {
+                    idx: 0,
+                    name: "Show - 05 [1080p].mkv".to_string(),
+                    length_bytes: 100,
+                },
+                kitsune_core::player::state::TorrentFile {
+                    idx: 1,
+                    name: "Show - 05 [1080p].ass".to_string(),
+                    length_bytes: 1,
+                },
+            ],
+        };
+        let json = torrent_handle_json(&handle);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["id"], 7);
+        let files = value["files"].as_array().unwrap();
+        assert_eq!(files[0]["episode"], 5);
+        assert_eq!(files[0]["playable"], true);
+        assert_eq!(files[1]["episode"], 5);
+        assert_eq!(files[1]["playable"], false);
     }
 }
