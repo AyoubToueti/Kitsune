@@ -1737,13 +1737,21 @@ enum ResumeSource {
     /// Cached `.torrent` metadata, ready to hand to the engine.
     Torrent {
         path: String,
+        #[serde(rename = "fileIdx")]
         file_idx: u32,
         #[serde(default)]
         name: String,
+        /// The remembered magnet, carried even when the cached metadata was
+        /// the cheaper source to open. Advancing to another file in the same
+        /// pack records the new episode's release, and that write needs the
+        /// magnet; clearing it here made episode 6 forget how to be resumed.
+        #[serde(default)]
+        magnet: String,
     },
     /// Only the magnet survives; the file list has to be re-resolved.
     Magnet {
         magnet: String,
+        #[serde(rename = "fileIdx")]
         file_idx: u32,
         #[serde(default)]
         name: String,
@@ -1772,6 +1780,7 @@ fn resolve_resume(
             path: path.display().to_string(),
             file_idx,
             name: remembered.name.clone(),
+            magnet: remembered.magnet.clone(),
         });
     }
 
@@ -7163,5 +7172,19 @@ mod downloaded_for_anime_tests {
         assert_eq!(files[0]["playable"], true);
         assert_eq!(files[1]["episode"], 5);
         assert_eq!(files[1]["playable"], false);
+    }
+
+    #[test]
+    fn cached_torrent_resume_serialises_its_magnet_and_file_idx() {
+        let source = ResumeSource::Torrent {
+            path: "/tmp/show.torrent".to_string(),
+            file_idx: 5,
+            name: "Show - 06".to_string(),
+            magnet: "magnet:?xt=urn:btih:abc".to_string(),
+        };
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(value["kind"], "torrent");
+        assert_eq!(value["fileIdx"], 5);
+        assert_eq!(value["magnet"], "magnet:?xt=urn:btih:abc");
     }
 }
