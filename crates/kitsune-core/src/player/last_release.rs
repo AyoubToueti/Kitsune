@@ -152,6 +152,23 @@ impl LastReleaseStore {
             .unwrap_or_default()
     }
 
+    /// Every remembered release for one work, newest first.
+    ///
+    /// Unlike [`Self::read`], this is not keyed by episode: it answers "what
+    /// releases do we still have for this work?" so a cached pack can serve
+    /// an episode that was never played before. Namespaces are kept apart the
+    /// same way `read` does.
+    pub fn read_work(&self, provider: &str, anime_id: i64) -> Vec<LastRelease> {
+        let ns = namespace(provider);
+        let mut entries: Vec<LastRelease> = self
+            .read_all()
+            .into_values()
+            .filter(|entry| entry.anime_id == anime_id && namespace(&entry.provider) == ns)
+            .collect();
+        entries.sort_by(|a, b| b.at.cmp(&a.at));
+        entries
+    }
+
     /// Remember that one episode of a work played `magnet` at `file_idx`.
     ///
     /// Overwrites any previous release for THAT episode only -- the whole point
@@ -519,5 +536,31 @@ mod tests {
         std::fs::write(store.path(), "{ not json").unwrap();
 
         assert_eq!(store.read("anilist", 21, 1), None);
+    }
+
+    #[test]
+    fn read_work_returns_newest_first_and_keeps_namespaces_apart() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.path(),
+            r#"{
+                "entries": {
+                    "anilist:21:1": {"animeId":21,"provider":"anilist","episode":1,"magnet":"m1","fileIdx":0,"name":"e1.mkv","at":10},
+                    "anilist:21:2": {"animeId":21,"provider":"anilist","episode":2,"magnet":"m2","fileIdx":1,"name":"e2.mkv","at":30},
+                    "anilist:22:1": {"animeId":22,"provider":"anilist","episode":1,"magnet":"other","fileIdx":0,"name":"o.mkv","at":50},
+                    "kitsu:21:1": {"animeId":21,"provider":"kitsu","episode":1,"magnet":"kitsu","fileIdx":0,"name":"k.mkv","at":60}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let releases = store.read_work("anilist", 21);
+        let magnets: Vec<&str> = releases.iter().map(|r| r.magnet.as_str()).collect();
+        assert_eq!(magnets, vec!["m2", "m1"]);
+
+        let kitsu = store.read_work("kitsu", 21);
+        assert_eq!(kitsu.len(), 1);
+        assert_eq!(kitsu[0].magnet, "kitsu");
     }
 }
