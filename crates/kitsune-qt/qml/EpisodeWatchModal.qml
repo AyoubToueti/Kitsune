@@ -67,6 +67,10 @@ Popup {
     property bool resumeEligible: false
     property bool resumeLast: false
     property int resumeFileIdx: -1
+    // True while a cached resume is loading its known file directly in the
+    // player stage, so the release picker and pack-file list never flash in
+    // between.
+    property bool directResume: false
     // True from the moment the next episode/file is chosen until mpv reports
     // it loaded. Controls and the HUD read 0/0 while this is set, and the
     // recording timer is paused, so the previous episode's position can never
@@ -1001,12 +1005,21 @@ Popup {
         // Resume state, so a previous "continue" cannot leak into this open.
         modal.resumeLast = resumeLast === true
         modal.resumeFileIdx = -1
+        modal.directResume = false
         modal.resumeHandled = false
         modal.resumeEligible = true
         modal.resumePromptOpen = false
         modal.resumeSeekTarget = -1
         modal.pendingResume = null
         modal.episodeLoading = false
+        if (modal.resumeLast) {
+            // Open directly into the player loading view. A resume must never
+            // paint the release stage's "Searching indexers…" spinner while
+            // the backend resolves the remembered source.
+            modal.searching = false
+            modal.stage = "play"
+            modal.episodeLoading = true
+        }
         modal.lastPlayedRecorded = false
         modal.nextEpisodeDismissed = false
         modal.episodeEnded = false
@@ -1086,8 +1099,8 @@ Popup {
         // The downloaded list is already complete; there is nothing to search.
         if (modal.localPlayback) return
         if (modal.resumeLast) {
-            modal.searching = true
-            modal.stage = "releases"
+            // Already on the player stage with its loading overlay; `openFor`
+            // set that before the popup became visible.
             modal.backend.getAnime(animeId, modal.animeProvider)
             // Not `getLastRelease`: the answer depends on what is still on
             // disk, so the backend picks between a finished file, cached
@@ -1576,6 +1589,7 @@ Popup {
         stage = "releases"
         resumeLast = false
         resumeFileIdx = -1
+        directResume = false
         resumeHandled = false
         resumeEligible = false
         resumePromptOpen = false
@@ -1797,8 +1811,9 @@ Popup {
         function onTorrentAdded(json) {
             modal.searching = false
             const handle = JSON.parse(json)
+            const direct = modal.directResume
 
-            if (modal.autoPlay) {
+            if (modal.autoPlay && !direct) {
                 let best = -1
                 let bestSize = -1
                 for (const f of modal.files) {
@@ -1810,10 +1825,16 @@ Popup {
                 }
                 if (best >= 0) { modal.play(best); return }
             }
-            if (handle === null) return
+            if (handle === null) {
+                modal.resumeLast = false
+                modal.directResume = false
+                modal.episodeLoading = false
+                modal.searching = false
+                if (direct) modal.stage = "releases"
+                return
+            }
             modal.torrentId = handle.id
             modal.files = handle.files || []
-            modal.stage = "files"
             // Consume the resume flag HERE, before any branch can return.
             //
             // It used to be cleared only on a successful match, so a resume
@@ -1831,11 +1852,19 @@ Popup {
                 const target = modal.resumeFileIdx
                 for (let i = 0; i < modal.files.length; i++) {
                     if (modal.files[i].idx === target) {
+                        if (!direct) modal.stage = "files"
                         modal.play(target)
                         return
                     }
                 }
             }
+            // A direct resume that could not find its remembered file (or
+            // had no valid index) falls back to the normal chooser.
+            if (direct) {
+                modal.directResume = false
+                modal.episodeLoading = false
+            }
+            modal.stage = "files"
             // A pack has no episode to match on, and `pickFile(..., 0, ...)`
             // falls through to the first video file -- which would silently
             // play episode 1 of a batch. Leave the reader on the file list to
@@ -1858,7 +1887,7 @@ Popup {
                 // nothing to remove. `playLocal` needs the same file shape the
                 // Downloads page hands it.
                 modal.resumeLast = false
-                modal.searching = true
+                modal.searching = false
                 modal.localPlayback = true
                 modal.files = [{
                     idx: 0,
@@ -1873,12 +1902,20 @@ Popup {
                 modal.resumeFileIdx = (source.fileIdx === undefined
                     || source.fileIdx === null) ? -1 : source.fileIdx
                 modal.releaseTitle = source.name || ""
-                // A cached `.torrent` carries no magnet, so this release cannot
-                // be re-recorded this once. Clearing it (rather than leaving the
-                // PREVIOUS episode's magnet) stops `onStreamUrlReady` writing a
-                // stale magnet against this episode.
-                modal.releaseMagnet = ""
-                modal.searching = true
+                // The backend now carries the remembered magnet alongside the
+                // cached `.torrent` path. Keeping it lets episode 6 be recorded
+                // when auto-advance moves off this resumed episode; an older
+                // backend without it still resumes, just without re-recording.
+                modal.releaseMagnet = source.magnet || ""
+                modal.searching = false
+                // We already know which file to play. Stay on the player stage
+                // with its loading overlay instead of showing the release
+                // picker or the pack file list while the cached metadata and
+                // stream URL resolve. A stale/missing index still reaches
+                // `onTorrentAdded`, which falls back to the file list.
+                modal.directResume = true
+                modal.episodeLoading = true
+                modal.stage = "play"
                 modal.backend.addTorrentFile(source.path)
                 return
             }
@@ -1887,7 +1924,12 @@ Popup {
                     || source.fileIdx === null) ? -1 : source.fileIdx
                 modal.releaseMagnet = source.magnet
                 modal.releaseTitle = source.name || ""
-                modal.searching = true
+                modal.searching = false
+                // Resolving a remembered magnet is not an indexer search; show
+                // the player loading view while the file list resolves.
+                modal.directResume = true
+                modal.episodeLoading = true
+                modal.stage = "play"
                 modal.backend.addMagnet(source.magnet)
                 return
             }
@@ -1895,7 +1937,10 @@ Popup {
             // the reader sees a release list rather than an error about a
             // resume that was never possible.
             modal.resumeLast = false
-            modal.searching = false
+            modal.directResume = false
+            modal.episodeLoading = false
+            modal.stage = "releases"
+            modal.searching = true
             if (loadedAnimeId !== modal.animeId) {
                 loadedAnimeId = modal.animeId
                 titles = []
@@ -1906,6 +1951,12 @@ Popup {
         }
         function onTorrentAddFailed(message) {
             modal.searching = false
+            if (modal.directResume || modal.resumeLast) {
+                modal.directResume = false
+                modal.resumeLast = false
+                modal.episodeLoading = false
+                modal.stage = "releases"
+            }
             // A download borrowed this add: report it in the toast rather than
             // replacing the release list with an error, which would suggest the
             // whole search failed.
@@ -1928,6 +1979,7 @@ Popup {
             }
             modal.playingUrl = url
             modal.stage = "play"
+            modal.directResume = false
             modal.backend.holdTorrent(torrentId)
             modal.loadStream()
             if (modal.backend && modal.animeId > 0) {
@@ -1983,7 +2035,12 @@ Popup {
 
         function onStreamUrlFailed(message) {
             modal.episodeLoading = false
+            modal.searching = false
             modal.error = message
+            if (modal.directResume) {
+                modal.directResume = false
+                modal.stage = modal.files.length > 0 ? "files" : "releases"
+            }
         }
 
         function onTorrentStatsReady(json) {
