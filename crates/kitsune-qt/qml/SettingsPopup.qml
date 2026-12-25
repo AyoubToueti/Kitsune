@@ -122,6 +122,7 @@ Popup {
             popup.resumeValue = s.resumeBehavior || "ask"
             popup.rewindValue = (s.resumeRewindSeconds !== undefined && s.resumeRewindSeconds !== null)
                 ? s.resumeRewindSeconds : 20
+            popup.autoPlayNextValue = s.autoPlayNext !== false
             popup.binaryUnitsValue = s.useBinaryUnits === true
             popup.titleLanguageValue = s.titleLanguage || "english"
             popup.autoCheckUpdatesValue = s.autoCheckUpdates !== false
@@ -183,6 +184,8 @@ Popup {
     property string resumeValue: "ask"
     // Seconds to rewind from the saved position on resume.
     property int rewindValue: 20
+    // Whether the end-of-episode card advances to the next file on its own.
+    property bool autoPlayNextValue: true
 
     // Whether the speed test reads in MiB/s rather than Mbps.
     property bool binaryUnitsValue: false
@@ -287,6 +290,7 @@ Popup {
         s.minSeeders = Math.round(seedersBox.value)
         s.theme = popup.themeValue
         s.resumeRewindSeconds = popup.rewindValue
+        s.autoPlayNext = popup.autoPlayNextValue
         s.shortcuts = popup.shortcuts
         s.resumeBehavior = popup.resumeValue
         s.useBinaryUnits = popup.binaryUnitsValue
@@ -1075,6 +1079,37 @@ Popup {
                         }
                         Text {
                             text: "A saved position is rewound by this much so you get a run-up into the scene."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: Theme.borderSubtle
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Text {
+                                text: "Auto-play next episode"
+                                color: Theme.ink
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                            }
+                            ThemedSwitch {
+                                checked: popup.autoPlayNextValue
+                                onToggled: {
+                                    popup.autoPlayNextValue = checked
+                                    popup.save()
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Shows the next-episode card near the end and moves on by itself when its countdown finishes. Turn off to keep the card for a manual Continue or Cancel."
                             color: Theme.inkFaint
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap

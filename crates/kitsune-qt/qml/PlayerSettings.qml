@@ -15,6 +15,8 @@ Item {
     // ("ask" | "seek" | "fresh"), and how many seconds to rewind from it.
     property string resumeBehavior: "ask"
     property int resumeRewind: 20
+    // Whether the end-of-episode card advances to the next file on its own.
+    property bool autoPlayNext: true
 
     // Fullscreen HUD: show elapsed/total and current time at the corners
     // while the header and control bar are hidden.
@@ -30,6 +32,7 @@ Item {
     /// Emitted when the reader changes the Continue Watching behaviour or the
     /// rewind delay from the in-player settings card.
     signal resumeChanged(string behavior, int rewind)
+    signal autoPlayNextToggled(bool enabled)
     signal fullscreenTimecodeToggled(bool enabled)
     signal timecodeFormatSelected(string format)
 
@@ -653,6 +656,28 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: "The player starts this many seconds before the saved spot, so you get a run-up into the scene."
+                        color: Theme.inkFaint
+                        font.pixelSize: 10
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        SettingLabel {
+                            text: "Auto-play next episode"
+                            Layout.fillWidth: true
+                        }
+                        ThemedSwitch {
+                            checked: card.autoPlayNext
+                            onToggled: card.autoPlayNextToggled(checked)
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Shows the next-episode card near the end and moves on by itself when its countdown finishes. Turn off to keep the card for a manual Continue or Cancel."
                         color: Theme.inkFaint
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
