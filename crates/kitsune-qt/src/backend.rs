@@ -719,6 +719,22 @@ pub mod qobject {
         #[cxx_name = "playResume"]
         fn play_resume(self: Pin<&mut Self>, anime_id: i64, provider: QString, episode: i32);
 
+        /// Resolve an episode to a file inside a cached release for this work.
+        ///
+        /// Scans the work's remembered releases (newest first), reads their
+        /// cached `.torrent` metadata and matches the requested episode. The
+        /// answer uses the same `ResumeSource` JSON shape as `playResume`, or
+        /// `"null"` when nothing matches and the caller should search normally.
+        #[qinvokable]
+        #[cxx_name = "resolveCachedEpisode"]
+        fn resolve_cached_episode(
+            self: Pin<&mut Self>,
+            anime_id: i64,
+            provider: QString,
+            episode: i32,
+            offset: i32,
+        ) -> QString;
+
         /// Add a cached `.torrent` FILE and wait for its file list.
         ///
         /// Emits the same `torrentAdded` / `torrentAddFailed` signals as
@@ -1756,6 +1772,76 @@ enum ResumeSource {
         #[serde(default)]
         name: String,
     },
+}
+
+/// Find the requested episode inside any cached release remembered for a work.
+///
+/// A season pack selected for one episode is remembered under that episode's
+/// key, but its cached `.torrent` metadata lists every file. Scanning the
+/// work's records lets a different episode from the same pack be resolved
+/// without a new search. Returns `None` on any miss so callers can fall back.
+fn cached_episode_source(
+    store: &kitsune_core::player::LastReleaseStore,
+    provider: &str,
+    anime_id: i64,
+    episode: i32,
+    offset: i32,
+) -> Option<ResumeSource> {
+    if episode <= 0 {
+        return None;
+    }
+    let episode = episode as u32;
+    let offset = offset.max(0) as u32;
+    let mut seen_hashes = std::collections::HashSet::new();
+
+    for remembered in store.read_work(provider, anime_id) {
+        let stored = remembered
+            .info_hash
+            .as_deref()
+            .map(|hash| hash.trim().to_ascii_lowercase())
+            .filter(|hash| !hash.is_empty())
+            .and_then(|hash| cached_torrent_path(&hash).map(|path| (hash, path)));
+        // Prefer the stored hash, but fall back to the magnet when the stored
+        // one is missing, malformed or has no cached file, so a legacy/bad
+        // record cannot hide a perfectly valid cached torrent.
+        let (hash, path) = match stored {
+            Some(pair) => pair,
+            None => {
+                let Ok(hash) = kitsune_core::torrent::parse_info_hash(&remembered.magnet) else {
+                    continue;
+                };
+                let hash = hash.trim().to_ascii_lowercase();
+                let Some(path) = cached_torrent_path(&hash) else {
+                    continue;
+                };
+                (hash, path)
+            }
+        };
+        if !seen_hashes.insert(hash) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(files) = kitsune_core::torrent_files::files_from_torrent_bytes(&bytes) else {
+            continue;
+        };
+        let playable: Vec<_> = files
+            .into_iter()
+            .filter(|file| kitsune_core::torrent_files::is_playable(&file.name))
+            .collect();
+        let Some(file) = kitsune_core::torrent_files::file_for_episode(&playable, episode, offset)
+        else {
+            continue;
+        };
+        return Some(ResumeSource::Torrent {
+            path: path.display().to_string(),
+            file_idx: file.idx as u32,
+            name: file.name.clone(),
+            magnet: remembered.magnet.clone(),
+        });
+    }
+    None
 }
 
 fn resolve_resume(
@@ -6889,6 +6975,25 @@ impl qobject::Backend {
             .map(|resume| serde_json::to_string(&resume).unwrap_or_else(|_| "null".to_string()))
             .unwrap_or_else(|| "null".to_string());
         self.resume_ready(QString::from(&json));
+    }
+
+    fn resolve_cached_episode(
+        self: Pin<&mut Self>,
+        anime_id: i64,
+        provider: QString,
+        episode: i32,
+        offset: i32,
+    ) -> QString {
+        let json = cached_episode_source(
+            &self.rust().last_releases,
+            &provider.to_string(),
+            anime_id,
+            episode,
+            offset,
+        )
+        .and_then(|source| serde_json::to_string(&source).ok())
+        .unwrap_or_else(|| "null".to_string());
+        QString::from(&json)
     }
 
     fn add_torrent_file(self: Pin<&mut Self>, path: QString) {
