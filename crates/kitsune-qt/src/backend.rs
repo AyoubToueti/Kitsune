@@ -3113,6 +3113,18 @@ impl qobject::Backend {
         runtime.spawn(async move {
             match player.add_magnet(&magnet_uri).await {
                 Ok(handle) => {
+                    // Keep the resolved metadata so a season pack selected for
+                    // one episode can map its other files without searching
+                    // again, and so a resume can skip the DHT round trip.
+                    if let Ok(info_hash) = kitsune_core::torrent::parse_info_hash(&magnet_uri) {
+                        if let Some(bytes) = player.torrent_bytes(handle.id) {
+                            if let Err(err) = save_cached_torrent(&info_hash, &bytes) {
+                                tracing::warn!(
+                                    "could not cache torrent metadata for {info_hash}: {err:#}"
+                                );
+                            }
+                        }
+                    }
                     let json = torrent_handle_json(&handle);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
