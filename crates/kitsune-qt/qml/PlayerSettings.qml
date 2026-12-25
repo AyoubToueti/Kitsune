@@ -275,15 +275,29 @@ Item {
             }
 
             Flickable {
+                id: tabScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: width
-                contentHeight: body.implicitHeight
+                contentHeight: {
+                    if (card.tab === "playback") return playbackBody.implicitHeight
+                    if (card.tab === "video") return videoBody.implicitHeight
+                    if (card.tab === "audio") return audioBody.implicitHeight
+                    if (card.tab === "subtitles") return subtitlesBody.implicitHeight
+                    if (card.tab === "resume") return resumeBody.implicitHeight
+                    if (card.tab === "shortcuts") return shortcutsBody.implicitHeight
+                    return 0
+                }
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
 
+                Connections {
+                    target: card
+                    function onTabChanged() { tabScroll.contentY = 0 }
+                }
+
                 ColumnLayout {
-                    id: body
+                    id: playbackBody
                     width: parent.width
                     spacing: 14
                     visible: card.tab === "playback"
@@ -406,6 +420,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: videoBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "video"
@@ -518,6 +533,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: audioBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "audio"
@@ -538,6 +554,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: subtitlesBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "subtitles"
@@ -582,6 +599,7 @@ Item {
                 // in the general Settings popup; edits here write straight to
                 // settings through the modal's resumeChanged handler.
                 ColumnLayout {
+                    id: resumeBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "resume"
@@ -685,6 +703,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: shortcutsBody
                     width: parent.width
                     spacing: 8
                     visible: card.tab === "shortcuts"
