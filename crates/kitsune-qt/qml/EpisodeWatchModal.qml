@@ -600,9 +600,11 @@ Popup {
     modal: true
     focus: true
     padding: 0
+    // Clicking the dimmed background must not dismiss the player/watch popup;
+    // close it explicitly with the header close button (or Escape windowed).
     closePolicy: modal.fullscreen
         ? Popup.NoAutoClose
-        : (Popup.CloseOnEscape | Popup.CloseOnPressOutside)
+        : Popup.CloseOnEscape
 
     function toggleFullscreen() {
         modal.fullscreen = !modal.fullscreen
