@@ -2918,13 +2918,80 @@ Popup {
                             font.bold: true
                             font.letterSpacing: 1.2
                         }
-                        Text {
+                        Item {
+                            id: headerTitleClip
                             Layout.fillWidth: true
-                            text: modal.playerHeading
-                            color: Theme.ink
-                            font.pixelSize: 18
-                            font.bold: true
-                            elide: Text.ElideRight
+                            Layout.preferredHeight: headerTitleText.implicitHeight
+                            clip: true
+
+                            readonly property real overflow: Math.max(
+                                0, headerTitleText.implicitWidth - width)
+                            readonly property bool scrolling: overflow > 0.5
+                            property real scrollOffset: 0
+                            property bool marqueeReady: false
+
+                            function syncMarquee() {
+                                if (!marqueeReady) return
+                                headerTitleMarquee.stop()
+                                headerTitleClip.scrollOffset = 0
+                                if (headerTitleClip.scrolling
+                                        && windowHeader.visible && modal.opened)
+                                    headerTitleMarquee.start()
+                            }
+
+                            onOverflowChanged: syncMarquee()
+                            Component.onCompleted: {
+                                marqueeReady = true
+                                syncMarquee()
+                            }
+
+                            Connections {
+                                target: windowHeader
+                                function onVisibleChanged() {
+                                    headerTitleClip.syncMarquee()
+                                }
+                            }
+
+                            Connections {
+                                target: modal
+                                function onOpenedChanged() {
+                                    headerTitleClip.syncMarquee()
+                                }
+                            }
+
+                            Text {
+                                id: headerTitleText
+                                x: -headerTitleClip.scrollOffset
+                                anchors.verticalCenter: parent.verticalCenter
+                                text: modal.playerHeading
+                                color: Theme.ink
+                                font.pixelSize: 18
+                                font.bold: true
+                                wrapMode: Text.NoWrap
+                                onTextChanged: headerTitleClip.syncMarquee()
+                            }
+
+                            // Marquee for long headings: pause, scroll left to
+                            // reveal the end, pause, then jump back and repeat.
+                            SequentialAnimation {
+                                id: headerTitleMarquee
+                                loops: Animation.Infinite
+
+                                PauseAnimation { duration: 900 }
+                                NumberAnimation {
+                                    target: headerTitleClip
+                                    property: "scrollOffset"
+                                    from: 0
+                                    to: headerTitleClip.overflow
+                                    duration: Math.max(
+                                        1200, headerTitleClip.overflow / 0.045)
+                                    easing.type: Easing.Linear
+                                }
+                                PauseAnimation { duration: 900 }
+                                ScriptAction { script: {
+                                    headerTitleClip.scrollOffset = 0
+                                } }
+                            }
                         }
                     }
 
