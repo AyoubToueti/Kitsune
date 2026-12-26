@@ -100,14 +100,23 @@ pub fn remove_in(root: &Path, info_hash: &str) -> Result<()> {
     }
 }
 
+/// Existing cached metadata path under `root`.
+///
+/// Returns `None` when the hash is invalid or nothing has been cached, so the
+/// caller can fall back to the magnet instead of handing the engine a missing
+/// path.
+pub fn cached_path_in(root: &Path, info_hash: &str) -> Option<PathBuf> {
+    let path = path_in(root, info_hash).ok()?;
+    path.is_file().then_some(path)
+}
+
 /// Existing cached metadata path in the default location.
 ///
 /// Returns `None` when the hash is invalid or nothing has been cached, so the
 /// caller can fall back to the magnet instead of handing the engine a missing
 /// path.
 pub fn cached_path(info_hash: &str) -> Option<PathBuf> {
-    let path = path_in(&default_root(), info_hash).ok()?;
-    path.is_file().then_some(path)
+    cached_path_in(&default_root(), info_hash)
 }
 
 /// Cache metadata in the default app-data location.
@@ -135,13 +144,18 @@ mod tests {
     #[test]
     fn round_trips_metadata() {
         let dir = TempDir::new().unwrap();
-        save_in(dir.path(), HASH, b"torrent bytes").unwrap();
+        let saved = save_in(dir.path(), HASH, b"torrent bytes").unwrap();
         assert_eq!(
             load_in(dir.path(), HASH).as_deref(),
             Some(&b"torrent bytes"[..])
         );
+        assert_eq!(
+            cached_path_in(dir.path(), HASH).as_deref(),
+            Some(saved.as_path())
+        );
         remove_in(dir.path(), HASH).unwrap();
         assert!(load_in(dir.path(), HASH).is_none());
+        assert!(cached_path_in(dir.path(), HASH).is_none());
     }
 
     #[test]

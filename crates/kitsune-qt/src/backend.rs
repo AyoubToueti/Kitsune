@@ -1319,9 +1319,9 @@ use kitsune_core::cast::{
 };
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
-    cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
-    save_cached_torrent, DownloadPriority, DownloadRecord, DownloadStatus, DownloadsStore,
-    QueueAction,
+    cached_torrent_path, cached_torrent_path_in, plan_queue, remove_cached_torrent,
+    remove_download_cache, save_cached_torrent, torrent_cache_root, DownloadPriority,
+    DownloadRecord, DownloadStatus, DownloadsStore, QueueAction,
 };
 use kitsune_core::indexer::{
     download_to, probe_rank, probe_releases_standalone, rank, HealthBadge, IndexerRegistry,
@@ -1814,6 +1814,26 @@ fn cached_episode_source(
     episode: i32,
     offset: i32,
 ) -> Option<ResumeSource> {
+    cached_episode_source_in(
+        &torrent_cache_root(),
+        store,
+        provider,
+        anime_id,
+        episode,
+        offset,
+    )
+}
+
+/// The body of [`cached_episode_source`] with an explicit cache root, so tests
+/// never touch the real app-data cache.
+fn cached_episode_source_in(
+    root: &std::path::Path,
+    store: &kitsune_core::player::LastReleaseStore,
+    provider: &str,
+    anime_id: i64,
+    episode: i32,
+    offset: i32,
+) -> Option<ResumeSource> {
     if episode <= 0 {
         return None;
     }
@@ -1827,7 +1847,7 @@ fn cached_episode_source(
             .as_deref()
             .map(|hash| hash.trim().to_ascii_lowercase())
             .filter(|hash| !hash.is_empty())
-            .and_then(|hash| cached_torrent_path(&hash).map(|path| (hash, path)));
+            .and_then(|hash| cached_torrent_path_in(root, &hash).map(|path| (hash, path)));
         // Prefer the stored hash, but fall back to the magnet when the stored
         // one is missing, malformed or has no cached file, so a legacy/bad
         // record cannot hide a perfectly valid cached torrent.
@@ -1838,7 +1858,7 @@ fn cached_episode_source(
                     continue;
                 };
                 let hash = hash.trim().to_ascii_lowercase();
-                let Some(path) = cached_torrent_path(&hash) else {
+                let Some(path) = cached_torrent_path_in(root, &hash) else {
                     continue;
                 };
                 (hash, path)
@@ -7399,5 +7419,127 @@ mod downloaded_for_anime_tests {
         assert_eq!(value["kind"], "torrent");
         assert_eq!(value["fileIdx"], 5);
         assert_eq!(value["magnet"], "magnet:?xt=urn:btih:abc");
+    }
+
+    fn bencode_string(value: &str) -> String {
+        format!("{}:{}", value.len(), value)
+    }
+
+    fn show_pack_torrent(files: &[(&str, u64)]) -> Vec<u8> {
+        let entries = files
+            .iter()
+            .map(|(name, length)| format!("d6:lengthi{length}e4:pathl{}ee", bencode_string(name)))
+            .collect::<String>();
+        format!("d4:infod5:filesl{entries}e4:name4:Showee").into_bytes()
+    }
+
+    fn write_cached_pack(root: &std::path::Path, hash: &str, files: &[(&str, u64)]) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join(format!("{hash}.torrent")),
+            show_pack_torrent(files),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cached_episode_source_resolves_unplayed_episode_from_remembered_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "ab".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[
+                ("Show - 01.mkv", 100),
+                ("Show - 02.mkv", 200),
+                ("Show - 03.srt", 1),
+            ],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write("anilist", 21, 1, &magnet, Some(&hash), 0, "Show - 01.mkv")
+            .unwrap();
+
+        let source = cached_episode_source_in(&root, &store, "anilist", 21, 2, 0)
+            .expect("episode 2 resolves from the cached pack");
+        assert_eq!(
+            source,
+            ResumeSource::Torrent {
+                path: root.join(format!("{hash}.torrent")).display().to_string(),
+                file_idx: 1,
+                name: "Show - 02.mkv".to_string(),
+                magnet,
+            }
+        );
+    }
+
+    #[test]
+    fn cached_episode_source_falls_back_to_magnet_hash_when_stored_hash_is_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "cd".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[("Show - 01.mkv", 100), ("Show - 02.mkv", 200)],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write(
+                "anilist",
+                21,
+                1,
+                &magnet,
+                Some(&"ef".repeat(20)),
+                0,
+                "Show - 01.mkv",
+            )
+            .unwrap();
+
+        let source = cached_episode_source_in(&root, &store, "anilist", 21, 2, 0)
+            .expect("magnet hash finds the cached metadata");
+        match source {
+            ResumeSource::Torrent { file_idx, name, .. } => {
+                assert_eq!(file_idx, 1);
+                assert_eq!(name, "Show - 02.mkv");
+            }
+            other => panic!("expected torrent source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_episode_source_honours_offset_and_ignores_non_video_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "12".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[("Show - 13.mkv", 100), ("Show - 03.srt", 1)],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write("anilist", 21, 1, &magnet, Some(&hash), 0, "Show - 01.mkv")
+            .unwrap();
+
+        // Episode 3 maps to "Show - 13" through a +10 cour offset.
+        let source =
+            cached_episode_source_in(&root, &store, "anilist", 21, 3, 10).expect("offset match");
+        match source {
+            ResumeSource::Torrent { file_idx, name, .. } => {
+                assert_eq!(file_idx, 0);
+                assert_eq!(name, "Show - 13.mkv");
+            }
+            other => panic!("expected torrent source, got {other:?}"),
+        }
+
+        // Without the offset, the subtitle must not count as episode 3.
+        assert!(cached_episode_source_in(&root, &store, "anilist", 21, 3, 0).is_none());
+        // Invalid episode numbers never resolve.
+        assert!(cached_episode_source_in(&root, &store, "anilist", 21, 0, 10).is_none());
     }
 }
