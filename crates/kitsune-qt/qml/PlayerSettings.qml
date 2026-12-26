@@ -15,6 +15,11 @@ Item {
     // ("ask" | "seek" | "fresh"), and how many seconds to rewind from it.
     property string resumeBehavior: "ask"
     property int resumeRewind: 20
+    // Whether the end-of-episode card advances to the next file on its own.
+    property bool autoPlayNext: true
+    // Whether Next Ep picks the release most like the one playing instead of
+    // showing the normal next-episode release list.
+    property bool autoPickSimilarNextRelease: true
 
     // Fullscreen HUD: show elapsed/total and current time at the corners
     // while the header and control bar are hidden.
@@ -30,6 +35,8 @@ Item {
     /// Emitted when the reader changes the Continue Watching behaviour or the
     /// rewind delay from the in-player settings card.
     signal resumeChanged(string behavior, int rewind)
+    signal autoPlayNextToggled(bool enabled)
+    signal autoPickSimilarNextReleaseToggled(bool enabled)
     signal fullscreenTimecodeToggled(bool enabled)
     signal timecodeFormatSelected(string format)
 
@@ -272,15 +279,29 @@ Item {
             }
 
             Flickable {
+                id: tabScroll
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 contentWidth: width
-                contentHeight: body.implicitHeight
+                contentHeight: {
+                    if (card.tab === "playback") return playbackBody.implicitHeight
+                    if (card.tab === "video") return videoBody.implicitHeight
+                    if (card.tab === "audio") return audioBody.implicitHeight
+                    if (card.tab === "subtitles") return subtitlesBody.implicitHeight
+                    if (card.tab === "resume") return resumeBody.implicitHeight
+                    if (card.tab === "shortcuts") return shortcutsBody.implicitHeight
+                    return 0
+                }
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
 
+                Connections {
+                    target: card
+                    function onTabChanged() { tabScroll.contentY = 0 }
+                }
+
                 ColumnLayout {
-                    id: body
+                    id: playbackBody
                     width: parent.width
                     spacing: 14
                     visible: card.tab === "playback"
@@ -403,6 +424,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: videoBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "video"
@@ -515,6 +537,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: audioBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "audio"
@@ -535,6 +558,7 @@ Item {
                 }
 
                 ColumnLayout {
+                    id: subtitlesBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "subtitles"
@@ -579,6 +603,7 @@ Item {
                 // in the general Settings popup; edits here write straight to
                 // settings through the modal's resumeChanged handler.
                 ColumnLayout {
+                    id: resumeBody
                     width: parent.width
                     spacing: 12
                     visible: card.tab === "resume"
@@ -657,9 +682,54 @@ Item {
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        SettingLabel {
+                            text: "Auto-play next episode"
+                            Layout.fillWidth: true
+                        }
+                        ThemedSwitch {
+                            checked: card.autoPlayNext
+                            onToggled: card.autoPlayNextToggled(checked)
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Shows the next-episode card near the end and moves on by itself when its countdown finishes. Turn off to keep the card for a manual Continue or Cancel."
+                        color: Theme.inkFaint
+                        font.pixelSize: 10
+                        wrapMode: Text.WordWrap
+                    }
+
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        SettingLabel {
+                            text: "Keep the same release for next episode"
+                            Layout.fillWidth: true
+                        }
+                        ThemedSwitch {
+                            checked: card.autoPickSimilarNextRelease
+                            onToggled: card.autoPickSimilarNextReleaseToggled(checked)
+                        }
+                    }
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Next Ep searches for the next episode in the background and picks the release that best matches the one playing (group, quality, audio, codecs and subtitles). Turn off to always show the release list. If no close match is found, the list is shown either way."
+                        color: Theme.inkFaint
+                        font.pixelSize: 10
+                        wrapMode: Text.WordWrap
+                    }
                 }
 
                 ColumnLayout {
+                    id: shortcutsBody
                     width: parent.width
                     spacing: 8
                     visible: card.tab === "shortcuts"

@@ -30,6 +30,7 @@ fn main() {
             .qml_file("qml/CastHelpPopup.qml")
             .qml_file("qml/CastingOverlay.qml")
             .qml_file("qml/EpisodeWatchModal.qml")
+            .qml_file("qml/NextEpisodeCard.qml")
             .qml_file("qml/PlayerControls.qml")
             .qml_file("qml/PlayerSettings.qml")
             .qml_file("qml/PlayerIcon.qml")

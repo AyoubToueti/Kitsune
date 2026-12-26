@@ -746,14 +746,30 @@ MpvObject::drainMpvEvents()
         }
         break;
 
-      case MPV_EVENT_FILE_LOADED:
-        if (verbose_) {
-          double duration = 0.0;
-          mpv_double(mpv, "duration", &duration);
-          qDebug("[mpv] file-loaded after %lldms (duration=%.3fs)",
-                 static_cast<long long>(msSinceLoad()), duration);
+      case MPV_EVENT_FILE_LOADED: {
+        // Refresh the cached mirrors before announcing the load so QML reads
+        // the new file's own duration the instant it clears its loading state.
+        bool changed = false;
+        double position = position_;
+        if (mpv_double(mpv, "time-pos", &position) && position != position_) {
+          position_ = position;
+          changed = true;
         }
+        double duration = duration_;
+        if (mpv_double(mpv, "duration", &duration) && duration != duration_) {
+          duration_ = duration;
+          changed = true;
+        }
+        if (changed) {
+          emit stateChanged();
+        }
+        if (verbose_) {
+          qDebug("[mpv] file-loaded after %lldms (duration=%.3fs)",
+                 static_cast<long long>(msSinceLoad()), duration_);
+        }
+        emit fileLoaded();
         break;
+      }
 
       case MPV_EVENT_PLAYBACK_RESTART:
         if (verbose_) {
@@ -832,6 +848,39 @@ MpvObject::drainMpvEvents()
 }
 
 void
+MpvObject::resetPlaybackState()
+{
+  const bool state_changed =
+    position_ != 0.0 || duration_ != 0.0 || buffering_ || buffering_delayed_
+    || cache_forward_bytes_ != 0 || cache_eof_
+    || cache_buffering_percent_ != -1 || cache_ahead_seconds_ != 0.0;
+  const bool ranges_changed = !seekable_ranges_.isEmpty();
+  const bool chapters_changed = !chapterList_.isEmpty();
+
+  position_ = 0.0;
+  duration_ = 0.0;
+  buffering_ = false;
+  buffering_delayed_ = false;
+  buffering_since_ = {};
+  cache_forward_bytes_ = 0;
+  cache_eof_ = false;
+  cache_buffering_percent_ = -1;
+  cache_ahead_seconds_ = 0.0;
+  seekable_ranges_.clear();
+  chapterList_.clear();
+
+  if (ranges_changed) {
+    emit seekableRangesChanged();
+  }
+  if (chapters_changed) {
+    emit chapterListChanged();
+  }
+  if (state_changed) {
+    emit stateChanged();
+  }
+}
+
+void
 MpvObject::command(const QVariant& params)
 {
   // Build an argv-style command from the QVariantList (mpv_command is the
@@ -849,6 +898,14 @@ MpvObject::command(const QVariant& params)
   if (!renderReady_ && isLoad) {
     pendingLoad_ = params;
     return;
+  }
+  const bool isStop =
+    list.size() > 0 && list.first().toString() == QLatin1String("stop");
+  // Both replacing the file and stopping it end the current episode. Clear
+  // the cached values first so no QML binding can read the old position or
+  // duration after the switch has begun.
+  if (isLoad || isStop) {
+    resetPlaybackState();
   }
   // Start the time-to-first-frame clock at the moment of the REQUEST, and
   // forget the previous load's measurement, so a second episode's number is

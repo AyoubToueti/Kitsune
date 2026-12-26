@@ -203,6 +203,11 @@ class MpvObject : public QQuickFramebufferObject
 
   QTimer* poll_ = nullptr;
 
+  /// Clear the cached playback state when the current file is replaced or
+  /// stopped. A new episode must never read the previous file's position,
+  /// duration, cache ranges or chapters before its own load completes.
+  void resetPlaybackState();
+
   friend class MpvRenderer;
 
 public:
@@ -257,6 +262,10 @@ signals:
   /// mpv's error text, empty unless the reason is "error". QML uses this to
   /// reload a stream that died mid-playback instead of showing a black frame.
   void endFile(QString reason, QString error);
+  /// The current `loadfile` finished opening its container. QML clears its
+  /// per-episode loading state here so the controls start updating only once
+  /// the new file is ready to play.
+  void fileLoaded();
 
 private slots:
   void doUpdate();

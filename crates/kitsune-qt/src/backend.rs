@@ -197,6 +197,26 @@ pub mod qobject {
             force: bool,
         );
 
+        /// Find the next episode's release that best resembles `reference`
+        /// (the current release title or file name): same group, resolution,
+        /// source, audio, codecs and subtitles.
+        ///
+        /// `tag` is echoed on `similarNextReady` / `similarNextFailed`.
+        /// `similarNextReady` carries the chosen `Release` JSON, or `null`
+        /// when no reliable match exists, so QML can fall back to the normal
+        /// next-episode release list. Shares the release cache with
+        /// `searchReleases`, so a background prefetch also warms the fallback.
+        #[qinvokable]
+        #[cxx_name = "findSimilarNextRelease"]
+        fn find_similar_next_release(
+            self: Pin<&mut Self>,
+            tag: QString,
+            titles: QString,
+            reference: QString,
+            next_episode: i32,
+            next_absolute_episode: i32,
+        );
+
         /// Add a magnet and return the files it resolves to.
         #[qinvokable]
         #[cxx_name = "addMagnet"]
@@ -719,6 +739,22 @@ pub mod qobject {
         #[cxx_name = "playResume"]
         fn play_resume(self: Pin<&mut Self>, anime_id: i64, provider: QString, episode: i32);
 
+        /// Resolve an episode to a file inside a cached release for this work.
+        ///
+        /// Scans the work's remembered releases (newest first), reads their
+        /// cached `.torrent` metadata and matches the requested episode. The
+        /// answer uses the same `ResumeSource` JSON shape as `playResume`, or
+        /// `"null"` when nothing matches and the caller should search normally.
+        #[qinvokable]
+        #[cxx_name = "resolveCachedEpisode"]
+        fn resolve_cached_episode(
+            self: Pin<&mut Self>,
+            anime_id: i64,
+            provider: QString,
+            episode: i32,
+            offset: i32,
+        ) -> QString;
+
         /// Add a cached `.torrent` FILE and wait for its file list.
         ///
         /// Emits the same `torrentAdded` / `torrentAddFailed` signals as
@@ -1041,6 +1077,13 @@ pub mod qobject {
         fn releases_failed(self: Pin<&mut Self>, tag: QString, message: QString);
 
         #[qsignal]
+        #[cxx_name = "similarNextReady"]
+        fn similar_next_ready(self: Pin<&mut Self>, tag: QString, json: QString);
+        #[qsignal]
+        #[cxx_name = "similarNextFailed"]
+        fn similar_next_failed(self: Pin<&mut Self>, tag: QString, message: QString);
+
+        #[qsignal]
         #[cxx_name = "torrentAdded"]
         fn torrent_added(self: Pin<&mut Self>, json: QString);
         #[qsignal]
@@ -1276,9 +1319,9 @@ use kitsune_core::cast::{
 };
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
-    cached_torrent_path, plan_queue, remove_cached_torrent, remove_download_cache,
-    save_cached_torrent, DownloadPriority, DownloadRecord, DownloadStatus, DownloadsStore,
-    QueueAction,
+    cached_torrent_path, cached_torrent_path_in, plan_queue, remove_cached_torrent,
+    remove_download_cache, save_cached_torrent, torrent_cache_root, DownloadPriority,
+    DownloadRecord, DownloadStatus, DownloadsStore, QueueAction,
 };
 use kitsune_core::indexer::{
     download_to, probe_rank, probe_releases_standalone, rank, HealthBadge, IndexerRegistry,
@@ -1737,17 +1780,115 @@ enum ResumeSource {
     /// Cached `.torrent` metadata, ready to hand to the engine.
     Torrent {
         path: String,
+        #[serde(rename = "fileIdx")]
         file_idx: u32,
         #[serde(default)]
         name: String,
+        /// The remembered magnet, carried even when the cached metadata was
+        /// the cheaper source to open. Advancing to another file in the same
+        /// pack records the new episode's release, and that write needs the
+        /// magnet; clearing it here made episode 6 forget how to be resumed.
+        #[serde(default)]
+        magnet: String,
     },
     /// Only the magnet survives; the file list has to be re-resolved.
     Magnet {
         magnet: String,
+        #[serde(rename = "fileIdx")]
         file_idx: u32,
         #[serde(default)]
         name: String,
     },
+}
+
+/// Find the requested episode inside any cached release remembered for a work.
+///
+/// A season pack selected for one episode is remembered under that episode's
+/// key, but its cached `.torrent` metadata lists every file. Scanning the
+/// work's records lets a different episode from the same pack be resolved
+/// without a new search. Returns `None` on any miss so callers can fall back.
+fn cached_episode_source(
+    store: &kitsune_core::player::LastReleaseStore,
+    provider: &str,
+    anime_id: i64,
+    episode: i32,
+    offset: i32,
+) -> Option<ResumeSource> {
+    cached_episode_source_in(
+        &torrent_cache_root(),
+        store,
+        provider,
+        anime_id,
+        episode,
+        offset,
+    )
+}
+
+/// The body of [`cached_episode_source`] with an explicit cache root, so tests
+/// never touch the real app-data cache.
+fn cached_episode_source_in(
+    root: &std::path::Path,
+    store: &kitsune_core::player::LastReleaseStore,
+    provider: &str,
+    anime_id: i64,
+    episode: i32,
+    offset: i32,
+) -> Option<ResumeSource> {
+    if episode <= 0 {
+        return None;
+    }
+    let episode = episode as u32;
+    let offset = offset.max(0) as u32;
+    let mut seen_hashes = std::collections::HashSet::new();
+
+    for remembered in store.read_work(provider, anime_id) {
+        let stored = remembered
+            .info_hash
+            .as_deref()
+            .map(|hash| hash.trim().to_ascii_lowercase())
+            .filter(|hash| !hash.is_empty())
+            .and_then(|hash| cached_torrent_path_in(root, &hash).map(|path| (hash, path)));
+        // Prefer the stored hash, but fall back to the magnet when the stored
+        // one is missing, malformed or has no cached file, so a legacy/bad
+        // record cannot hide a perfectly valid cached torrent.
+        let (hash, path) = match stored {
+            Some(pair) => pair,
+            None => {
+                let Ok(hash) = kitsune_core::torrent::parse_info_hash(&remembered.magnet) else {
+                    continue;
+                };
+                let hash = hash.trim().to_ascii_lowercase();
+                let Some(path) = cached_torrent_path_in(root, &hash) else {
+                    continue;
+                };
+                (hash, path)
+            }
+        };
+        if !seen_hashes.insert(hash) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Some(files) = kitsune_core::torrent_files::files_from_torrent_bytes(&bytes) else {
+            continue;
+        };
+        let playable: Vec<_> = files
+            .into_iter()
+            .filter(|file| kitsune_core::torrent_files::is_playable(&file.name))
+            .collect();
+        let Some(file) = kitsune_core::torrent_files::file_for_episode(&playable, episode, offset)
+        else {
+            continue;
+        };
+        return Some(ResumeSource::Torrent {
+            path: path.display().to_string(),
+            file_idx: file.idx as u32,
+            name: file.name.clone(),
+            magnet: remembered.magnet.clone(),
+        });
+    }
+    None
 }
 
 fn resolve_resume(
@@ -1772,6 +1913,7 @@ fn resolve_resume(
             path: path.display().to_string(),
             file_idx,
             name: remembered.name.clone(),
+            magnet: remembered.magnet.clone(),
         });
     }
 
@@ -2277,12 +2419,38 @@ fn download_files_json(
 ///
 /// A season pack lists `Show - 01.mkv`, `Show - 02.mkv`, ... and each record
 /// must carry its OWN number, or the Downloads page shows seven rows all
-/// claiming to be episode 1. Delegates to the indexer's parser so a file name
-/// is read exactly like a release name, with the same "delimited token"
-/// discipline that stops `1080p` matching as episode 1080.
+/// claiming to be episode 1. Shared with the player path so downloads and
+/// playback read file names the same way.
 fn episode_from_filename(file_name: &str) -> Option<u32> {
-    let parsed = kitsune_core::indexer::parse::parse_release(file_name);
-    parsed.episode
+    kitsune_core::torrent_files::episode_from_name(file_name)
+}
+
+/// A `TorrentHandle` as the QML file list expects it, with each file annotated
+/// with its parsed episode number and whether it is a playable video.
+///
+/// The player needs both to move to the next episode of a season pack without
+/// re-parsing names in JavaScript, and to keep subtitle/cover rows from
+/// becoming "next". Extra fields are additive: callers that only read
+/// `idx`/`name`/`lengthBytes` are unaffected.
+fn torrent_handle_json(handle: &kitsune_core::player::state::TorrentHandle) -> String {
+    let files: Vec<serde_json::Value> = handle
+        .files
+        .iter()
+        .map(|file| {
+            serde_json::json!({
+                "idx": file.idx,
+                "name": file.name,
+                "lengthBytes": file.length_bytes,
+                "episode": kitsune_core::torrent_files::episode_from_name(&file.name).unwrap_or(0),
+                "playable": kitsune_core::torrent_files::is_playable(&file.name),
+            })
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({
+        "id": handle.id,
+        "files": files,
+    }))
+    .unwrap_or_else(|_| "null".into())
 }
 
 /// Parse a QML-supplied download id (`""` or garbage becomes `0`).
@@ -3077,6 +3245,87 @@ impl qobject::Backend {
         });
     }
 
+    fn find_similar_next_release(
+        self: Pin<&mut Self>,
+        tag: QString,
+        titles: QString,
+        reference: QString,
+        next_episode: i32,
+        next_absolute_episode: i32,
+    ) {
+        let tag = tag.to_string();
+        let titles = titles.to_string();
+        let reference = reference.to_string();
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let indexers = Arc::clone(&self.rust().indexers);
+        let settings = Arc::clone(&self.rust().settings);
+        let releases = Arc::clone(&self.rust().releases);
+
+        runtime.spawn(async move {
+            let fail_tagged = |message: String| {
+                let tag = QString::from(&tag);
+                let message = QString::from(&message);
+                let _ = qt_thread.queue(move |qobject| qobject.similar_next_failed(tag, message));
+            };
+
+            let titles: Vec<String> = match serde_json::from_str(&titles) {
+                Ok(titles) => titles,
+                Err(err) => return fail_tagged(format!("bad titles payload: {err}")),
+            };
+            if next_episode <= 0 {
+                return fail_tagged("no next episode to search for".into());
+            }
+            if reference.trim().is_empty() {
+                return fail_tagged("no current release to match against".into());
+            }
+
+            let next_episode = next_episode as u32;
+            let absolute = (next_absolute_episode > 0).then_some(next_absolute_episode as u32);
+            let request = ReleaseRequest {
+                titles,
+                episode: Some(next_episode),
+                absolute_episode: absolute,
+                mode: SearchMode::Episodes,
+            };
+            let preference = {
+                let stored = settings.read();
+                ReleasePreference {
+                    preferred_resolutions: stored.preferred_resolutions,
+                    min_seeders: stored.min_seeders,
+                }
+            };
+
+            // Same cache and ranking as a normal search: a miss in the
+            // similarity pass still leaves the normal list ready to show.
+            let found = releases
+                .search(
+                    indexers.indexers(),
+                    &request,
+                    &preference,
+                    ttl::RELEASES,
+                    false,
+                )
+                .await
+                .unwrap_or_default();
+
+            let picked = kitsune_core::indexer::pick_similar_next(
+                &reference,
+                next_episode,
+                absolute,
+                &found,
+            );
+            let json = match picked {
+                Some(release) => serde_json::to_string(release).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            };
+            let tag = QString::from(&tag);
+            let _ = qt_thread
+                .queue(move |qobject| qobject.similar_next_ready(tag, QString::from(&json)));
+        });
+    }
+
     fn add_magnet(self: Pin<&mut Self>, magnet_uri: QString) {
         let magnet_uri = magnet_uri.to_string();
 
@@ -3087,7 +3336,19 @@ impl qobject::Backend {
         runtime.spawn(async move {
             match player.add_magnet(&magnet_uri).await {
                 Ok(handle) => {
-                    let json = serde_json::to_string(&handle).unwrap_or_else(|_| "null".into());
+                    // Keep the resolved metadata so a season pack selected for
+                    // one episode can map its other files without searching
+                    // again, and so a resume can skip the DHT round trip.
+                    if let Ok(info_hash) = kitsune_core::torrent::parse_info_hash(&magnet_uri) {
+                        if let Some(bytes) = player.torrent_bytes(handle.id) {
+                            if let Err(err) = save_cached_torrent(&info_hash, &bytes) {
+                                tracing::warn!(
+                                    "could not cache torrent metadata for {info_hash}: {err:#}"
+                                );
+                            }
+                        }
+                    }
+                    let json = torrent_handle_json(&handle);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
@@ -6844,6 +7105,25 @@ impl qobject::Backend {
         self.resume_ready(QString::from(&json));
     }
 
+    fn resolve_cached_episode(
+        self: Pin<&mut Self>,
+        anime_id: i64,
+        provider: QString,
+        episode: i32,
+        offset: i32,
+    ) -> QString {
+        let json = cached_episode_source(
+            &self.rust().last_releases,
+            &provider.to_string(),
+            anime_id,
+            episode,
+            offset,
+        )
+        .and_then(|source| serde_json::to_string(&source).ok())
+        .unwrap_or_else(|| "null".to_string());
+        QString::from(&json)
+    }
+
     fn add_torrent_file(self: Pin<&mut Self>, path: QString) {
         let path = std::path::PathBuf::from(path.to_string());
         let qt_thread = self.qt_thread();
@@ -6856,7 +7136,7 @@ impl qobject::Backend {
             // torrent came from.
             match player.add_torrent(&path).await {
                 Ok(handle) => {
-                    let json = serde_json::to_string(&handle).unwrap_or_else(|_| "null".into());
+                    let json = torrent_handle_json(&handle);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
@@ -7098,5 +7378,168 @@ mod downloaded_for_anime_tests {
         let mut record = sample_record(1);
         record.output_path = path.display().to_string();
         assert_eq!(downloaded_views_for(&[record], 1, "anilist").len(), 0);
+    }
+
+    #[test]
+    fn torrent_handle_json_annotates_episode_and_playability() {
+        let handle = kitsune_core::player::state::TorrentHandle {
+            id: 7,
+            files: vec![
+                kitsune_core::player::state::TorrentFile {
+                    idx: 0,
+                    name: "Show - 05 [1080p].mkv".to_string(),
+                    length_bytes: 100,
+                },
+                kitsune_core::player::state::TorrentFile {
+                    idx: 1,
+                    name: "Show - 05 [1080p].ass".to_string(),
+                    length_bytes: 1,
+                },
+            ],
+        };
+        let json = torrent_handle_json(&handle);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["id"], 7);
+        let files = value["files"].as_array().unwrap();
+        assert_eq!(files[0]["episode"], 5);
+        assert_eq!(files[0]["playable"], true);
+        assert_eq!(files[1]["episode"], 5);
+        assert_eq!(files[1]["playable"], false);
+    }
+
+    #[test]
+    fn cached_torrent_resume_serialises_its_magnet_and_file_idx() {
+        let source = ResumeSource::Torrent {
+            path: "/tmp/show.torrent".to_string(),
+            file_idx: 5,
+            name: "Show - 06".to_string(),
+            magnet: "magnet:?xt=urn:btih:abc".to_string(),
+        };
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(value["kind"], "torrent");
+        assert_eq!(value["fileIdx"], 5);
+        assert_eq!(value["magnet"], "magnet:?xt=urn:btih:abc");
+    }
+
+    fn bencode_string(value: &str) -> String {
+        format!("{}:{}", value.len(), value)
+    }
+
+    fn show_pack_torrent(files: &[(&str, u64)]) -> Vec<u8> {
+        let entries = files
+            .iter()
+            .map(|(name, length)| format!("d6:lengthi{length}e4:pathl{}ee", bencode_string(name)))
+            .collect::<String>();
+        format!("d4:infod5:filesl{entries}e4:name4:Showee").into_bytes()
+    }
+
+    fn write_cached_pack(root: &std::path::Path, hash: &str, files: &[(&str, u64)]) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join(format!("{hash}.torrent")),
+            show_pack_torrent(files),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cached_episode_source_resolves_unplayed_episode_from_remembered_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "ab".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[
+                ("Show - 01.mkv", 100),
+                ("Show - 02.mkv", 200),
+                ("Show - 03.srt", 1),
+            ],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write("anilist", 21, 1, &magnet, Some(&hash), 0, "Show - 01.mkv")
+            .unwrap();
+
+        let source = cached_episode_source_in(&root, &store, "anilist", 21, 2, 0)
+            .expect("episode 2 resolves from the cached pack");
+        assert_eq!(
+            source,
+            ResumeSource::Torrent {
+                path: root.join(format!("{hash}.torrent")).display().to_string(),
+                file_idx: 1,
+                name: "Show - 02.mkv".to_string(),
+                magnet,
+            }
+        );
+    }
+
+    #[test]
+    fn cached_episode_source_falls_back_to_magnet_hash_when_stored_hash_is_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "cd".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[("Show - 01.mkv", 100), ("Show - 02.mkv", 200)],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write(
+                "anilist",
+                21,
+                1,
+                &magnet,
+                Some(&"ef".repeat(20)),
+                0,
+                "Show - 01.mkv",
+            )
+            .unwrap();
+
+        let source = cached_episode_source_in(&root, &store, "anilist", 21, 2, 0)
+            .expect("magnet hash finds the cached metadata");
+        match source {
+            ResumeSource::Torrent { file_idx, name, .. } => {
+                assert_eq!(file_idx, 1);
+                assert_eq!(name, "Show - 02.mkv");
+            }
+            other => panic!("expected torrent source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cached_episode_source_honours_offset_and_ignores_non_video_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("torrent-cache");
+        let hash = "12".repeat(20);
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        write_cached_pack(
+            &root,
+            &hash,
+            &[("Show - 13.mkv", 100), ("Show - 03.srt", 1)],
+        );
+        let store = LastReleaseStore::at(dir.path().join("last-releases.json"));
+        store
+            .write("anilist", 21, 1, &magnet, Some(&hash), 0, "Show - 01.mkv")
+            .unwrap();
+
+        // Episode 3 maps to "Show - 13" through a +10 cour offset.
+        let source =
+            cached_episode_source_in(&root, &store, "anilist", 21, 3, 10).expect("offset match");
+        match source {
+            ResumeSource::Torrent { file_idx, name, .. } => {
+                assert_eq!(file_idx, 0);
+                assert_eq!(name, "Show - 13.mkv");
+            }
+            other => panic!("expected torrent source, got {other:?}"),
+        }
+
+        // Without the offset, the subtitle must not count as episode 3.
+        assert!(cached_episode_source_in(&root, &store, "anilist", 21, 3, 0).is_none());
+        // Invalid episode numbers never resolve.
+        assert!(cached_episode_source_in(&root, &store, "anilist", 21, 0, 10).is_none());
     }
 }

@@ -18,6 +18,10 @@ Item {
     property var chapterList: []
     property bool showRemainingTime: false
     property bool timelineOnly: false
+    // True while the modal is switching episodes/files. Report zero position
+    // and duration and ignore seeks until the new file is loaded, so the
+    // prior episode's paused time is never shown under the new title.
+    property bool loading: false
     // Live transfer stats for the playing stream: the camelCase
     // TorrentProgress JSON the backend emits from `getTorrentStats`
     // (downloadMbps, peersLive, peersConnecting, peersQueued, state, ...).
@@ -30,6 +34,11 @@ Item {
     // to come from the list.
     property int fileIdx: -1
     property var files: []
+    // Whether another episode follows in the same pack (or downloaded list).
+    // Drives the manual "Next Ep" control; auto-advance on EOF is owned by
+    // the watch modal.
+    property bool hasNextEpisode: false
+    property string nextEpisodeLabel: ""
 
     // --- Casting state --------------------------------------------------
     // The backend owns the actual renderer session; these properties only
@@ -121,6 +130,7 @@ Item {
     signal triggerOSD(string icon, string label)
     signal skipIntro()
     signal skipEnding()
+    signal nextEpisode()
     signal openInfo()
 
     // In timeline-only mode (a seek while the rest of the UI is hidden) just
@@ -1770,9 +1780,17 @@ Item {
     }
 
     onPlayerChanged: if (bar.player) bar.syncChapterList()
+    onLoadingChanged: {
+        if (bar.loading) {
+            bar.chapterList = []
+            bar.closeChapterMenu()
+        } else if (bar.player) {
+            bar.syncChapterList()
+        }
+    }
 
     function syncChapterList() {
-        if (!bar.player || bar.player.chapterList === undefined) {
+        if (bar.loading || !bar.player || bar.player.chapterList === undefined) {
             bar.chapterList = []
             return
         }
@@ -1844,14 +1862,17 @@ Item {
 
     function pos() {
         if (bar.castViewActive) return bar.castDisplayPosition
+        if (bar.loading) return 0
         return bar.player !== null ? bar.player.position : 0
     }
     function dur() {
         if (bar.castViewActive) return bar.castDuration
+        if (bar.loading) return 0
         return bar.player !== null ? bar.player.duration : 0
     }
     function isPaused() {
         if (bar.castViewActive) return bar.castActive ? bar.castPaused : false
+        if (bar.loading) return true
         return bar.player !== null ? bar.player.paused : true
     }
     function rate() { return bar.player !== null ? bar.player.speed : 1 }
@@ -1866,6 +1887,7 @@ Item {
 
     function seekTo(seconds) {
         if (!isFinite(seconds)) return
+        if (bar.loading) return
         if (bar.castConnecting) return
         if (bar.castActive) {
             bar.castPosition = Math.max(0, seconds)
@@ -1882,6 +1904,7 @@ Item {
     }
 
     function seekBy(seconds) {
+        if (bar.loading) return
         bar.seekTo(bar.pos() + seconds)
     }
 
@@ -3043,7 +3066,7 @@ Item {
                 }
 
                 Rectangle {
-                    visible: bar.chapterList.length > 0 && !bar.castActive
+                    visible: bar.chapterList.length > 0 && !bar.castActive && !bar.loading
                     height: 32
                     radius: 10
                     color: Theme.glassFillSubtle
@@ -3104,6 +3127,15 @@ Item {
                             tip: "Skip Ending"
                             onClicked: bar.skipEnding()
                         }
+
+                        TextPillButton {
+                            visible: bar.hasNextEpisode
+                            label: "Next Ep"
+                            tip: bar.nextEpisodeLabel.length > 0
+                                 ? "Next episode \u00b7 " + bar.nextEpisodeLabel
+                                 : "Next episode"
+                            onClicked: bar.nextEpisode()
+                        }
                     }
                 }
 
@@ -3113,7 +3145,7 @@ Item {
                 }
 
                 Rectangle {
-                    visible: bar.chapterList.length > 0 && !bar.castActive
+                    visible: bar.chapterList.length > 0 && !bar.castActive && !bar.loading
                     id: chapterMenuBtn
                     height: 32
                     radius: 8

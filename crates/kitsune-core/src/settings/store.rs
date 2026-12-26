@@ -79,6 +79,21 @@ pub struct Settings {
     /// the reader gets a run-up into the scene instead of landing mid-line.
     /// A whole number; the UI accepts 0 and large values (e.g. 75).
     pub resume_rewind_seconds: u32,
+    /// Whether finishing an episode automatically starts the next one.
+    ///
+    /// `true` by default, matching the historical end-of-file behaviour. The
+    /// next-episode card still appears when this is `false`, so the reader can
+    /// choose Continue or Cancel, but playback stops at the end of the file
+    /// instead of moving on without a click.
+    pub auto_play_next: bool,
+    /// Whether Next Ep / auto-next prefers the release that most closely
+    /// matches the one playing (same group, quality, audio, codecs and
+    /// subtitles) instead of showing the release list.
+    ///
+    /// `true` by default. Turning it off leaves Next Ep working, but it goes
+    /// straight to the normal next-episode release list. Even when on, an
+    /// automatic selection without a reliable match falls back to that list.
+    pub auto_pick_similar_next_release: bool,
     /// Whether to show the elapsed/total and current-time pills in the
     /// corners of a fullscreen video once the header and control bar have
     /// hidden themselves. Windowed playback already shows the real controls,
@@ -192,6 +207,12 @@ impl Default for Settings {
             resume_behavior: "ask".to_string(),
             // 20s back by default: enough context without losing much.
             resume_rewind_seconds: 20,
+            // Preserve the existing end-of-file auto-advance unless the
+            // reader opts out.
+            auto_play_next: true,
+            // Match the next episode's release to the one playing by default;
+            // fall back to the release list whenever that is uncertain.
+            auto_pick_similar_next_release: true,
             // Off by default: the pills are a preference, not a correction.
             fullscreen_timecode: false,
             // Elapsed / total by default: what the pill showed before the
@@ -438,6 +459,8 @@ mod tests {
                 .collect(),
             resume_behavior: "seek".to_string(),
             resume_rewind_seconds: 35,
+            auto_play_next: false,
+            auto_pick_similar_next_release: false,
             use_binary_units: true,
             title_language: "romaji".to_string(),
             metadata_source: "kitsu".to_string(),
@@ -632,6 +655,58 @@ mod tests {
 
         store.write(&settings).expect("write");
         assert_eq!(store.read().title_language(), "romaji");
+    }
+
+    #[test]
+    fn auto_play_next_defaults_to_on() {
+        assert!(Settings::default().auto_play_next);
+    }
+
+    #[test]
+    fn a_legacy_file_without_auto_play_next_keeps_it_on() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        assert!(store.read().auto_play_next);
+    }
+
+    #[test]
+    fn auto_play_next_round_trips() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            auto_play_next: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().auto_play_next);
+    }
+
+    #[test]
+    fn auto_pick_similar_next_release_defaults_to_on() {
+        assert!(Settings::default().auto_pick_similar_next_release);
+    }
+
+    #[test]
+    fn a_legacy_file_without_auto_pick_similar_next_release_keeps_it_on() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        assert!(store.read().auto_pick_similar_next_release);
+    }
+
+    #[test]
+    fn auto_pick_similar_next_release_round_trips() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            auto_pick_similar_next_release: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().auto_pick_similar_next_release);
     }
 
     #[test]
