@@ -2,6 +2,66 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.6.0 (2026-12-26)
+
+### Features
+
+**player**
+
+- marquee long header titles ([45cc9ed](https://github.com/AyoubToueti/Kitsune/commit/45cc9ed03dccf35f6d8f3ba0efa4f83c4efb8e4d), 2026-12-26)
+- prefer similar release for next episode ([5c8d0a8](https://github.com/AyoubToueti/Kitsune/commit/5c8d0a8651edc79c9076168ca8f9e0e8443e0a24), 2026-12-26)
+- cache resolved torrent metadata from magnets ([4e93b33](https://github.com/AyoubToueti/Kitsune/commit/4e93b3352dad167476a973c2024c9fd20f5504b5), 2026-12-25)
+- annotate torrent files with episode and playability ([7f31e40](https://github.com/AyoubToueti/Kitsune/commit/7f31e4022ef72961884615524c336897fcb88452), 2026-12-25)
+- play season packs with an end-of-episode card ([ca8f755](https://github.com/AyoubToueti/Kitsune/commit/ca8f755312ebd61799a5da9032e0b9cd7c91dd40), 2026-12-25)
+
+**core**
+
+- expose remembered releases for a work ([29d753b](https://github.com/AyoubToueti/Kitsune/commit/29d753bb4c363db13ec2f4d8c468e5087514011f), 2026-12-25)
+- parse torrent metadata and order episode files ([7fb0e00](https://github.com/AyoubToueti/Kitsune/commit/7fb0e00eccc98e2c6542b526c49ef24fbedc6ec6), 2026-12-25)
+
+**episodes**
+
+- resolve cached pack episodes in backend ([42db256](https://github.com/AyoubToueti/Kitsune/commit/42db256649cf8a63d4d845c97bab1901cb57e1d6), 2026-12-25)
+- open cached pack episodes straight from the grid ([b696311](https://github.com/AyoubToueti/Kitsune/commit/b6963117f66a0b95981949b41166a7a589e89192), 2026-12-25)
+
+**resume**
+
+- skip release picker when resuming a known file ([097e33d](https://github.com/AyoubToueti/Kitsune/commit/097e33d541a43b7dee67d5791605b6696ac0f3ee), 2026-12-25)
+- preserve magnet and file index in cached resume sources ([e9454fc](https://github.com/AyoubToueti/Kitsune/commit/e9454fc1145477f7d1edc348d90ed8c15a0769d2), 2026-12-25)
+
+**settings**
+
+- add auto-play next episode preference ([6e91f9d](https://github.com/AyoubToueti/Kitsune/commit/6e91f9dd077ef346dd8bb68f88ceae6720de2696), 2026-12-25)
+
+### Fixes
+
+**player**
+
+- hide next episode at the end of the anime ([1ade460](https://github.com/AyoubToueti/Kitsune/commit/1ade460594bf819c2df9140bd38de97590b07147), 2026-12-26)
+- reset playback state across episode switches ([6390286](https://github.com/AyoubToueti/Kitsune/commit/6390286491a6a1de0fc68b680fdc1ea720541372), 2026-12-25)
+- keep watch popup open on outside clicks ([f26d58c](https://github.com/AyoubToueti/Kitsune/commit/f26d58c6836598717bf5055f0b20b77e920c3db5), 2026-12-25)
+
+**player-settings**
+
+- scroll each tab independently ([2b71c45](https://github.com/AyoubToueti/Kitsune/commit/2b71c45f6d430398bbd9450ea098a669fcc0cc39), 2026-12-25)
+
+### Other changes
+
+**general**
+
+- Show anime and episode title in player header ([6a9e7f8](https://github.com/AyoubToueti/Kitsune/commit/6a9e7f8a51695121a7bb3cb5e71adc1164968500), 2026-12-26)
+
+<details>
+<summary>Maintenance (documentation, build, CI, tests, chores)</summary>
+
+### Tests
+
+**player**
+
+- cover cached pack episode resolution ([8396e92](https://github.com/AyoubToueti/Kitsune/commit/8396e92460f5dbc265fddda84d8626bac4cad76a), 2026-12-26)
+
+</details>
+
 ## 1.5.3 (2026-12-24)
 
 ### Fixes
@@ -9,7 +69,6 @@ All notable changes to Kitsune, generated from the git history. v1.0.0 is the fi
 **updater**
 
 - hand Windows updates to the NSIS installer directly ([b77e665](https://github.com/AyoubToueti/Kitsune/commit/b77e665319d37f4de9f5c080d7e51b4699db4d34), 2026-12-23)
-
 
 ## 1.5.2 (2026-12-23)
 
