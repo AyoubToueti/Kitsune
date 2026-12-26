@@ -111,6 +111,19 @@ Popup {
     property var episodeCatalogue: ({})
     property string episodeCatalogueKey: ""
     property bool episodeCatalogueRequested: false
+    // Work-level facts for deciding whether another episode exists. Cleared
+    // on every open/close so one work's length cannot hide another work's Next
+    // button. The episode catalogue contributes its own aired count.
+    property int animeEpisodeCount: 0
+    property int animeAiredEpisodes: 0
+    property string animeStatus: ""
+    property var animeNextAiring: null
+    property int episodeCatalogueAired: 0
+    property var episodeCatalogueInfo: []
+    // Highest aired episode number from the same shared episode rules the
+    // Detail page uses. 0 means the metadata is unknown, so Next stays
+    // available rather than guessing the work has ended.
+    property int lastAvailableEpisode: 0
 
     function fmtTime(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -334,11 +347,24 @@ Popup {
 
     readonly property var nextEpisodeFile: modal.adjacentEpisodeFile(1)
     readonly property var previousEpisodeFile: modal.adjacentEpisodeFile(-1)
+    // Whether the work has another aired episode after the current one. When
+    // the work's length is known, the next number must not run past the last
+    // aired episode (a finished show, or the latest aired episode of a
+    // releasing one).
+    readonly property bool nextEpisodeExistsForAnime: {
+        const next = modal.nextEpisodeNumber()
+        const last = modal.lastAvailableEpisode
+        if (next <= 0) return false
+        if (last <= 0) return true
+        return next <= last
+    }
     // A single-film release has no adjacent file inside its torrent; Next Ep
-    // still applies when the next episode number is known and we can search
-    // other releases for it. Local downloads keep the same-pack only rule.
+    // still applies when the next episode exists and we can search other
+    // releases for it. Same-pack advancement always wins. Local downloads
+    // keep the same-pack only rule.
     readonly property bool hasNextEpisode: modal.nextEpisodeFile !== null
-        || (!modal.localPlayback && modal.episodeNumber > 0)
+        || (!modal.localPlayback && modal.episodeNumber > 0
+            && modal.nextEpisodeExistsForAnime)
     readonly property string nextEpisodeLabel: {
         const f = modal.nextEpisodeFile
         if (!f) {
@@ -354,10 +380,95 @@ Popup {
             + String(modal.animeId || 0)
     }
 
+    function clearAnimeAvailability() {
+        modal.animeEpisodeCount = 0
+        modal.animeAiredEpisodes = 0
+        modal.animeStatus = ""
+        modal.animeNextAiring = null
+        modal.episodeCatalogueAired = 0
+        modal.episodeCatalogueInfo = []
+        modal.lastAvailableEpisode = 0
+    }
+
+    function applyAnimeFacts(parsed) {
+        if (!parsed) return
+        const count = Number(parsed.episodeCount)
+        const aired = Number(parsed.airedEpisodes)
+        modal.animeEpisodeCount = isFinite(count) && count > 0 ? Math.round(count) : 0
+        modal.animeAiredEpisodes = isFinite(aired) && aired > 0 ? Math.round(aired) : 0
+        modal.animeStatus = String(parsed.status || "")
+        modal.animeNextAiring = parsed.nextAiring || null
+        modal.rebuildLastAvailableEpisode()
+    }
+
+    // Reuse DetailCache's anime payload for the usual Detail -> Play path so
+    // the finale never flashes a Next button before getAnime answers.
+    function seedAnimeFacts() {
+        if (modal.animeId <= 0) return
+        const cached = DetailCache.anime(modal.episodeKey())
+        if (cached === "") return
+        let parsed = null
+        try { parsed = JSON.parse(cached) } catch (e) { parsed = null }
+        if (!parsed || Number(parsed.id) !== Number(modal.animeId)
+                || (parsed.provider || "anilist") !== (modal.animeProvider || "anilist"))
+            return
+        modal.applyAnimeFacts(parsed)
+    }
+
+    // Run the work facts through the shared core episode rules, exactly like
+    // DetailPage.rebuildEpisodes(), and keep the highest aired episode number.
+    // Upcoming entries carry `airingAt` and are not playable, so they do not
+    // count as a next episode.
+    function rebuildLastAvailableEpisode() {
+        let last = 0
+        if (modal.backend) {
+            let list = []
+            try {
+                const aired = modal.episodeCatalogueAired > 0
+                    ? modal.episodeCatalogueAired
+                    : modal.animeAiredEpisodes
+                const json = modal.backend.buildEpisodes(
+                    modal.animeEpisodeCount || 0,
+                    modal.animeStatus || "",
+                    modal.episodeThumbnail || "",
+                    JSON.stringify({
+                        info: modal.episodeCatalogueInfo || [],
+                        aired: aired,
+                        nextAiring: modal.animeNextAiring || null
+                    }))
+                list = JSON.parse(json) || []
+            } catch (e) {
+                list = []
+            }
+            for (let i = 0; i < list.length; i++) {
+                const entry = list[i]
+                if (!entry || (entry.airingAt !== undefined && entry.airingAt !== null))
+                    continue
+                const n = Number(entry.number)
+                if (isFinite(n) && n > last) last = Math.round(n)
+            }
+        }
+        modal.lastAvailableEpisode = last
+        modal.dropNextPlanIfUnavailable()
+    }
+
+    function dropNextPlanIfUnavailable() {
+        const next = modal.nextEpisodeNumber()
+        const hasNext = modal.nextEpisodeFile !== null
+            || (!modal.localPlayback && modal.episodeNumber > 0
+                && (modal.lastAvailableEpisode <= 0 || next <= modal.lastAvailableEpisode))
+        if (hasNext) return
+        const wasAdvancing = modal.nextAdvancePending
+        if (modal.nextReleaseState !== "idle" || modal.nextAdvancePending) {
+            modal.clearNextReleasePlan()
+            if (wasAdvancing && modal.episodeLoading) modal.episodeLoading = false
+        }
+    }
+
     function adoptEpisodeCatalogue(json) {
         let payload = null
         try { payload = JSON.parse(json) } catch (e) { payload = null }
-        const info = (payload && payload.info) ? payload.info : []
+        const info = (payload && Array.isArray(payload.info)) ? payload.info : []
         const map = ({})
         for (let i = 0; i < info.length; i++) {
             const entry = info[i]
@@ -371,6 +482,9 @@ Popup {
         modal.episodeCatalogue = map
         modal.episodeCatalogueKey = modal.episodeKey()
         modal.episodeCatalogueRequested = false
+        modal.episodeCatalogueInfo = info
+        modal.episodeCatalogueAired = Number(payload && payload.aired) || 0
+        modal.rebuildLastAvailableEpisode()
     }
 
     // Ask for the episode catalogue only once per open, reusing DetailPage's
@@ -1117,6 +1231,7 @@ Popup {
         modal.episodeCatalogue = ({})
         modal.episodeCatalogueKey = ""
         modal.episodeCatalogueRequested = false
+        modal.clearAnimeAvailability()
 
         // Identity.
         modal.animeId = anime
@@ -1125,6 +1240,7 @@ Popup {
         modal.absoluteEpisode = absolute
         modal.releaseMode = mode
 
+        modal.seedAnimeFacts()
         modal.ensureEpisodeCatalogue()
         modal.open()
     }
@@ -1242,6 +1358,7 @@ Popup {
         modal.episodeCatalogue = ({})
         modal.episodeCatalogueKey = ""
         modal.episodeCatalogueRequested = false
+        modal.clearAnimeAvailability()
         modal.downloadStatus = ""
         if (modal.animeId > 0) modal.ensureEpisodeCatalogue()
 
@@ -1491,6 +1608,7 @@ Popup {
     function maybePrefetchNextEpisode() {
         if (!modal.autoPickSimilarNextRelease) return
         if (modal.stage !== "play" || modal.episodeLoading || modal.localPlayback) return
+        if (!modal.hasNextEpisode) return
         if (modal.nextEpisodeFile !== null || modal.episodeNumber <= 0) return
         if (modal.nextEpisodeDismissed || modal.nextReleaseRequested) return
         if (modal.nextReleaseState !== "idle") return
@@ -1508,7 +1626,8 @@ Popup {
     // search, or runs the search live; any failure falls back to the normal
     // next-episode release list.
     function requestNextEpisodeRelease() {
-        if (modal.episodeLoading || modal.localPlayback || modal.episodeNumber <= 0)
+        if (!modal.hasNextEpisode || modal.episodeLoading || modal.localPlayback
+                || modal.episodeNumber <= 0)
             return false
         const nextEp = modal.nextEpisodeNumber()
         if (nextEp <= 0) return false
@@ -2036,6 +2155,7 @@ Popup {
         episodeCatalogue = ({})
         episodeCatalogueKey = ""
         episodeCatalogueRequested = false
+        clearAnimeAvailability()
         localPlayback = false
     }
 
@@ -2144,7 +2264,9 @@ Popup {
 
         function onAnimeReady(json) {
             const parsed = JSON.parse(json)
-            if (parsed === null || parsed.id !== modal.animeId) return
+            if (parsed === null || Number(parsed.id) !== Number(modal.animeId)
+                    || (parsed.provider || "anilist") !== (modal.animeProvider || "anilist"))
+                return
             const t = parsed.title || {}
             modal.titles = JSON.parse(modal.backend.titleForms(
                 t.userPreferred || "", t.english || "", t.romaji || ""))
@@ -2152,6 +2274,7 @@ Popup {
             modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
             modal.animeTitle = t.userPreferred || t.english || t.romaji
                                || modal.downloadTitle()
+            modal.applyAnimeFacts(parsed)
             modal.ensureEpisodeCatalogue()
             // A resume that opened straight into the player has nothing to
             // search for, even if its metadata reply lands after `resumeLast`
@@ -2174,6 +2297,9 @@ Popup {
             modal.episodeCatalogue = ({})
             modal.episodeCatalogueKey = modal.episodeKey()
             modal.episodeCatalogueRequested = false
+            modal.episodeCatalogueInfo = []
+            modal.episodeCatalogueAired = 0
+            modal.rebuildLastAvailableEpisode()
         }
 
                 function onReleasesReady(tag, json) {
