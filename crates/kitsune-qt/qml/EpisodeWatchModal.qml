@@ -412,6 +412,10 @@ Popup {
         if (!parsed || Number(parsed.id) !== Number(modal.animeId)
                 || (parsed.provider || "anilist") !== (modal.animeProvider || "anilist"))
             return
+        if (modal.animeTitle.length === 0) {
+            const t = parsed.title || {}
+            modal.animeTitle = t.userPreferred || t.english || t.romaji || ""
+        }
         modal.applyAnimeFacts(parsed)
     }
 
@@ -536,6 +540,31 @@ Popup {
         const prefix = new RegExp(
             "^ep(?:isode)?\\.?\\s*" + number + "\\b[\\s:\\-\\u2013\\u2014]*", "i")
         return t.replace(prefix, "").trim()
+    }
+
+    // The current episode's title from the catalogue, with generic "Episode N"
+    // placeholders stripped to empty so the header can fall back to the number.
+    function currentEpisodeTitle() {
+        const number = modal.episodeNumber
+        if (!(number > 0)) return ""
+        const entry = modal.episodeCatalogue[String(number)]
+        return entry ? modal.cleanEpisodeTitle(entry.title, number) : ""
+    }
+
+    // Top-of-popup heading: the work's name plus the current episode title, or
+    // the episode number when no title is available. It never falls back to
+    // the chosen release/file name.
+    readonly property string playerHeading: {
+        const anime = modal.animeTitle || ""
+        const ep = modal.episodeNumber
+        const title = modal.currentEpisodeTitle()
+        if (title.length > 0)
+            return anime.length > 0 ? anime + " \u2014 " + title : title
+        if (ep > 0 && anime.length > 0)
+            return anime + " \u2014 Episode " + ep
+        if (anime.length > 0) return anime
+        if (modal.releaseMode === "packs") return "Season packs"
+        return ep > 0 ? "Episode " + ep : ""
     }
 
     function nextEpisodeTitle() {
@@ -2891,11 +2920,7 @@ Popup {
                         }
                         Text {
                             Layout.fillWidth: true
-                            text: modal.releaseTitle !== ""
-                                ? modal.releaseTitle
-                                : (modal.releaseMode === "packs"
-                                    ? "Season packs"
-                                    : ("Episode " + modal.episodeNumber))
+                            text: modal.playerHeading
                             color: Theme.ink
                             font.pixelSize: 18
                             font.bold: true
