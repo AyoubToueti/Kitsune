@@ -197,6 +197,26 @@ pub mod qobject {
             force: bool,
         );
 
+        /// Find the next episode's release that best resembles `reference`
+        /// (the current release title or file name): same group, resolution,
+        /// source, audio, codecs and subtitles.
+        ///
+        /// `tag` is echoed on `similarNextReady` / `similarNextFailed`.
+        /// `similarNextReady` carries the chosen `Release` JSON, or `null`
+        /// when no reliable match exists, so QML can fall back to the normal
+        /// next-episode release list. Shares the release cache with
+        /// `searchReleases`, so a background prefetch also warms the fallback.
+        #[qinvokable]
+        #[cxx_name = "findSimilarNextRelease"]
+        fn find_similar_next_release(
+            self: Pin<&mut Self>,
+            tag: QString,
+            titles: QString,
+            reference: QString,
+            next_episode: i32,
+            next_absolute_episode: i32,
+        );
+
         /// Add a magnet and return the files it resolves to.
         #[qinvokable]
         #[cxx_name = "addMagnet"]
@@ -1055,6 +1075,13 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "releasesFailed"]
         fn releases_failed(self: Pin<&mut Self>, tag: QString, message: QString);
+
+        #[qsignal]
+        #[cxx_name = "similarNextReady"]
+        fn similar_next_ready(self: Pin<&mut Self>, tag: QString, json: QString);
+        #[qsignal]
+        #[cxx_name = "similarNextFailed"]
+        fn similar_next_failed(self: Pin<&mut Self>, tag: QString, message: QString);
 
         #[qsignal]
         #[cxx_name = "torrentAdded"]
@@ -3195,6 +3222,87 @@ impl qobject::Backend {
             let tag = QString::from(&tag);
             let _ =
                 qt_thread.queue(move |qobject| qobject.releases_ready(tag, QString::from(&json)));
+        });
+    }
+
+    fn find_similar_next_release(
+        self: Pin<&mut Self>,
+        tag: QString,
+        titles: QString,
+        reference: QString,
+        next_episode: i32,
+        next_absolute_episode: i32,
+    ) {
+        let tag = tag.to_string();
+        let titles = titles.to_string();
+        let reference = reference.to_string();
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let indexers = Arc::clone(&self.rust().indexers);
+        let settings = Arc::clone(&self.rust().settings);
+        let releases = Arc::clone(&self.rust().releases);
+
+        runtime.spawn(async move {
+            let fail_tagged = |message: String| {
+                let tag = QString::from(&tag);
+                let message = QString::from(&message);
+                let _ = qt_thread.queue(move |qobject| qobject.similar_next_failed(tag, message));
+            };
+
+            let titles: Vec<String> = match serde_json::from_str(&titles) {
+                Ok(titles) => titles,
+                Err(err) => return fail_tagged(format!("bad titles payload: {err}")),
+            };
+            if next_episode <= 0 {
+                return fail_tagged("no next episode to search for".into());
+            }
+            if reference.trim().is_empty() {
+                return fail_tagged("no current release to match against".into());
+            }
+
+            let next_episode = next_episode as u32;
+            let absolute = (next_absolute_episode > 0).then_some(next_absolute_episode as u32);
+            let request = ReleaseRequest {
+                titles,
+                episode: Some(next_episode),
+                absolute_episode: absolute,
+                mode: SearchMode::Episodes,
+            };
+            let preference = {
+                let stored = settings.read();
+                ReleasePreference {
+                    preferred_resolutions: stored.preferred_resolutions,
+                    min_seeders: stored.min_seeders,
+                }
+            };
+
+            // Same cache and ranking as a normal search: a miss in the
+            // similarity pass still leaves the normal list ready to show.
+            let found = releases
+                .search(
+                    indexers.indexers(),
+                    &request,
+                    &preference,
+                    ttl::RELEASES,
+                    false,
+                )
+                .await
+                .unwrap_or_default();
+
+            let picked = kitsune_core::indexer::pick_similar_next(
+                &reference,
+                next_episode,
+                absolute,
+                &found,
+            );
+            let json = match picked {
+                Some(release) => serde_json::to_string(release).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            };
+            let tag = QString::from(&tag);
+            let _ = qt_thread
+                .queue(move |qobject| qobject.similar_next_ready(tag, QString::from(&json)));
         });
     }
 

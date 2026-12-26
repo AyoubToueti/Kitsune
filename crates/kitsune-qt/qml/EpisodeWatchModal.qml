@@ -84,6 +84,24 @@ Popup {
 
     // End-of-episode prompt/auto-next state.
     readonly property bool autoPlayNext: modal.appSettings.autoPlayNext !== false
+    // Whether Next Ep picks the release that most closely resembles the one
+    // playing. When off (or when no reliable match exists), next-episode
+    // advancement falls back to the normal release list.
+    readonly property bool autoPickSimilarNextRelease:
+        modal.appSettings.autoPickSimilarNextRelease !== false
+    // Background prefetch / automatic pick for the next episode across
+    // releases. `nextReleaseTag` is echoed by the backend so replies from an
+    // abandoned episode, file or closed modal are ignored.
+    property string nextReleaseState: "idle" // idle | searching | ready | unavailable
+    property var nextRelease: null
+    property string nextReleaseTag: ""
+    property int nextReleaseGeneration: 0
+    property bool nextReleaseRequested: false
+    // True after Next Ep / auto-next asked to move on while an in-flight
+    // similar-release search is still running.
+    property bool nextAdvancePending: false
+    // True while the chosen next release is resolving its torrent/files.
+    property bool nextReleaseOpening: false
     property bool nextEpisodeDismissed: false
     // Set when mpv reports EOF so the card stays available for a manual
     // Continue even if mpv clears position/duration while sitting idle.
@@ -316,10 +334,17 @@ Popup {
 
     readonly property var nextEpisodeFile: modal.adjacentEpisodeFile(1)
     readonly property var previousEpisodeFile: modal.adjacentEpisodeFile(-1)
+    // A single-film release has no adjacent file inside its torrent; Next Ep
+    // still applies when the next episode number is known and we can search
+    // other releases for it. Local downloads keep the same-pack only rule.
     readonly property bool hasNextEpisode: modal.nextEpisodeFile !== null
+        || (!modal.localPlayback && modal.episodeNumber > 0)
     readonly property string nextEpisodeLabel: {
         const f = modal.nextEpisodeFile
-        if (!f) return ""
+        if (!f) {
+            const ep = modal.nextEpisodeNumber()
+            return ep > 0 ? "Episode " + ep : ""
+        }
         const ep = modal.nextEpisodeNumber()
         return ep > 0 ? "Episode " + ep : (f.name || "")
     }
@@ -370,14 +395,25 @@ Popup {
     // numbering as the Detail page.
     function nextEpisodeNumber() {
         const nextFile = modal.nextEpisodeFile
-        if (!nextFile) return 0
-        const nextParsed = modal.episodeOfFile(nextFile)
-        const currentFile = modal.fileByIdx(modal.chosenIdx)
-        const currentParsed = modal.episodeOfFile(currentFile)
-        if (currentParsed > 0 && nextParsed > 0)
-            return Math.max(1, modal.episodeNumber + (nextParsed - currentParsed))
-        if (modal.episodeNumber > 0) return modal.episodeNumber + 1
-        return nextParsed
+        if (nextFile) {
+            const nextParsed = modal.episodeOfFile(nextFile)
+            const currentFile = modal.fileByIdx(modal.chosenIdx)
+            const currentParsed = modal.episodeOfFile(currentFile)
+            if (currentParsed > 0 && nextParsed > 0)
+                return Math.max(1, modal.episodeNumber + (nextParsed - currentParsed))
+            if (modal.episodeNumber > 0) return modal.episodeNumber + 1
+            return nextParsed
+        }
+        if (!modal.localPlayback && modal.episodeNumber > 0)
+            return modal.episodeNumber + 1
+        return 0
+    }
+
+    // Absolute/work-wide episode number for the next episode, preserving the
+    // same offset the current episode carries.
+    function nextAbsoluteEpisode() {
+        const next = modal.nextEpisodeNumber()
+        return next > 0 ? next + modal.offset() : 0
     }
 
     function cleanEpisodeTitle(title, number) {
@@ -479,6 +515,9 @@ Popup {
 
     function cancelNextEpisodePrompt() {
         modal.nextEpisodeDismissed = true
+        // Dismissing the prompt also abandons any background prefetch; a
+        // manual Next Ep later still works and runs the search live.
+        modal.clearNextReleasePlan()
     }
 
     function fileDisplayLabel(file) {
@@ -896,6 +935,7 @@ Popup {
                 modal.backend.recordLastPlayed(
                     modal.animeId, modal.episodeNumber, modal.animeProvider)
             }
+            modal.maybePrefetchNextEpisode()
         }
     }
 
@@ -940,6 +980,22 @@ Popup {
         if (modal.backend) modal.backend.setSettings(JSON.stringify(s))
     }
 
+    function setAutoPickSimilarNextRelease(enabled) {
+        const s = Object.assign({}, modal.appSettings)
+        s.autoPickSimilarNextRelease = enabled === true
+        modal.appSettings = s
+        if (modal.backend) modal.backend.setSettings(JSON.stringify(s))
+        if (enabled !== true) {
+            const awaitingNext = modal.nextAdvancePending
+            modal.clearNextReleasePlan()
+            if (awaitingNext) {
+                modal.openNextEpisodeReleases()
+            }
+        } else {
+            modal.maybePrefetchNextEpisode()
+        }
+    }
+
     function setFullscreenTimecode(enabled) {
         const s = Object.assign({}, modal.appSettings)
         s.fullscreenTimecode = enabled === true
@@ -962,10 +1018,23 @@ Popup {
         function onSettingsReady(json) {
             const s = JSON.parse(json)
             if (!s) return
+            const hadAutoPick = modal.autoPickSimilarNextRelease
             modal.appSettings = s
             modal.shortcutMap = s.shortcuts || ({})
             modal.fullscreenTimecode = s.fullscreenTimecode === true
             modal.timecodeFormat = modal.validTimecodeFormat(s.timecodeFormat)
+            // A settings save from elsewhere (the global Settings popup) must
+            // have the same effect as the in-player switch.
+            if (hadAutoPick && !modal.autoPickSimilarNextRelease) {
+                if (modal.nextAdvancePending) {
+                    modal.clearNextReleasePlan()
+                    modal.openNextEpisodeReleases()
+                } else if (modal.nextReleaseState !== "idle") {
+                    modal.clearNextReleasePlan()
+                }
+            } else if (!hadAutoPick && modal.autoPickSimilarNextRelease) {
+                modal.maybePrefetchNextEpisode()
+            }
         }
     }
 
@@ -1043,6 +1112,8 @@ Popup {
         modal.lastPlayedRecorded = false
         modal.nextEpisodeDismissed = false
         modal.episodeEnded = false
+        modal.nextReleaseOpening = false
+        modal.clearNextReleasePlan()
         modal.episodeCatalogue = ({})
         modal.episodeCatalogueKey = ""
         modal.episodeCatalogueRequested = false
@@ -1107,6 +1178,8 @@ Popup {
         modal.resumeLast = false
         modal.resumeFileIdx = -1
         modal.episodeLoading = false
+        modal.nextReleaseOpening = false
+        modal.clearNextReleasePlan()
         modal.error = ""
         modal.searched = false
         modal.searching = true
@@ -1164,6 +1237,8 @@ Popup {
         modal.resumeEligible = true
         modal.nextEpisodeDismissed = false
         modal.episodeEnded = false
+        modal.nextReleaseOpening = false
+        modal.clearNextReleasePlan()
         modal.episodeCatalogue = ({})
         modal.episodeCatalogueKey = ""
         modal.episodeCatalogueRequested = false
@@ -1283,6 +1358,7 @@ Popup {
         modal.nextEpisodeDismissed = false
         modal.episodeEnded = false
         modal.episodeLoading = true
+        modal.clearNextReleasePlan()
     }
 
     // Adopt the selected file's episode number. An open that already knows
@@ -1313,21 +1389,276 @@ Popup {
         }
     }
 
-    // Step to the adjacent episode in the same pack (or downloaded list).
-    // Returns false when there is nothing on that side.
+    // Step to the adjacent episode in the same pack (or downloaded list). If
+    // the torrent has no next file, find the next episode across releases (or
+    // fall back to the normal release list). Returns false when neither exists.
     function advanceEpisode(delta) {
         const file = modal.adjacentEpisodeFile(delta)
+        if (file) {
+            modal.resumeEligible = false
+            if (modal.localPlayback) {
+                for (let i = 0; i < modal.files.length; i++) {
+                    if (modal.files[i].idx === file.idx)
+                        return modal.playLocal(i)
+                }
+                return false
+            }
+            modal.play(file.idx)
+            return true
+        }
+        if (delta > 0 && modal.requestNextEpisodeRelease()) return true
+        return false
+    }
+
+    // --- Next episode across releases -------------------------------------
+
+    // Invalidate any in-flight similar-release request and drop its result.
+    function clearNextReleasePlan() {
+        modal.nextReleaseGeneration += 1
+        modal.nextReleaseTag = ""
+        modal.nextReleaseState = "idle"
+        modal.nextRelease = null
+        modal.nextReleaseRequested = false
+        modal.nextAdvancePending = false
+    }
+
+    // The current release title and chosen file name the similarity pass
+    // matches against.
+    function nextReleaseReference() {
+        const raw = modal.chosenFileName() || ""
+        const file = raw.length > 0
+            ? String(raw).split("/").pop().split("\\").pop() : ""
+        // The release title carries the group and release-level tags; the
+        // chosen file name can carry more specific tags inside a pack. Merge
+        // both when present so neither loses a trait the other names.
+        if (modal.releaseTitle.length > 0 && file.length > 0)
+            return modal.releaseTitle + " " + file
+        if (modal.releaseTitle.length > 0) return modal.releaseTitle
+        return file
+    }
+
+    // Whether the file picked inside the pre-selected next release really is
+    // the requested episode. A single unnamed video can rely on the release
+    // title; a multi-file torrent without a numbered match must not silently
+    // play the wrong file.
+    function nextReleaseFileAcceptable(file) {
         if (!file) return false
-        modal.resumeEligible = false
-        if (modal.localPlayback) {
-            for (let i = 0; i < modal.files.length; i++) {
-                if (modal.files[i].idx === file.idx)
-                    return modal.playLocal(i)
+        const parsed = modal.episodeOfFile(file)
+        if (parsed > 0) {
+            const current = modal.episodeNumber
+            const absolute = current + modal.offset()
+            return parsed === current || parsed === absolute
+        }
+        let playable = 0
+        for (let i = 0; i < modal.files.length; i++) {
+            if (modal.isPlayableFile(modal.files[i])) playable++
+        }
+        return playable <= 1
+    }
+
+    // Start (or reuse) the backend search + similarity pick for the next
+    // episode. No-op while one is already searching or a result is ready.
+    function startNextReleaseSearch() {
+        if (modal.nextReleaseState === "searching"
+                || modal.nextReleaseState === "ready") return true
+        if (!modal.backend || modal.titles.length === 0
+                || modal.episodeNumber <= 0) {
+            modal.nextReleaseState = "unavailable"
+            modal.nextReleaseRequested = true
+            if (modal.nextAdvancePending) {
+                modal.nextAdvancePending = false
+                modal.openNextEpisodeReleases()
             }
             return false
         }
-        modal.play(file.idx)
+        modal.nextReleaseRequested = true
+        modal.nextReleaseState = "searching"
+        modal.nextRelease = null
+        modal.nextReleaseGeneration += 1
+        modal.nextReleaseTag = "next-" + modal.nextReleaseGeneration
+        modal.backend.findSimilarNextRelease(
+            modal.nextReleaseTag,
+            JSON.stringify(modal.titles),
+            modal.nextReleaseReference(),
+            modal.nextEpisodeNumber(),
+            modal.nextAbsoluteEpisode())
         return true
+    }
+
+    // Fire the background prefetch once playback crosses ~80%. Runs from the
+    // five-second watch-position tick, so it stays within a few seconds of
+    // the threshold and never starts at episode start.
+    function maybePrefetchNextEpisode() {
+        if (!modal.autoPickSimilarNextRelease) return
+        if (modal.stage !== "play" || modal.episodeLoading || modal.localPlayback) return
+        if (modal.nextEpisodeFile !== null || modal.episodeNumber <= 0) return
+        if (modal.nextEpisodeDismissed || modal.nextReleaseRequested) return
+        if (modal.nextReleaseState !== "idle") return
+        if (!modal.backend || modal.titles.length === 0) return
+        const p = playerLoader.item
+        if (!p) return
+        const dur = p.duration || 0
+        const pos = p.position || 0
+        if (dur <= 0 || pos / dur < 0.8) return
+        modal.startNextReleaseSearch()
+    }
+
+    // Advance to the next episode when there is no adjacent file in the
+    // current torrent. Uses the ready prefetch, attaches to an in-flight
+    // search, or runs the search live; any failure falls back to the normal
+    // next-episode release list.
+    function requestNextEpisodeRelease() {
+        if (modal.episodeLoading || modal.localPlayback || modal.episodeNumber <= 0)
+            return false
+        const nextEp = modal.nextEpisodeNumber()
+        if (nextEp <= 0) return false
+
+        // Persist the episode being left before the number changes or the
+        // loading guard makes saving skip.
+        modal.resumeEligible = false
+        modal.finishCurrentEpisode()
+
+        if (modal.nextReleaseState === "ready" && modal.nextRelease) {
+            modal.openNextRelease(modal.nextRelease)
+            return true
+        }
+        if (modal.nextReleaseState === "searching") {
+            modal.nextAdvancePending = true
+            modal.episodeLoading = true
+            return true
+        }
+        if (!modal.autoPickSimilarNextRelease
+                || modal.nextReleaseState === "unavailable"
+                || modal.nextReleaseState === "ready") {
+            modal.openNextEpisodeReleases()
+            return true
+        }
+
+        // Clicked before the 80% prefetch threshold: run the same search live.
+        modal.nextAdvancePending = true
+        modal.episodeLoading = true
+        modal.startNextReleaseSearch()
+        return true
+    }
+
+    // The similar-release search found nothing reliable (or the feature is
+    // off): update the episode number and show the normal release list.
+    function openNextEpisodeReleases() {
+        if (modal.localPlayback || modal.episodeNumber <= 0) return false
+        const nextEp = modal.nextEpisodeNumber()
+        const nextAbs = modal.nextAbsoluteEpisode()
+        if (nextEp <= 0) return false
+        modal.episodeNumber = nextEp
+        modal.absoluteEpisode = nextAbs
+        modal.showNextEpisodeSearch()
+        return true
+    }
+
+    // Leave the player and run the normal episode search for the current
+    // `episodeNumber` (already set to the next episode by the caller).
+    function showNextEpisodeSearch() {
+        modal.resumeEligible = false
+        modal.resumeLast = false
+        modal.directResume = false
+        modal.cachedEpisodeOpen = false
+        modal.pendingCachedSource = null
+        modal.nextReleaseOpening = false
+        modal.episodeLoading = false
+        modal.episodeEnded = false
+        modal.nextEpisodeDismissed = false
+        modal.nextAdvancePending = false
+        modal.localPlayback = false
+        modal.clearNextReleasePlan()
+        if (modal.backend) {
+            if (bottomControls) bottomControls.stopCast(false)
+            modal.stopPlayer()
+            if (modal.torrentId >= 0) {
+                modal.backend.releaseTorrent(modal.torrentId)
+                modal.backend.removeTorrent(modal.torrentId)
+                modal.torrentId = -1
+            }
+        }
+        modal.playingUrl = ""
+        modal.chosenIdx = -1
+        modal.files = []
+        modal.progress = null
+        modal.releaseTitle = ""
+        modal.releaseMagnet = ""
+        modal.releaseQuery = ""
+        modal.releaseSortKey = "match"
+        modal.releaseSortDesc = true
+        modal.releaseMode = "episodes"
+        modal.releases = []
+        modal.badges = ({})
+        modal.error = ""
+        modal.probing = false
+        modal.stage = "releases"
+        modal.loadedEpisode = modal.episodeNumber
+        if (modal.titles.length > 0) {
+            modal.search()
+        } else {
+            modal.searching = true
+            modal.searched = false
+            if (modal.backend && modal.animeId > 0) {
+                modal.loadedAnimeId = modal.animeId
+                modal.backend.getAnime(modal.animeId, modal.animeProvider)
+            }
+        }
+    }
+
+    // Open the pre-selected next release directly: tear down the old torrent,
+    // move to the next episode number and keep the player loading stage until
+    // the new torrent resolves its matching file.
+    function openNextRelease(release) {
+        if (!release || !release.magnetUri) {
+            modal.openNextEpisodeReleases()
+            return
+        }
+        const nextEp = modal.nextEpisodeNumber()
+        const nextAbs = modal.nextAbsoluteEpisode()
+        if (nextEp <= 0) return
+
+        modal.resumeEligible = false
+        modal.releaseTitle = release.title || ""
+        modal.releaseMagnet = release.magnetUri || ""
+        modal.releaseMode = "episodes"
+        modal.error = ""
+        modal.searching = false
+        modal.searched = false
+        modal.releases = []
+        modal.badges = ({})
+        modal.directResume = false
+        modal.cachedEpisodeOpen = false
+        modal.resumeLast = false
+        modal.pendingCachedSource = null
+        modal.stage = "play"
+        if (bottomControls) bottomControls.stopCast(false)
+        modal.stopCurrentFile()
+        if (modal.torrentId >= 0) {
+            modal.backend.releaseTorrent(modal.torrentId)
+            modal.backend.removeTorrent(modal.torrentId)
+            modal.torrentId = -1
+        }
+        modal.chosenIdx = -1
+        modal.files = []
+        modal.playingUrl = ""
+        modal.progress = null
+        modal.episodeNumber = nextEp
+        modal.absoluteEpisode = nextAbs
+        modal.resetEpisodeState()
+        modal.nextReleaseOpening = true
+        modal.backend.addMagnet(modal.releaseMagnet)
+    }
+
+    // The chosen next release failed to add or had no file for the next
+    // episode: show the normal release list for that episode instead of
+    // failing silently. The episode number is already the next one.
+    function fallbackNextReleaseToSearch() {
+        if (!modal.nextReleaseOpening && !modal.nextAdvancePending) return
+        modal.nextReleaseOpening = false
+        modal.nextAdvancePending = false
+        modal.episodeLoading = false
+        modal.showNextEpisodeSearch()
     }
 
     function displayTitle(item) {
@@ -1640,6 +1971,8 @@ Popup {
     function backToDownloads() {
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
+        nextReleaseOpening = false
+        clearNextReleasePlan()
         stopPlayer()
         chosenIdx = -1
         playingUrl = ""
@@ -1653,6 +1986,8 @@ Popup {
         }
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
+        nextReleaseOpening = false
+        clearNextReleasePlan()
         stopPlayer()
         if (torrentId >= 0) {
             backend.releaseTorrent(torrentId)
@@ -1694,6 +2029,8 @@ Popup {
         resumeSeekTarget = -1
         pendingResume = null
         episodeLoading = false
+        nextReleaseOpening = false
+        clearNextReleasePlan()
         nextEpisodeDismissed = false
         episodeEnded = false
         episodeCatalogue = ({})
@@ -1895,6 +2232,40 @@ Popup {
             modal.error = message
         }
 
+        function onSimilarNextReady(tag, json) {
+            // Ignore replies for an abandoned episode, file or dismissed card.
+            if (modal.nextReleaseTag.length === 0
+                    || tag !== modal.nextReleaseTag) return
+            let release = null
+            try { release = JSON.parse(json) } catch (e) { release = null }
+            if (release && release.magnetUri) {
+                modal.nextReleaseState = "ready"
+                modal.nextRelease = release
+                if (modal.nextAdvancePending) {
+                    modal.nextAdvancePending = false
+                    modal.openNextRelease(release)
+                }
+                return
+            }
+            modal.nextReleaseState = "unavailable"
+            modal.nextRelease = null
+            if (modal.nextAdvancePending) {
+                modal.nextAdvancePending = false
+                modal.openNextEpisodeReleases()
+            }
+        }
+
+        function onSimilarNextFailed(tag, message) {
+            if (modal.nextReleaseTag.length === 0
+                    || tag !== modal.nextReleaseTag) return
+            modal.nextReleaseState = "unavailable"
+            modal.nextRelease = null
+            if (modal.nextAdvancePending) {
+                modal.nextAdvancePending = false
+                modal.openNextEpisodeReleases()
+            }
+        }
+
         function onProbeResult(tag, index, badge, combinedScore) {
             if (tag !== modal.searchTag) return
             const next = Object.assign({}, modal.badges)
@@ -1910,6 +2281,36 @@ Popup {
             modal.searching = false
             const handle = JSON.parse(json)
             const direct = modal.directResume
+            const openingNext = modal.nextReleaseOpening
+
+            // Resolving the pre-selected next release. Keep it on the player
+            // loading stage and fail back to the normal next-episode release
+            // list if the torrent did not arrive or has no file for the
+            // episode, rather than dropping to the file chooser.
+            if (openingNext) {
+                if (handle === null) {
+                    modal.fallbackNextReleaseToSearch()
+                    return
+                }
+                modal.torrentId = handle.id
+                modal.files = handle.files || []
+                modal.resumeLast = false
+                modal.directResume = false
+                modal.cachedEpisodeOpen = false
+                modal.stage = "play"
+                const picked = modal.backend.pickFile(
+                    JSON.stringify(modal.files), modal.episodeNumber, modal.offset())
+                if (picked >= 0
+                        && modal.nextReleaseFileAcceptable(modal.fileByIdx(picked))) {
+                    // Keep the opening flag set until the stream URL resolves
+                    // so a later prepareStream failure also falls back to the
+                    // normal release list instead of showing a dead player.
+                    modal.play(picked)
+                } else {
+                    modal.fallbackNextReleaseToSearch()
+                }
+                return
+            }
 
             if (modal.autoPlay && !direct) {
                 let best = -1
@@ -2071,6 +2472,10 @@ Popup {
             }
         }
         function onTorrentAddFailed(message) {
+            if (modal.nextReleaseOpening) {
+                modal.fallbackNextReleaseToSearch()
+                return
+            }
             if (modal.cachedEpisodeOpen) {
                 modal.fallbackCachedEpisodeToSearch()
                 return
@@ -2104,6 +2509,7 @@ Popup {
             }
             modal.playingUrl = url
             modal.stage = "play"
+            modal.nextReleaseOpening = false
             modal.directResume = false
             modal.cachedEpisodeOpen = false
             modal.backend.holdTorrent(torrentId)
@@ -2160,6 +2566,10 @@ Popup {
         }
 
         function onStreamUrlFailed(message) {
+            if (modal.nextReleaseOpening) {
+                modal.fallbackNextReleaseToSearch()
+                return
+            }
             if (modal.cachedEpisodeOpen) {
                 modal.fallbackCachedEpisodeToSearch()
                 return
@@ -2936,8 +3346,10 @@ Popup {
                             target: playerLoader.item
                             function onStateChanged() {
                                 const p = playerLoader.item
-                                if (p && !modal.episodeLoading && (p.position || 0) > 0)
+                                if (p && !modal.episodeLoading && (p.position || 0) > 0) {
                                     modal.lastPlayhead = p.position
+                                    modal.maybePrefetchNextEpisode()
+                                }
                             }
                             function onFileLoaded() {
                                 modal.episodeEnded = false
@@ -4159,6 +4571,7 @@ Popup {
             resumeBehavior: modal.resumeBehavior
             resumeRewind: modal.resumeRewind
             autoPlayNext: modal.autoPlayNext
+            autoPickSimilarNextRelease: modal.autoPickSimilarNextRelease
             fullscreenTimecode: modal.fullscreenTimecode
             timecodeFormat: modal.timecodeFormat
             open: modal.settingsOpen
@@ -4169,6 +4582,7 @@ Popup {
             onShortcutChanged: (action, sequence) => modal.setShortcut(action, sequence)
             onResumeChanged: (behavior, rewind) => modal.setResume(behavior, rewind)
             onAutoPlayNextToggled: (enabled) => modal.setAutoPlayNext(enabled)
+            onAutoPickSimilarNextReleaseToggled: (enabled) => modal.setAutoPickSimilarNextRelease(enabled)
             onFullscreenTimecodeToggled: (enabled) => modal.setFullscreenTimecode(enabled)
             onTimecodeFormatSelected: (format) => modal.setTimecodeFormat(format)
         }

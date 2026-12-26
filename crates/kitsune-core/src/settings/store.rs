@@ -86,6 +86,14 @@ pub struct Settings {
     /// choose Continue or Cancel, but playback stops at the end of the file
     /// instead of moving on without a click.
     pub auto_play_next: bool,
+    /// Whether Next Ep / auto-next prefers the release that most closely
+    /// matches the one playing (same group, quality, audio, codecs and
+    /// subtitles) instead of showing the release list.
+    ///
+    /// `true` by default. Turning it off leaves Next Ep working, but it goes
+    /// straight to the normal next-episode release list. Even when on, an
+    /// automatic selection without a reliable match falls back to that list.
+    pub auto_pick_similar_next_release: bool,
     /// Whether to show the elapsed/total and current-time pills in the
     /// corners of a fullscreen video once the header and control bar have
     /// hidden themselves. Windowed playback already shows the real controls,
@@ -202,6 +210,9 @@ impl Default for Settings {
             // Preserve the existing end-of-file auto-advance unless the
             // reader opts out.
             auto_play_next: true,
+            // Match the next episode's release to the one playing by default;
+            // fall back to the release list whenever that is uncertain.
+            auto_pick_similar_next_release: true,
             // Off by default: the pills are a preference, not a correction.
             fullscreen_timecode: false,
             // Elapsed / total by default: what the pill showed before the
@@ -449,6 +460,7 @@ mod tests {
             resume_behavior: "seek".to_string(),
             resume_rewind_seconds: 35,
             auto_play_next: false,
+            auto_pick_similar_next_release: false,
             use_binary_units: true,
             title_language: "romaji".to_string(),
             metadata_source: "kitsu".to_string(),
@@ -669,6 +681,32 @@ mod tests {
 
         store.write(&settings).expect("write");
         assert!(!store.read().auto_play_next);
+    }
+
+    #[test]
+    fn auto_pick_similar_next_release_defaults_to_on() {
+        assert!(Settings::default().auto_pick_similar_next_release);
+    }
+
+    #[test]
+    fn a_legacy_file_without_auto_pick_similar_next_release_keeps_it_on() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        assert!(store.read().auto_pick_similar_next_release);
+    }
+
+    #[test]
+    fn auto_pick_similar_next_release_round_trips() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            auto_pick_similar_next_release: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().auto_pick_similar_next_release);
     }
 
     #[test]

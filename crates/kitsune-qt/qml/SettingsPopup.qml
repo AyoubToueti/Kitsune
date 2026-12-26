@@ -123,6 +123,7 @@ Popup {
             popup.rewindValue = (s.resumeRewindSeconds !== undefined && s.resumeRewindSeconds !== null)
                 ? s.resumeRewindSeconds : 20
             popup.autoPlayNextValue = s.autoPlayNext !== false
+            popup.autoPickSimilarNextValue = s.autoPickSimilarNextRelease !== false
             popup.binaryUnitsValue = s.useBinaryUnits === true
             popup.titleLanguageValue = s.titleLanguage || "english"
             popup.autoCheckUpdatesValue = s.autoCheckUpdates !== false
@@ -186,6 +187,9 @@ Popup {
     property int rewindValue: 20
     // Whether the end-of-episode card advances to the next file on its own.
     property bool autoPlayNextValue: true
+    // Whether Next Ep picks the release most like the one playing instead of
+    // showing the normal next-episode release list.
+    property bool autoPickSimilarNextValue: true
 
     // Whether the speed test reads in MiB/s rather than Mbps.
     property bool binaryUnitsValue: false
@@ -291,6 +295,7 @@ Popup {
         s.theme = popup.themeValue
         s.resumeRewindSeconds = popup.rewindValue
         s.autoPlayNext = popup.autoPlayNextValue
+        s.autoPickSimilarNextRelease = popup.autoPickSimilarNextValue
         s.shortcuts = popup.shortcuts
         s.resumeBehavior = popup.resumeValue
         s.useBinaryUnits = popup.binaryUnitsValue
@@ -1110,6 +1115,37 @@ Popup {
                         }
                         Text {
                             text: "Shows the next-episode card near the end and moves on by itself when its countdown finishes. Turn off to keep the card for a manual Continue or Cancel."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: Theme.borderSubtle
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Text {
+                                text: "Keep the same release for next episode"
+                                color: Theme.ink
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                            }
+                            ThemedSwitch {
+                                checked: popup.autoPickSimilarNextValue
+                                onToggled: {
+                                    popup.autoPickSimilarNextValue = checked
+                                    popup.save()
+                                }
+                            }
+                        }
+                        Text {
+                            text: "Next Ep searches for the next episode in the background and picks the release that best matches the one playing (group, quality, audio, codecs and subtitles). Turn off to always show the release list. If no close match is found, the list is shown either way."
                             color: Theme.inkFaint
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap

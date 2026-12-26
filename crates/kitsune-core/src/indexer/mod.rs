@@ -22,6 +22,7 @@ pub mod probe_rank;
 pub mod quality;
 pub mod query;
 pub mod rank;
+pub mod similar;
 pub mod traits;
 
 pub use cache::ReleaseCache;
@@ -33,6 +34,7 @@ pub use probe_rank::{
     combined_score, health_badge, outcome, probe_score, HealthBadge, ProbeOutcome,
 };
 pub use query::SearchMode;
+pub use similar::pick_similar_next;
 pub use traits::{Indexer, IndexerError};
 
 use std::sync::Arc;
