@@ -19,6 +19,10 @@ Item {
     /// Emitted while the reader drags, matching `Slider.moved`.
     signal moved()
 
+    /// True while the knob is being dragged, so callers can avoid overwriting
+    /// the in-progress value from an external update.
+    readonly property bool pressed: mouse.pressed
+
     implicitHeight: 22
 
     // Clamp into range and snap to the step, so a caller cannot put the knob
@@ -70,6 +74,7 @@ Item {
     }
 
     MouseArea {
+        id: mouse
         anchors.fill: parent
         cursorShape: Qt.PointingHandCursor
         preventStealing: true

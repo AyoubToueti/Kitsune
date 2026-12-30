@@ -1281,9 +1281,65 @@ Popup {
     function applySubMargin() {
         const p = playerLoader.item
         if (!p) return
-        // `sub-pos` 100 = default bottom; lower values move subtitles up. Unlike
-        // `sub-margin-y`, mpv applies it to styled ASS subtitles as well.
-        p.setProperty("sub-pos", String(Math.round(100 - modal.subLift)))
+        modal.applySubtitlePosition(p)
+    }
+
+    function applySubtitlePosition(p) {
+        if (!p) return
+        // `sub-pos` 100 = default bottom; lower values move subtitles up.
+        // The style supplies the chosen vertical anchor/offset, and the
+        // existing control-bar lift still applies while the bar is visible.
+        p.setProperty("sub-pos",
+            String(SubtitleStyle.subPos(modal.subtitleStyle, modal.subLift)))
+    }
+
+    function applySubtitleStyle() {
+        const p = playerLoader.item
+        if (!p) return
+        const s = SubtitleStyle.normalize(modal.subtitleStyle)
+        p.setProperty("sub-font", s.fontFamily)
+        p.setProperty("sub-scale", String(s.scale))
+        p.setProperty("sub-bold", s.bold)
+        p.setProperty("sub-italic", s.italic)
+        p.setProperty("sub-spacing", String(s.spacing))
+        p.setProperty("sub-color", SubtitleStyle.mpvColor(s.color, s.opacity))
+        p.setProperty("sub-outline-color", s.outlineColor)
+        p.setProperty("sub-outline-size", String(s.outlineSize))
+        p.setProperty("sub-border-style",
+            s.boxEnabled ? "background-box" : "outline-and-shadow")
+        // mpv uses sub-back-color for the shadow in outline-and-shadow mode and
+        // for the background box in background-box mode. In box mode
+        // sub-shadow-offset becomes the box padding, so keep a small minimum.
+        p.setProperty("sub-back-color", s.boxEnabled
+            ? SubtitleStyle.mpvColor(s.shadowColor, s.boxOpacity)
+            : s.shadowColor)
+        p.setProperty("sub-shadow-offset",
+            String(s.boxEnabled ? Math.max(3, s.shadowSize) : s.shadowSize))
+        p.setProperty("sub-align-x", s.alignX)
+        p.setProperty("sub-margin-x", String(s.marginX))
+        // "scale" is mpv's default: it applies sub-scale while preserving ASS
+        // styling. "force" overrides fonts/colours on styled ASS subtitles too.
+        // libass's selective override does not cover weight/slant, so feed
+        // those through the style-override list as well; changing that list
+        // makes mpv rebuild the ASS track immediately with the new style.
+        //
+        // Keep the override neutral until the new file has loaded. mpv only
+        // rebuilds an existing ASS track when these options actually change,
+        // so writing the same final values before and after loading used to
+        // be a no-op and left the reopened episode looking unstyled. Applying
+        // the final values at file-loaded is a real transition from the
+        // neutral state above, just like toggling Force theme off and on.
+        if (modal.subtitleTrackReady) {
+            p.setProperty("sub-ass-style-overrides", s.forceAss
+                ? "Bold=" + (s.bold ? "1" : "0")
+                    + ",Italic=" + (s.italic ? "1" : "0")
+                : "")
+            p.setProperty("sub-ass-override", s.forceAss ? "force" : "scale")
+        } else {
+            p.setProperty("sub-ass-style-overrides", "")
+            p.setProperty("sub-ass-override", "scale")
+        }
+        modal.applySubtitlePosition(p)
     }
 
     function doSkipIntro() {
@@ -1523,6 +1579,47 @@ Popup {
     property int loadedEpisode: 0
     property var shortcutMap: ({})
     property var appSettings: ({})
+    // False until the first `settings_ready` gives us the full object. Writing
+    // a partial `{}` back would reset every other preference to its default.
+    property bool appSettingsLoaded: false
+    property var subtitleStyle: SubtitleStyle.normalize(null)
+    property bool subtitleSavePending: false
+    // False until the current file has finished loading. ASS overrides are
+    // applied only after this flips true so mpv actually rebuilds the track
+    // with the saved theme (see applySubtitleStyle).
+    property bool subtitleTrackReady: false
+
+    Timer {
+        id: subtitleSaveTimer
+        interval: 140
+        repeat: false
+        onTriggered: modal.flushSubtitleSave()
+    }
+
+    function setSubtitleStyle(style, immediate) {
+        const next = SubtitleStyle.normalize(style)
+        const s = Object.assign({}, modal.appSettings)
+        s.subtitleStyle = next
+        modal.appSettings = s
+        modal.subtitleStyle = next
+        modal.applySubtitleStyle()
+        modal.subtitleSavePending = true
+        if (!modal.appSettingsLoaded) {
+            // The pending style will be merged into the full settings object
+            // and written as soon as `onSettingsReady` arrives.
+            subtitleSaveTimer.stop()
+            return
+        }
+        if (immediate === true) modal.flushSubtitleSave()
+        else subtitleSaveTimer.restart()
+    }
+
+    function flushSubtitleSave() {
+        subtitleSaveTimer.stop()
+        if (!modal.subtitleSavePending || !modal.appSettingsLoaded) return
+        modal.subtitleSavePending = false
+        if (modal.backend) modal.backend.setSettings(JSON.stringify(modal.appSettings))
+    }
 
     function sc(action, fallback) {
         const v = shortcutMap[action]
@@ -1595,7 +1692,29 @@ Popup {
             const s = JSON.parse(json)
             if (!s) return
             const hadAutoPick = modal.autoPickSimilarNextRelease
-            modal.appSettings = s
+            const hadPendingStyle = modal.subtitleSavePending
+            if (hadPendingStyle) {
+                // A subtitle edit is waiting for its save (or the initial
+                // settings read that it had to wait for). Keep the newer local
+                // style instead of letting an older broadcast win.
+                const keepStyle = modal.subtitleStyle
+                s.subtitleStyle = keepStyle
+                modal.appSettings = s
+                modal.subtitleStyle = SubtitleStyle.normalize(keepStyle)
+            } else {
+                modal.appSettings = s
+                modal.subtitleStyle = SubtitleStyle.normalize(s.subtitleStyle)
+            }
+            modal.appSettingsLoaded = true
+            if (modal.stage === "play") modal.applySubtitleStyle()
+            if (hadPendingStyle && !subtitleSaveTimer.running) {
+                // A pre-load edit stopped the debounce timer; persist it now
+                // that the rest of the settings are known. Deferred so the
+                // synchronous `settings_ready` reply does not re-enter here.
+                Qt.callLater(function() {
+                    if (modal.subtitleSavePending) modal.flushSubtitleSave()
+                })
+            }
             modal.shortcutMap = s.shortcuts || ({})
             modal.fullscreenTimecode = s.fullscreenTimecode === true
             modal.timecodeFormat = modal.validTimecodeFormat(s.timecodeFormat)
@@ -1885,6 +2004,7 @@ Popup {
     }
 
     onClosed: {
+        modal.flushSubtitleSave()
         // Safety net for a short watch: the five-second timer is what normally
         // records the Continue entry, so closing before the first tick would
         // otherwise leave nothing behind even though playback did start.
@@ -2285,6 +2405,8 @@ Popup {
         const p = playerLoader.item
         if (p === null || modal.playingUrl.length === 0) return
         modal.reloadAttempts = 0
+        modal.subtitleTrackReady = false
+        modal.applySubtitleStyle()
         if (modal.episodeLoading) modal.advanceEpisodeLoadFill(0.62, 320)
         p.command(["loadfile", modal.playingUrl, "replace"])
     }
@@ -2641,6 +2763,7 @@ Popup {
         episodeCatalogueRequested = false
         clearAnimeAvailability()
         localPlayback = false
+        subtitleTrackReady = false
     }
 
     function copyMagnet(release) {
@@ -4048,6 +4171,8 @@ Popup {
                             active: modal.stage === "play"
                             sourceComponent: playerComponent
                             onLoaded: {
+                                modal.subtitleTrackReady = false
+                                modal.applySubtitleStyle()
                                 modal.loadStream()
                                 modal.applySubMargin()
                             }
@@ -4104,6 +4229,8 @@ Popup {
                                 }
                             }
                             function onFileLoaded() {
+                                modal.subtitleTrackReady = true
+                                modal.applySubtitleStyle()
                                 modal.episodeEnded = false
                                 if (modal.episodeLoading && !modal.episodeLoadReady) {
                                     modal.episodeLoadReady = true
@@ -4138,6 +4265,8 @@ Popup {
                                 modal.reloadAttempts++
                                 console.warn("stream died mid-playback, reloading at",
                                              modal.lastPlayhead.toFixed(1) + "s:", error)
+                                modal.subtitleTrackReady = false
+                                modal.applySubtitleStyle()
                                 playerLoader.item.command(["loadfile", modal.playingUrl, "replace"])
                                 if (modal.lastPlayhead > 0)
                                     modal.reloadSeekTarget = modal.lastPlayhead
@@ -5663,6 +5792,7 @@ Popup {
         PlayerSettings {
             id: settingsCard
             player: playerLoader.item
+            subtitleStyle: modal.subtitleStyle
             shortcuts: modal.shortcutMap
             resumeBehavior: modal.resumeBehavior
             resumeRewind: modal.resumeRewind
@@ -5683,6 +5813,7 @@ Popup {
             onAutoPickSimilarNextReleaseToggled: (enabled) => modal.setAutoPickSimilarNextRelease(enabled)
             onFullscreenTimecodeToggled: (enabled) => modal.setFullscreenTimecode(enabled)
             onTimecodeFormatSelected: (format) => modal.setTimecodeFormat(format)
+            onSubtitleStyleEdited: (style, immediate) => modal.setSubtitleStyle(style, immediate)
         }
     }
 }
