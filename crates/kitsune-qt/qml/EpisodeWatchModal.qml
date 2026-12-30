@@ -5358,7 +5358,8 @@ Popup {
                                 }
                                 TopButton {
                                     label: "\u2715"
-                                    onClicked: modal.close()
+                                    onClicked: modal.fullscreen
+                                        ? modal.toggleFullscreen() : modal.close()
                                 }
                             }
                         }
