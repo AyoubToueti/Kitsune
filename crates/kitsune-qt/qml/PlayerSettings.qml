@@ -85,8 +85,8 @@ Item {
         return ""
     }
 
-    width: 340
-    height: 440
+    // A full-height sheet on the right edge; the owner anchors it.
+    width: 360
 
     onOpenChanged: if (open) card.seed()
 
@@ -190,9 +190,20 @@ Item {
         p.setProperty("gamma", "0")
     }
 
-    GlassPanel {
+    Item {
         anchors.fill: parent
-        strong: true
+
+        Rectangle {
+            anchors.fill: parent
+            anchors.leftMargin: -90
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "#00000000" }
+                GradientStop { position: 0.12; color: "#b3000000" }
+                GradientStop { position: 0.26; color: "#f6050508" }
+                GradientStop { position: 1.0; color: "#fc050508" }
+            }
+        }
 
         // Absorbs clicks inside the settings card so they don't trigger the dismiss backdrop
         MouseArea {
@@ -202,8 +213,8 @@ Item {
 
         ColumnLayout {
             anchors.fill: parent
-            anchors.margins: 12
-            spacing: 8
+            anchors.margins: 16
+            spacing: 12
 
             RowLayout {
                 Layout.fillWidth: true
@@ -211,19 +222,17 @@ Item {
                 Text {
                     Layout.fillWidth: true
                     text: "Player settings"
-                    color: Theme.ink
+                    color: Theme.onArtwork
                     font.pixelSize: 14
                     font.bold: true
                 }
                 Rectangle {
-                    width: 26; height: 26; radius: 7
-                    color: closeMouse.containsMouse ? Theme.glassFillHover : "transparent"
-                    border.width: 1
-                    border.color: Theme.glassBorder
+                    width: 30; height: 30; radius: 15
+                    color: closeMouse.containsMouse ? Theme.playerHover : "transparent"
                     PlayerIcon {
                         anchors.centerIn: parent
                         kind: "close"
-                        color: Theme.ink
+                        color: Theme.onArtwork
                         width: 12; height: 12
                     }
                     MouseArea {
@@ -256,16 +265,21 @@ Item {
                         required property var modelData
                         readonly property bool active: card.tab === modelData.value
                         Layout.fillWidth: true
-                        height: 28
-                        radius: 8
-                        color: active ? Theme.accent : Theme.glassFillSubtle
-                        border.width: 1
-                        border.color: active ? Theme.accent : Theme.glassBorder
+                        height: 30
+                        color: "transparent"
 
+                        Rectangle {
+                            anchors.bottom: parent.bottom
+                            anchors.horizontalCenter: parent.horizontalCenter
+                            width: parent.width - 8
+                            height: 2
+                            radius: 1
+                            color: parent.active ? Theme.accent : Theme.playerLine
+                        }
                         Text {
                             anchors.centerIn: parent
                             text: modelData.label
-                            color: active ? "white" : Theme.inkMuted
+                            color: active ? Theme.onArtwork : Theme.onArtworkMuted
                             font.pixelSize: 11
                             font.bold: active
                         }
@@ -324,7 +338,7 @@ Item {
                               + "top right while the controls are hidden, the pointer is "
                               + "over a player bar, or these settings are open. "
                               + "Right-click the video to open them."
-                        color: Theme.inkFaint
+                        color: Theme.onArtworkFaint
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
@@ -353,7 +367,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -375,7 +389,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     ColumnLayout {
                         Layout.fillWidth: true
@@ -384,7 +398,7 @@ Item {
                         Text {
                             Layout.fillWidth: true
                             text: "Applies to the next file loaded."
-                            color: Theme.inkFaint
+                            color: Theme.onArtworkFaint
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap
                         }
@@ -411,7 +425,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -499,7 +513,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
                     SettingLabel { text: "Colour equalizer" }
 
                     LabeledSlider {
@@ -545,7 +559,7 @@ Item {
                     SettingLabel { text: "Audio track" }
                     TrackList { kind: "audio" }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     LabeledSlider {
                         label: "Audio delay"; from: -10; to: 10; step: 0.05
@@ -578,7 +592,7 @@ Item {
                     SettingLabel { text: "Subtitle track" }
                     TrackList { kind: "sub" }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     LabeledSlider {
                         label: "Subtitle delay"; from: -10; to: 10; step: 0.05
@@ -622,15 +636,13 @@ Item {
                             height: 34
                             radius: 8
                             readonly property bool active: card.resumeBehavior === modelData.value
-                            color: active ? Theme.accent
-                                : (resumeMouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle)
-                            border.width: 1
-                            border.color: active ? Theme.accent : Theme.glassBorder
+                            color: active ? Theme.playerSelected
+                                : (resumeMouse.containsMouse ? Theme.playerHover : Theme.playerFill)
 
                             Text {
                                 anchors.centerIn: parent
                                 text: modelData.label
-                                color: active ? "white" : Theme.inkMuted
+                                color: active ? "white" : Theme.onArtworkMuted
                                 font.pixelSize: 11
                                 font.bold: active
                             }
@@ -644,7 +656,7 @@ Item {
                         }
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -653,13 +665,14 @@ Item {
                             id: rewindField
                             Layout.preferredWidth: 70
                             text: String(card.resumeRewind)
-                            color: Theme.ink
+                            color: Theme.onArtwork
                             font.pixelSize: 12
                             horizontalAlignment: TextInput.AlignHCenter
                             validator: IntValidator { bottom: 0; top: 3600 }
                             background: Rectangle {
-                                radius: 8; color: Theme.surface; border.width: 1
-                                border.color: rewindField.activeFocus ? Theme.accent : Theme.glassBorder
+                                radius: 8; color: Theme.playerFill
+                                border.width: rewindField.activeFocus ? 1 : 0
+                                border.color: Theme.accent
                             }
                             onEditingFinished: {
                                 const n = parseInt(text, 10)
@@ -670,7 +683,7 @@ Item {
                         }
                         Text {
                             text: "seconds"
-                            color: Theme.inkMuted
+                            color: Theme.onArtworkMuted
                             font.pixelSize: 11
                         }
                     }
@@ -678,12 +691,12 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: "The player starts this many seconds before the saved spot, so you get a run-up into the scene."
-                        color: Theme.inkFaint
+                        color: Theme.onArtworkFaint
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -700,12 +713,12 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: "Shows the next-episode card near the end and moves on by itself when its countdown finishes. Turn off to keep the card for a manual Continue or Cancel."
-                        color: Theme.inkFaint
+                        color: Theme.onArtworkFaint
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
 
-                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.glassBorder }
+                    Rectangle { Layout.fillWidth: true; height: 1; color: Theme.playerLine }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -722,7 +735,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: "Next Ep searches for the next episode in the background and picks the release that best matches the one playing (group, quality, audio, codecs and subtitles). Turn off to always show the release list. If no close match is found, the list is shown either way."
-                        color: Theme.inkFaint
+                        color: Theme.onArtworkFaint
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
@@ -737,7 +750,7 @@ Item {
                     Text {
                         Layout.fillWidth: true
                         text: "Click a key field, then press the key you want. Esc clears back to the default."
-                        color: Theme.inkMuted
+                        color: Theme.onArtworkMuted
                         font.pixelSize: 10
                         wrapMode: Text.WordWrap
                     }
@@ -752,7 +765,7 @@ Item {
                             Text {
                                 Layout.fillWidth: true
                                 text: modelData.label
-                                color: Theme.ink
+                                color: Theme.onArtwork
                                 font.pixelSize: 11
                             }
 
@@ -761,7 +774,7 @@ Item {
                                 Layout.preferredWidth: 110
                                 readOnly: true
                                 horizontalAlignment: TextInput.AlignHCenter
-                                color: activeFocus ? Theme.accent : Theme.ink
+                                color: activeFocus ? Theme.accent : Theme.onArtwork
                                 text: activeFocus
                                     ? "Press a key…"
                                     : card.shortcutFor(modelData.key, modelData.def)
@@ -769,9 +782,9 @@ Item {
                                 font.family: "monospace"
                                 background: Rectangle {
                                     radius: 8
-                                    color: Theme.surface
-                                    border.width: 1
-                                    border.color: scField.activeFocus ? Theme.accent : Theme.glassBorder
+                                    color: Theme.playerFill
+                                    border.width: scField.activeFocus ? 1 : 0
+                                    border.color: Theme.accent
                                 }
 
                                 Keys.onPressed: (event) => {
@@ -801,7 +814,7 @@ Item {
     }
 
     component SettingLabel: Text {
-        color: Theme.ink
+        color: Theme.onArtwork
         font.pixelSize: 11
         font.bold: true
     }
@@ -812,9 +825,7 @@ Item {
         signal clicked()
 
         radius: 12
-        color: active ? Theme.accent : Theme.glassFillSubtle
-        border.width: 1
-        border.color: active ? Theme.accent : Theme.glassBorder
+        color: active ? Theme.accent : Theme.playerFill
         implicitWidth: chipLabel.implicitWidth + 20
         implicitHeight: 26
 
@@ -822,7 +833,7 @@ Item {
             id: chipLabel
             anchors.centerIn: parent
             text: parent.text
-            color: parent.active ? "white" : Theme.inkMuted
+            color: parent.active ? "white" : Theme.onArtworkMuted
             font.pixelSize: 11
         }
         MouseArea {
@@ -839,15 +850,13 @@ Item {
         width: btnLabel.implicitWidth + 22
         height: 30
         radius: 9
-        color: btnMouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle
-        border.width: 1
-        border.color: btnMouse.containsMouse ? Theme.accent : Theme.glassBorder
+        color: btnMouse.containsMouse ? Theme.playerHover : Theme.playerFill
 
         Text {
             id: btnLabel
             anchors.centerIn: parent
             text: parent.label
-            color: btnMouse.containsMouse ? Theme.accent : Theme.ink
+            color: btnMouse.containsMouse ? Theme.accent : Theme.onArtwork
             font.pixelSize: 11
         }
         MouseArea {
@@ -877,7 +886,7 @@ Item {
             Text {
                 Layout.fillWidth: true
                 text: sliderRoot.label
-                color: Theme.inkMuted
+                color: Theme.onArtworkMuted
                 font.pixelSize: 11
             }
             Text {
@@ -924,9 +933,7 @@ Item {
                 Layout.fillWidth: true
                 height: 30
                 radius: 8
-                color: active ? Theme.accent : Theme.glassFillSubtle
-                border.width: 1
-                border.color: active ? Theme.accent : Theme.glassBorder
+                color: active ? Theme.playerSelected : Theme.playerFill
 
                 Text {
                     anchors.left: parent.left
@@ -935,7 +942,7 @@ Item {
                     anchors.right: parent.right
                     anchors.rightMargin: 12
                     text: card.trackLabel(modelData)
-                    color: active ? "white" : Theme.inkMuted
+                    color: active ? "white" : Theme.onArtworkMuted
                     font.pixelSize: 11
                     elide: Text.ElideRight
                 }

@@ -89,6 +89,14 @@ QtObject {
     readonly property color onArtworkMuted: "#c8cdd8"
     readonly property color onArtworkFaint: "#9aa3b8"
 
+    // Surfaces inside the video player. They sit on top of a picture, so they
+    // stay dark in both themes.
+    readonly property color playerPanel: "#eb08080c"
+    readonly property color playerFill: "#14ffffff"
+    readonly property color playerHover: "#26ffffff"
+    readonly property color playerSelected: "#38f04a5e"
+    readonly property color playerLine: "#17ffffff"
+
     // The detail page's hero banner scrim.
     readonly property color heroScrim: dark ? "#cc090a0f" : "#d9f5f6f9"
 

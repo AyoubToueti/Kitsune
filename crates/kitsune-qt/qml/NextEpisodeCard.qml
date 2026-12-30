@@ -77,7 +77,7 @@ Item {
     Rectangle {
         anchors.fill: parent
         radius: root.cardRadius
-        color: Theme.surfaceRaised
+        color: Theme.playerPanel
     }
 
     Image {
@@ -262,9 +262,7 @@ Item {
                 Layout.preferredHeight: root.cardHeight * 0.16
                 radius: root.cardWidth * 0.022
                 visible: root.autoNext
-                color: cancelMouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle
-                border.width: 1
-                border.color: Theme.glassBorder
+                color: cancelMouse.containsMouse ? Theme.playerHover : Theme.playerFill
 
                 Text {
                     anchors.centerIn: parent
@@ -305,11 +303,4 @@ Item {
         }
     }
 
-    Rectangle {
-        anchors.fill: parent
-        radius: root.cardRadius
-        color: "transparent"
-        border.width: Math.max(1, root.cardWidth * 0.004)
-        border.color: Theme.glassBorder
-    }
 }

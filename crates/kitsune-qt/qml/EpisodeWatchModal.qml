@@ -380,6 +380,32 @@ Popup {
             + String(modal.animeId || 0)
     }
 
+    function topSubtitle() {
+        if (modal.episodeNumber <= 0) return modal.chosenFileName()
+        let text = "Episode " + modal.episodeNumber
+        if (modal.animeEpisodeCount >= modal.episodeNumber)
+            text += " of " + modal.animeEpisodeCount
+        const title = modal.currentEpisodeTitle()
+        return title.length > 0 ? text + " \u00b7 " + title : text
+    }
+
+    function streamPillText() {
+        const p = modal.progress
+        if (modal.localPlayback || modal.torrentId < 0 || !p) return "Video details"
+        if (modal.fileFraction() >= 1) return "Downloaded"
+        const peers = p.peersLive || 0
+        return (p.downloadMbps || 0).toFixed(1) + " MiB/s \u00b7 " + peers
+            + (peers === 1 ? " peer" : " peers")
+    }
+
+    function streamPillColor() {
+        const p = modal.progress
+        if (modal.localPlayback || modal.fileFraction() >= 1) return Theme.healthGreen
+        if (!p) return Theme.healthRed
+        if (p.downloadMbps >= 1) return Theme.healthGreen
+        return p.downloadMbps >= modal.stallSpeed ? Theme.healthYellow : Theme.healthRed
+    }
+
     function clearAnimeAvailability() {
         modal.animeEpisodeCount = 0
         modal.animeAiredEpisodes = 0
@@ -712,6 +738,47 @@ Popup {
         return ""
     }
 
+    // Alpha mask that reveals its target left to right, with a soft edge.
+    component TopButton: Rectangle {
+        id: topButton
+        property string label: ""
+        property bool showDot: false
+        property color dot: "transparent"
+        signal clicked()
+
+        implicitWidth: topButtonRow.implicitWidth + 20
+        implicitHeight: 30
+        radius: 8
+        color: topButtonMouse.containsMouse ? "#26ffffff" : "transparent"
+
+        Row {
+            id: topButtonRow
+            anchors.centerIn: parent
+            spacing: 6
+            Rectangle {
+                visible: topButton.showDot
+                anchors.verticalCenter: parent.verticalCenter
+                width: 8
+                height: 8
+                radius: 4
+                color: topButton.dot
+            }
+            Text {
+                text: topButton.label
+                color: "white"
+                font.pixelSize: 11
+                font.bold: true
+            }
+        }
+        MouseArea {
+            id: topButtonMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: topButton.clicked()
+        }
+    }
+
     TextEdit {
         id: clipboard
         visible: false
@@ -766,20 +833,77 @@ Popup {
         return w + " \u00d7 " + h
     }
 
-    // --- Dynamic Window Positioning & Aspect Ratio Tuning ----------------
+    // --- Consistent windowed sizing --------------------------------------
+    //
+    // The windowed popup always takes 70% of the window's width, whatever
+    // the video's own resolution: a 480p file and a 1080p file open at the
+    // same size, on every window size. The old absolute pixel caps and the
+    // "never upscale past the video's pixels" clamp are gone -- they were
+    // what made the player tiny on big monitors and inconsistent between
+    // opens. Height follows the video's aspect ratio so mpv never
+    // letterboxes; only an unusually tall picture hits the height cap,
+    // and the width shrinks with it to keep the aspect.
+    //
+    // Before a video is loaded the aspect is 16:9, so the release and file
+    // stages share the same footprint and nothing resizes when playback
+    // starts. Chrome is an overlay, so it needs no extra room reserved.
+    //
+    // `episodeLoadReady` is used as the tick that re-evaluates these bindings
+    // when a new file's dimensions become known. mpv's properties are read on
+    // demand (no change signal), so without a tick the binding would only run
+    // once at start-up.
+    readonly property real videoWidth: {
+        const _tick = modal.episodeLoadReady
+        const item = playerLoader.item
+        if (!item || !item.getProperty) return 0
+        const dw = Number(item.getProperty("dwidth"))
+        if (isFinite(dw) && dw > 0) return dw
+        const w = Number(item.getProperty("width"))
+        return isFinite(w) && w > 0 ? w : 0
+    }
+    readonly property real videoHeight: {
+        const _tick = modal.episodeLoadReady
+        const item = playerLoader.item
+        if (!item || !item.getProperty) return 0
+        const dh = Number(item.getProperty("dheight"))
+        if (isFinite(dh) && dh > 0) return dh
+        const h = Number(item.getProperty("height"))
+        return isFinite(h) && h > 0 ? h : 0
+    }
+    readonly property real videoAspect: {
+        if (videoWidth > 0 && videoHeight > 0) return videoWidth / videoHeight
+        return 16 / 9
+    }
+    // 70% of the window, always -- no absolute cap, no clamp to the
+    // video's native pixel size.
+    readonly property real fitMaxWidth:
+        parent ? Math.round(parent.width * 0.70) : 860
+    // Safety valve for unusually tall pictures only. A 16:9 video in a
+    // 16:9 window lands at 70% of the height too, so this never bites
+    // in the common case.
+    readonly property real fitMaxHeight:
+        parent ? Math.round(parent.height * 0.86) : 620
+    readonly property real fittedWidth: {
+        const aspect = videoAspect
+        let w = fitMaxWidth
+        if (w / aspect > fitMaxHeight) w = fitMaxHeight * aspect
+        return Math.round(w)
+    }
+    readonly property real fittedHeight: {
+        if (videoAspect <= 0) return 0
+        return Math.round(fittedWidth / videoAspect)
+    }
+
     parent: Overlay.overlay
     x: modal.fullscreen ? 0 : Math.round((parent.width - width) / 2)
     y: modal.fullscreen ? 0 : Math.round((parent.height - height) / 2)
-    
-    width: modal.fullscreen 
-        ? parent.width 
-        : (parent ? Math.max(800, Math.min(Math.round(parent.width * 0.72), 980)) : 860)
-        
-    height: modal.fullscreen 
-        ? parent.height 
-        : (parent ? Math.max(520, Math.min(Math.round(parent.height * 0.88), 900)) : 760)
-    
+
+    width: modal.fullscreen ? parent.width : modal.fittedWidth
+    height: modal.fullscreen ? parent.height : modal.fittedHeight
     modal: true
+    Overlay.modal: Rectangle {
+        color: "#cc050508"
+    }
     focus: true
     padding: 0
     // Clicking the dimmed background must not dismiss the player/watch popup;
@@ -2806,9 +2930,11 @@ Popup {
         onTriggered: modal.backend.getTorrentStats(modal.torrentId)
     }
 
-    background: GlassPanel {
+    background: Rectangle {
         radius: modal.fullscreen ? 0 : 8
-        strong: true
+        color: modal.stage === "play" ? "#000000" : Theme.glassFillStrong
+        border.width: modal.stage === "play" ? 0 : 1
+        border.color: Theme.glassBorder
     }
 
     contentItem: Item {
@@ -2873,8 +2999,8 @@ Popup {
             Item {
                 id: windowHeader
                 Layout.fillWidth: true
-                Layout.preferredHeight: modal.fullscreen ? 0 : 84
-                visible: !modal.fullscreen
+                Layout.preferredHeight: visible ? 84 : 0
+                visible: !modal.fullscreen && modal.stage !== "play"
 
                 HoverHandler { id: windowHeaderHover }
 
@@ -3496,8 +3622,8 @@ Popup {
                 // ===== Files & Playback Stage ============================
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: modal.fullscreen ? 0 : 20
-                    anchors.rightMargin: modal.fullscreen ? 0 : 20
+                    anchors.leftMargin: modal.fullscreen || modal.stage === "play" ? 0 : 20
+                    anchors.rightMargin: modal.fullscreen || modal.stage === "play" ? 0 : 20
                     visible: modal.stage === "files" || modal.stage === "play"
                     spacing: 12
 
@@ -3610,17 +3736,15 @@ Popup {
                         Rectangle {
                             anchors.top: parent.top
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.topMargin: 14
+                            anchors.topMargin: modal.chromeVisible ? 70 : 14
                             z: 20
                             visible: modal.stage === "play"
                                 && !modal.localPlayback
                                 && modal.engineError !== ""
                             width: engineErrorNote.implicitWidth + 24
                             height: engineErrorNote.implicitHeight + 14
-                            radius: 8
-                            color: Theme.surfaceRaised
-                            border.width: 1
-                            border.color: Theme.healthRed
+                            radius: height / 2
+                            color: "#f23a0d12"
 
                             Text {
                                 id: engineErrorNote
@@ -3630,7 +3754,7 @@ Popup {
                                         return "Playback stopped \u2014 " + modal.engineError
                                     return "Playback stopped \u2014 the disk is full"
                                 }
-                                color: Theme.ink
+                                color: Theme.onArtwork
                                 font.pixelSize: 11
                             }
                         }
@@ -3641,21 +3765,19 @@ Popup {
                         Rectangle {
                             anchors.top: parent.top
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.topMargin: 14
+                            anchors.topMargin: modal.chromeVisible ? 70 : 14
                             z: 20
                             visible: modal.ramFallback && modal.stage === "play"
                             width: fallbackNote.implicitWidth + 24
                             height: fallbackNote.implicitHeight + 14
-                            radius: 8
-                            color: Theme.surfaceRaised
-                            border.width: 1
-                            border.color: Theme.borderSubtle
+                            radius: height / 2
+                            color: Theme.playerPanel
 
                             Text {
                                 id: fallbackNote
                                 anchors.centerIn: parent
                                 text: "Low disk space \u2014 streaming from RAM this time"
-                                color: Theme.ink
+                                color: Theme.onArtwork
                                 font.pixelSize: 11
                             }
                         }
@@ -3767,7 +3889,7 @@ Popup {
                             // Drop below the fullscreen top bar while it is
                             // up, so hover-to-show never paints the HUD on top
                             // of the title.
-                            property real topGap: (modal.fullscreen && topBar.visible) ? 74 : 20
+                            property real topGap: topBar.visible ? 74 : 20
                             Behavior on topGap {
                                 NumberAnimation {
                                     duration: Theme.animationsEnabled ? 200 : 0
@@ -3780,10 +3902,8 @@ Popup {
                                 anchors.top: parent.top
                                 anchors.leftMargin: 20
                                 anchors.topMargin: timecodeOverlay.topGap
-                                radius: 8
-                                color: Qt.rgba(0.07, 0.07, 0.11, 0.72)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                radius: height / 2
+                                color: "#99000000"
                                 implicitWidth: elapsedTotalText.implicitWidth + 24
                                 implicitHeight: 34
 
@@ -3794,7 +3914,7 @@ Popup {
                                     // of MpvObject, so the binding updates
                                     // automatically as they tick.
                                     text: modal.timecodeText()
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 12
                                     font.family: "monospace"
                                     font.bold: true
@@ -3808,10 +3928,8 @@ Popup {
                                 anchors.top: parent.top
                                 anchors.rightMargin: 20
                                 anchors.topMargin: timecodeOverlay.topGap
-                                radius: 8
-                                color: Qt.rgba(0.07, 0.07, 0.11, 0.72)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                radius: height / 2
+                                color: "#99000000"
                                 implicitWidth: currentTimeText.implicitWidth + 24
                                 implicitHeight: 34
 
@@ -3843,18 +3961,31 @@ Popup {
                             }
                         }
 
-                        GlassPanel {
+                        Item {
                             id: topBar
                             anchors.top: parent.top
                             anchors.left: parent.left
                             anchors.right: parent.right
-                            anchors.margins: 14
-                            height: 48
+                            anchors.margins: 10
+                            height: 50
                             z: 10
                             visible: opacity > 0.0
-                            opacity: (modal.stage === "play" && modal.chromeVisible && modal.fullscreen) ? 1.0 : 0.0
+                            opacity: (modal.stage === "play" && modal.chromeVisible) ? 1.0 : 0.0
 
                             Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                            // Darkest at the top edge, clear further down.
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: -10
+                                anchors.bottomMargin: -60
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#e6000000" }
+                                    GradientStop { position: 0.3; color: "#b3000000" }
+                                    GradientStop { position: 0.6; color: "#66000000" }
+                                    GradientStop { position: 1.0; color: "transparent" }
+                                }
+                            }
 
                             // The bar owns the pointer: clicks and the wheel
                             // must not fall through to the video's
@@ -3871,56 +4002,58 @@ Popup {
 
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 16
-                                anchors.rightMargin: 16
-                                spacing: 12
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 8
+                                spacing: 8
 
-                                Text {
-                                    text: "Episode " + modal.episodeNumber + " \u2014 " + modal.releaseTitle
-                                    color: Theme.ink
-                                    font.pixelSize: 13
-                                    font.bold: true
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
+                                TopButton {
+                                    label: "\u2190"
+                                    onClicked: modal.episodeLoading
+                                        ? modal.leaveLoading() : modal.backToReleases()
                                 }
 
-                                // Fullscreen mirror of the footer's
-                                // "Browse files" button. The whole footer is
-                                // hidden in fullscreen, so this is the only
-                                // way to reach the file drawer while playing.
-                                Rectangle {
-                                    visible: modal.files.length > 1
-                                    Layout.alignment: Qt.AlignVCenter
-                                    implicitWidth: topBrowseRow.implicitWidth + 22
-                                    implicitHeight: 28
-                                    radius: 8
-                                    color: topBrowseMouse.containsMouse ? Theme.accentHover : Theme.accent
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modal.animeTitle || modal.releaseTitle
+                                        color: Theme.onArtwork
+                                        font.pixelSize: 13
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modal.topSubtitle()
+                                        color: Theme.onArtworkMuted
+                                        font.pixelSize: 11
+                                        elide: Text.ElideRight
+                                    }
+                                }
 
-                                    Row {
-                                        id: topBrowseRow
-                                        anchors.centerIn: parent
-                                        spacing: 6
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: "Browse files (" + modal.files.length + ")"
-                                            color: "white"
-                                            font.pixelSize: 11
-                                            font.bold: true
-                                        }
-                                    }
-                                    MouseArea {
-                                        id: topBrowseMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: modal.filesDrawerOpen = true
-                                    }
+                                TopButton {
+                                    label: modal.streamPillText()
+                                    dot: modal.streamPillColor()
+                                    showDot: !modal.localPlayback
+                                    onClicked: modal.infoOpen = !modal.infoOpen
+                                }
+                                TopButton {
+                                    label: modal.episodeNumber > 0
+                                        ? "Episodes" : "Files (" + modal.files.length + ")"
+                                    visible: modal.episodeNumber > 0 || modal.files.length > 1
+                                    onClicked: modal.toggleDrawer()
+                                }
+                                TopButton {
+                                    label: "\u2715"
+                                    onClicked: modal.close()
                                 }
                             }
                         }
 
                         PlayerControls {
                             id: bottomControls
+                            flat: true
                             anchors.bottom: parent.bottom
                             anchors.left: parent.left
                             anchors.right: parent.right
@@ -3979,12 +4112,13 @@ Popup {
                             onCancelRequested: modal.cancelNextEpisodePrompt()
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: infoCard
                             visible: modal.infoOpen
                             anchors.top: parent.top
                             anchors.right: parent.right
                             anchors.margins: 14
+                            anchors.topMargin: 70
                             z: 15
                             radius: 8
                             width: 300
@@ -4058,17 +4192,17 @@ Popup {
                             }
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: resumePrompt
                             visible: modal.resumePromptOpen && modal.pendingResume !== null
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.top: parent.top
-                            anchors.topMargin: 24
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: bottomControls.height + 22
                             z: 25
-                            radius: 8
-                            implicitWidth: resumeRow.implicitWidth + 32
-                            implicitHeight: 56
-                            strong: true
+                            radius: height / 2
+                            color: Theme.playerPanel
+                            implicitWidth: resumeRow.implicitWidth + 36
+                            implicitHeight: 52
 
                             RowLayout {
                                 id: resumeRow
@@ -4079,14 +4213,14 @@ Popup {
                                     text: "Continue from "
                                         + modal.fmtTime(modal.pendingResume ? modal.pendingResume.positionSeconds : 0)
                                         + "?"
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 12
                                     font.bold: true
                                 }
 
                                 Rectangle {
                                     height: 30
-                                    radius: 6
+                                    radius: height / 2
                                     color: contMouse.containsMouse ? Theme.accentHover : Theme.accent
                                     implicitWidth: contLabel.implicitWidth + 20
                                     Text {
@@ -4112,16 +4246,14 @@ Popup {
 
                                 Rectangle {
                                     height: 30
-                                    radius: 6
-                                    color: startMouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle
-                                    border.width: 1
-                                    border.color: Theme.glassBorder
+                                    radius: height / 2
+                                    color: startMouse.containsMouse ? Theme.playerHover : Theme.playerFill
                                     implicitWidth: startLabel.implicitWidth + 20
                                     Text {
                                         id: startLabel
                                         anchors.centerIn: parent
                                         text: "Dismiss"
-                                        color: Theme.ink
+                                        color: Theme.onArtwork
                                         font.pixelSize: 11
                                         font.bold: true
                                     }
@@ -4139,16 +4271,17 @@ Popup {
                             }
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: skipOverlay
                             anchors.bottom: parent.bottom
                             anchors.right: parent.right
-                            anchors.bottomMargin: 104
+                            anchors.bottomMargin: bottomControls.height + 24
                             anchors.rightMargin: 24
                             z: 12
-                            radius: 8
-                            implicitWidth: skipOverlayRow.implicitWidth + 24
-                            implicitHeight: 38
+                            radius: height / 2
+                            color: skipMouse.containsMouse ? "#f22a2a30" : Theme.playerPanel
+                            implicitWidth: skipOverlayRow.implicitWidth + 32
+                            implicitHeight: 40
                             
                             readonly property real pos: playerLoader.item ? (playerLoader.item.position || 0) : 0
                             readonly property real dur: playerLoader.item ? (playerLoader.item.duration || 0) : 0
@@ -4187,7 +4320,7 @@ Popup {
 
                                 Text {
                                     text: skipOverlay.isEdTime ? "SKIP ENDING [S]" : "SKIP OPENING [S]"
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 11
                                     font.bold: true
                                     font.letterSpacing: 0.8
@@ -4195,7 +4328,9 @@ Popup {
                             }
 
                             MouseArea {
+                                id: skipMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: modal.doSkipSection()
                             }
@@ -4206,11 +4341,9 @@ Popup {
                             anchors.centerIn: parent
                             z: 20
                             height: 64
-                            radius: 10
+                            radius: height / 2
                             implicitWidth: Math.max(64, osdRow.implicitWidth + 32)
-                            color: Qt.rgba(0.07, 0.07, 0.11, 0.82)
-                            border.width: 1.5
-                            border.color: Theme.accent
+                            color: "#b3000000"
                             opacity: 0.0
                             scale: 0.85
                             visible: opacity > 0.0
@@ -4240,7 +4373,7 @@ Popup {
                                 Text {
                                     visible: osdToast.labelText.length > 0
                                     text: osdToast.labelText
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 13
                                     font.bold: true
                                 }
@@ -4395,14 +4528,17 @@ Popup {
                         spacing: 6
                         model: modal.visibleFiles()
 
-                        delegate: GlassPanel {
+                        delegate: Rectangle {
                             required property var modelData
                             required property int index
                             readonly property bool chosen: modelData.idx === modal.chosenIdx
 
                             width: ListView.view.width
                             height: 44
-                            interactive: true
+                            radius: 8
+                            color: chosen ? Theme.playerSelected
+                                : (pickHover.hovered ? Theme.glassFillHover : Theme.glassFillSubtle)
+                            HoverHandler { id: pickHover }
 
                             MouseArea {
                                 anchors.fill: parent
@@ -4602,7 +4738,7 @@ Popup {
                                 model: modal.visibleFiles()
                                 ScrollBar.vertical: ScrollBar {}
 
-                                delegate: GlassPanel {
+                                delegate: Rectangle {
                                     required property var modelData
                                     readonly property bool chosen: modelData.idx === modal.chosenIdx
 
@@ -4683,8 +4819,8 @@ Popup {
             // --- Window Footer -----------------------------------
             Item {
                 Layout.fillWidth: true
-                Layout.preferredHeight: modal.fullscreen ? 0 : 48
-                visible: !modal.fullscreen
+                Layout.preferredHeight: visible ? 48 : 0
+                visible: !modal.fullscreen && modal.stage !== "play"
 
                 Rectangle {
                     anchors.left: parent.left
@@ -4795,7 +4931,9 @@ Popup {
             open: modal.settingsOpen
             visible: modal.settingsOpen && modal.stage === "play"
             z: 100
-            anchors.centerIn: parent
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
             onCloseRequested: modal.settingsOpen = false
             onShortcutChanged: (action, sequence) => modal.setShortcut(action, sequence)
             onResumeChanged: (behavior, rewind) => modal.setResume(behavior, rewind)
