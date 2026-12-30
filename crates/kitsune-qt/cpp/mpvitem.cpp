@@ -435,65 +435,6 @@ MpvObject::pollState()
     changed = true;
   }
 
-  // `paused-for-cache` is the ONLY reliable "waiting for data" signal.
-  //
-  // `core-idle` is NOT a buffering signal, despite reading like one. mpv sets
-  // it whenever the core is not actively rendering -- including "nothing is
-  // playing yet" AND while a frame is on screen and the core is merely waiting
-  // for the next vsync. Measured: `idle=1` in the sampler while `pos` advanced
-  // from 25.27s to 30.28s, i.e. the video was playing normally. Combining it
-  // into `buffering` therefore pinned the overlay over healthy playback, which
-  // is the "it says buffering although there is enough to play" report.
-  //
-  // It IS still needed for the one case it legitimately covers: the window
-  // between `loadfile` and the file being opened, when there is no duration yet
-  // and no cache to report. `duration_ <= 0` distinguishes that from normal
-  // playback, because the demuxer fills the duration as soon as it has the
-  // header.
-  const bool cache_wait = mpv_flag(mpv, "paused-for-cache", false);
-  const bool idle = mpv_flag(mpv, "core-idle", false);
-  const bool still_opening = idle && duration_ <= 0.0;
-  // A user pause is never buffering, even while the cache is empty.
-  const bool buffering = !paused_ && (cache_wait || still_opening);
-  if (buffering != buffering_) {
-    // The overlay's on/off is logged because it is the thing the reader
-    // actually complains about: "it says buffering although it is playing".
-    // A transition here that does not line up with `pos` moving is the bug.
-    if (verbose_) {
-      qDebug("[mpv] buffering=%d (cache-wait=%d idle=%d dur=%.2fs pos=%.2fs)",
-             buffering ? 1 : 0,
-             cache_wait ? 1 : 0,
-             idle ? 1 : 0,
-             duration_,
-             position_);
-    }
-    buffering_ = buffering;
-    buffering_since_ =
-      buffering ? std::chrono::steady_clock::now()
-                : std::chrono::steady_clock::time_point{};
-    if (!buffering && buffering_delayed_) {
-      buffering_delayed_ = false;
-    }
-    changed = true;
-  }
-
-  // Hold the overlay until the stall proves it is real. A sub-grace pause is
-  // a demuxer hiccup, not something to tell the reader about; showing it makes
-  // the panel flash over healthy video.
-  if (buffering_ && !buffering_delayed_) {
-    const auto held = std::chrono::steady_clock::now() - buffering_since_;
-    if (held >= std::chrono::milliseconds(kBufferingGraceMs)) {
-      buffering_delayed_ = true;
-      changed = true;
-      if (verbose_) {
-        qDebug("[mpv] buffering overlay shown after %lldms of stall",
-               static_cast<long long>(
-                 std::chrono::duration_cast<std::chrono::milliseconds>(held)
-                   .count()));
-      }
-    }
-  }
-
   // --- streaming diagnostics ---------------------------------------------
   //
   // `demuxer-cache-state` is a node map. It is only present while a file is
@@ -575,16 +516,20 @@ MpvObject::pollState()
   // -> 0. Quantised to 50ms so the property does not churn on every poll tick
   // for sub-perceptual drift.
   double ahead = 0.0;
+  bool ahead_known = false;
   if (cache_duration >= 0.0) {
     ahead = cache_duration;
+    ahead_known = true;
   } else {
     double prop = 0.0;
     if (mpv_get_property(mpv, "demuxer-cache-duration", MPV_FORMAT_DOUBLE, &prop) >= 0) {
       ahead = prop;
+      ahead_known = true;
     } else {
       double cache_end = 0.0;
       if (mpv_get_property(mpv, "demuxer-cache-time", MPV_FORMAT_DOUBLE, &cache_end) >= 0) {
         ahead = cache_end - position_;
+        ahead_known = true;
       }
     }
   }
@@ -592,6 +537,81 @@ MpvObject::pollState()
   if (std::abs(ahead - cache_ahead_seconds_) > 0.05) {
     cache_ahead_seconds_ = ahead;
     changed = true;
+  }
+
+  // `paused-for-cache` is the main "waiting for data" signal, but it is NOT
+  // enough on its own: seeking forward into an uncached range can leave the
+  // video frozen with `paused-for-cache` false while mpv is still seeking or
+  // the demuxer cache is empty. Fold in both `seeking` and a genuinely empty
+  // read-ahead cache so the loading logo overlay still appears on seek stalls.
+  //
+  // `core-idle` is NOT a buffering signal, despite reading like one. mpv sets
+  // it whenever the core is not actively rendering -- including "nothing is
+  // playing yet" AND while a frame is on screen and the core is merely waiting
+  // for the next vsync. Measured: `idle=1` in the sampler while `pos` advanced
+  // from 25.27s to 30.28s, i.e. the video was playing normally. Combining it
+  // into `buffering` therefore pinned the overlay over healthy playback, which
+  // is the "it says buffering although there is enough to play" report.
+  //
+  // It IS still needed for the one case it legitimately covers: the window
+  // between `loadfile` and the file being opened, when there is no duration yet
+  // and no cache to report. `duration_ <= 0` distinguishes that from normal
+  // playback, because the demuxer fills the duration as soon as it has the
+  // header.
+  const bool cache_wait = mpv_flag(mpv, "paused-for-cache", false);
+  const bool seeking = mpv_flag(mpv, "seeking", false);
+  const bool idle = mpv_flag(mpv, "core-idle", false);
+  const bool still_opening = idle && duration_ <= 0.0;
+  // Empty read-ahead cache during playback: this is the "Cache 0s" state,
+  // including a forward seek past the buffered range. Ignore pauses, EOF, and
+  // the last half-second of the file so a normal ending does not flash the
+  // overlay.
+  const bool near_end = duration_ > 0.0 && position_ >= duration_ - 0.5;
+  const bool cache_starved = !paused_ && !eof && !near_end &&
+    duration_ > 0.0 && ahead_known && ahead <= 0.0;
+  // A user pause is never buffering, even while the cache is empty.
+  const bool buffering = !paused_ &&
+    (cache_wait || still_opening || seeking || cache_starved);
+  if (buffering != buffering_) {
+    // The overlay's on/off is logged because it is the thing the reader
+    // actually complains about: "it says buffering although it is playing".
+    // A transition here that does not line up with `pos` moving is the bug.
+    if (verbose_) {
+      qDebug("[mpv] buffering=%d (cache-wait=%d seeking=%d idle=%d "
+             "cache-ahead=%.2fs dur=%.2fs pos=%.2fs)",
+             buffering ? 1 : 0,
+             cache_wait ? 1 : 0,
+             seeking ? 1 : 0,
+             idle ? 1 : 0,
+             ahead,
+             duration_,
+             position_);
+    }
+    buffering_ = buffering;
+    buffering_since_ =
+      buffering ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+    if (!buffering && buffering_delayed_) {
+      buffering_delayed_ = false;
+    }
+    changed = true;
+  }
+
+  // Hold the overlay until the stall proves it is real. A sub-grace pause is
+  // a demuxer hiccup, not something to tell the reader about; showing it makes
+  // the panel flash over healthy video.
+  if (buffering_ && !buffering_delayed_) {
+    const auto held = std::chrono::steady_clock::now() - buffering_since_;
+    if (held >= std::chrono::milliseconds(kBufferingGraceMs)) {
+      buffering_delayed_ = true;
+      changed = true;
+      if (verbose_) {
+        qDebug("[mpv] buffering overlay shown after %lldms of stall",
+               static_cast<long long>(
+                 std::chrono::duration_cast<std::chrono::milliseconds>(held)
+                   .count()));
+      }
+    }
   }
 
   // Time to first frame: a positive `time-pos` plus a configured video output
