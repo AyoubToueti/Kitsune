@@ -17,6 +17,9 @@ Item {
     /// issued this one -- a Kitsu id sent to AniList fetches a different work.
     property string animeProvider: "anilist"
     property var anime: null
+    // Seeded by Continue Watching so the same episode is visible while the
+    // detail page's local-list read is in flight.
+    property int initialProgress: 0
 
     // The work itself failed to load: the skeleton gives way to an error block
     // with a retry, rather than pulsing forever.
@@ -86,7 +89,7 @@ Item {
     // --- Watch progress ---------------------------------------------------
     property int aniProgress: 0
     property int localEpisode: 0
-    readonly property int watchedThrough: Math.max(aniProgress, localEpisode)
+    readonly property int watchedThrough: Math.max(aniProgress, localEpisode, initialProgress)
 
     // --- List status ------------------------------------------------------
     property bool signedIn: false

@@ -12,10 +12,9 @@ Item {
     property var position: null
 
     // `provider` is the id's namespace, forwarded from the entry's own `Anime`.
-    signal openAnime(int id, string provider)
-    // The namespace travels WITH the id: the card only has `anime.provider`,
-    // and without it a resume of a Kitsu work would open whatever AniList work
-    // owns that number.
+    // Both actions carry the visible episode count; only Resume also starts
+    // playback.
+    signal openDetails(int animeId, int episode, string provider)
     signal openWatch(int animeId, int episode, string provider)
 
     readonly property var anime: entry ? entry.anime : null
@@ -147,8 +146,9 @@ Item {
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton
                 cursorShape: Qt.PointingHandCursor
-                onClicked: card.openAnime(
+                onClicked: card.openDetails(
                     card.anime ? card.anime.id : 0,
+                    card.episode,
                     (card.anime && card.anime.provider) ? card.anime.provider : "anilist")
             }
 
