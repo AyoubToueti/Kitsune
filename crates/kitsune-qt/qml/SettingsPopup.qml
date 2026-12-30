@@ -126,6 +126,7 @@ Popup {
             popup.autoPickSimilarNextValue = s.autoPickSimilarNextRelease !== false
             popup.binaryUnitsValue = s.useBinaryUnits === true
             popup.titleLanguageValue = s.titleLanguage || "english"
+            popup.clearLogosValue = s.enableClearLogos !== false
             popup.autoCheckUpdatesValue = s.autoCheckUpdates !== false
             // Absent means "the default", which is RAM: an existing reader
             // must keep the behaviour they already have.
@@ -180,6 +181,9 @@ Popup {
 
     // Which title form the UI shows: "english" or "romaji".
     property string titleLanguageValue: "english"
+
+    // Whether the episode loading screen may show transparent anime title logos.
+    property bool clearLogosValue: true
 
     // Resume behaviour: "ask" | "seek" | "fresh".
     property string resumeValue: "ask"
@@ -300,6 +304,7 @@ Popup {
         s.resumeBehavior = popup.resumeValue
         s.useBinaryUnits = popup.binaryUnitsValue
         s.titleLanguage = popup.titleLanguageValue
+        s.enableClearLogos = popup.clearLogosValue
         s.autoCheckUpdates = popup.autoCheckUpdatesValue
         s.ramStreaming = popup.ramStreamingValue
         s.ramBufferMib = Math.round(ramBufferBox.value)
@@ -968,6 +973,40 @@ Popup {
                         Text {
                             Layout.fillWidth: true
                             text: "Falls back to the other form when a work has no title in the chosen language."
+                            color: Theme.inkFaint
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: Theme.borderSubtle
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+                            Text {
+                                text: "Show anime title logos"
+                                color: Theme.ink
+                                font.pixelSize: 12
+                                Layout.fillWidth: true
+                            }
+                            ThemedSwitch {
+                                checked: popup.clearLogosValue
+                                onToggled: {
+                                    popup.clearLogosValue = checked
+                                    // Apply before the save round-trip so any
+                                    // open detail page updates immediately.
+                                    DisplayPreferences.clearLogos = checked
+                                    popup.save()
+                                }
+                            }
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: "Uses transparent title artwork while an episode loads, and falls back to the plain text title when not."
                             color: Theme.inkFaint
                             font.pixelSize: 10
                             wrapMode: Text.WordWrap

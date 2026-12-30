@@ -172,6 +172,12 @@ pub struct Settings {
     /// written once and survive restarts. Read through [`Settings::cast_port`],
     /// which clamps hand-edited values; 0 asks for an ephemeral port.
     pub cast_port: u16,
+    /// Whether the episode loading screen shows a work's transparent title
+    /// logo instead of the plain text title, when one can be loaded.
+    ///
+    /// Defaults to `true`. A missing logo, a failed image load, or turning
+    /// this off all fall back to the plain text title.
+    pub enable_clear_logos: bool,
     /// Whether Kitsune quietly asks GitHub for a newer release at startup.
     ///
     /// The check is throttled to once every 24 hours by
@@ -237,6 +243,9 @@ impl Default for Settings {
             // volume and break everything else on it.
             disk_reserve_mib: 2048,
             cast_port: crate::torrent::DEFAULT_CAST_PORT,
+            // On by default: artwork makes the detail hero more recognisable,
+            // and everything falls back to the text title when unavailable.
+            enable_clear_logos: true,
             // On by default: a silent, throttled check is how the reader
             // learns about security fixes without watching the Releases page.
             auto_check_updates: true,
@@ -470,6 +479,7 @@ mod tests {
             ram_buffer_mib: 128,
             disk_reserve_mib: 512,
             cast_port: 49300,
+            enable_clear_logos: false,
             auto_check_updates: false,
         };
 
@@ -707,6 +717,32 @@ mod tests {
 
         store.write(&settings).expect("write");
         assert!(!store.read().auto_pick_similar_next_release);
+    }
+
+    #[test]
+    fn clear_logos_default_to_on() {
+        assert!(Settings::default().enable_clear_logos);
+    }
+
+    #[test]
+    fn a_legacy_file_without_clear_logo_setting_keeps_them_on() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        assert!(store.read().enable_clear_logos);
+    }
+
+    #[test]
+    fn clear_logo_preference_round_trips() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            enable_clear_logos: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().enable_clear_logos);
     }
 
     #[test]

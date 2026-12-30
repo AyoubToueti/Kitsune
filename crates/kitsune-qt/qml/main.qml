@@ -495,6 +495,7 @@ Window {
             if (s === null) return
             TitlePreference.language = s.titleLanguage || "english"
             Theme.choice = s.theme || "system"
+            DisplayPreferences.clearLogos = s.enableClearLogos !== false
         }
     }
 

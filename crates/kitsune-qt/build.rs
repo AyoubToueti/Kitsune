@@ -78,6 +78,7 @@ fn main() {
             .qml_file(QmlFile::from("qml/RetryState.qml").singleton(true))
             .qml_file(QmlFile::from("qml/DragState.qml").singleton(true))
             .qml_file(QmlFile::from("qml/TitlePreference.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/DisplayPreferences.qml").singleton(true))
             .qml_file(QmlFile::from("qml/SpeedTestStore.qml").singleton(true))
             .qml_file(QmlFile::from("qml/UpdateStore.qml").singleton(true))
             .qml_file(QmlFile::from("qml/DetailCache.qml").singleton(true)),

@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import QtQuick.Effects
 import QtQuick.Window
 import com.kitsune.app
 
@@ -22,6 +23,22 @@ Popup {
     property string animeBanner: ""
     property string animeTitle: ""
     property bool autoPlay: false
+
+    // ClearLogo shown by the episode loading screen (Stremio-style splash).
+    // Resolved separately from playback so a slow or missing logo never delays
+    // an episode; the plain title is the fallback.
+    property int animeAnilistId: 0
+    property string clearLogoUrl: ""
+    property bool clearLogoReady: false
+    property bool clearLogoFailed: false
+    property bool clearLogoPending: false
+    property int clearLogoRequestedFor: 0
+    readonly property bool clearLogoVisible: DisplayPreferences.clearLogos
+        && modal.clearLogoUrl !== "" && modal.clearLogoReady
+    readonly property bool clearLogoWaiting: DisplayPreferences.clearLogos
+        && modal.animeAnilistId > 0 && !modal.clearLogoVisible
+        && (modal.clearLogoPending
+            || (modal.clearLogoUrl !== "" && !modal.clearLogoFailed))
 
     property string stage: "releases"
     property var releases: []
@@ -81,6 +98,108 @@ Popup {
     // recording timer is paused, so the previous episode's position can never
     // leak into the new episode's display or saved progress.
     property bool episodeLoading: false
+    // True for the short moment between mpv reporting the file loaded and the
+    // loading splash handing over to the video: the logo comes up to full
+    // colour during it, like Stremio's connection confirmation.
+    property bool episodeLoadReady: false
+    // How much of the splash ClearLogo is filled in (left to right) as the
+    // episode's loading stages complete: dark at 0, fully lit and glowing at 1.
+    property real episodeLoadFill: 0
+
+    // True once this episode's stream URL (or local path) is known.
+    property bool streamResolved: false
+    // Seconds in a row with nothing useful arriving. Time spent loading does
+    // not count on its own: a big episode on a healthy swarm is not a problem.
+    property int stalledSeconds: 0
+    // MiB/s. Below this the release is unlikely to keep up with playback.
+    readonly property real stallSpeed: 0.2
+    // The file list of a magnet can be slow to arrive, so wait longer for it.
+    readonly property bool loadingSlow:
+        modal.stalledSeconds >= (modal.torrentId < 0 ? 30 : 20)
+    readonly property string slowHint: {
+        if (modal.torrentId < 0) return "This release is not responding."
+        const p = modal.progress
+        if (!p || !p.peersLive) return "No peers are sending this release."
+        return "This release is downloading very slowly."
+    }
+    onTorrentIdChanged: modal.stalledSeconds = 0
+
+    // True while waiting is expected, or the data is already coming in.
+    function loadingHealthy() {
+        if (modal.nextAdvancePending) return true   // still searching
+        if (modal.torrentId < 0) return false       // waiting for the release
+        const p = modal.progress
+        if (!p) return false
+        return p.state === "initializing" || p.finished
+            || modal.fileFraction() >= 1 || p.downloadMbps >= modal.stallSpeed
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: modal.stage === "play" && modal.episodeLoading
+            && !modal.episodeLoadReady && !modal.localPlayback
+        onTriggered: modal.stalledSeconds =
+            modal.loadingHealthy() ? 0 : modal.stalledSeconds + 1
+    }
+
+    // Keep the fill moving between milestones. It slows as it goes and never
+    // passes 92%; only `onFileLoaded` completes it.
+    Timer {
+        interval: 100
+        repeat: true
+        running: modal.stage === "play" && modal.episodeLoading
+            && !modal.episodeLoadReady && !episodeLoadFillAnim.running
+        onTriggered: modal.episodeLoadFill +=
+            Math.max(0, 0.92 - modal.episodeLoadFill) * 0.012
+    }
+
+    function loadingStageText() {
+        if (modal.episodeLoadReady) return "Ready"
+        if (modal.localPlayback) return "Opening file"
+        if (modal.nextAdvancePending) return "Finding the next episode"
+        const p = modal.progress
+        if (p && p.state === "initializing") return "Checking files"
+        if (modal.streamResolved)
+            return p && !p.finished && !p.peersLive ? "Finding peers" : "Buffering"
+        if (modal.torrentId >= 0 && modal.chosenIdx >= 0) return "Opening stream"
+        return "Opening release"
+    }
+
+    function loadingStatusText() {
+        const parts = [modal.loadingStageText()]
+        const p = modal.progress
+        if (!modal.localPlayback && modal.torrentId >= 0 && p) {
+            if (p.downloadMbps > 0) parts.push(p.downloadMbps.toFixed(1) + " MiB/s")
+            const peers = p.peersLive || 0
+            if (peers > 0) parts.push(peers + (peers === 1 ? " peer" : " peers"))
+        }
+        return parts.join(" \u00b7 ")
+    }
+
+    // The way out of the loading screen.
+    function leaveLoading() {
+        if (modal.localPlayback) {
+            modal.backToDownloads()
+            return
+        }
+        modal.resumeLast = false
+        modal.directResume = false
+        modal.cachedEpisodeOpen = false
+        modal.pendingCachedSource = null
+        modal.backToReleases()
+        if (modal.releases.length > 0) return
+        if (modal.titles.length > 0) modal.search()
+        else modal.searching = true   // `onAnimeReady` starts the search
+    }
+
+    onEpisodeLoadingChanged: {
+        stalledSeconds = 0
+        splashReadyTimer.stop()
+        splashGraceTimer.stop()
+        episodeLoadReady = false
+        if (modal.episodeLoading) modal.resetEpisodeLoadFill()
+    }
 
     // End-of-episode prompt/auto-next state.
     readonly property bool autoPlayNext: modal.appSettings.autoPlayNext !== false
@@ -124,6 +243,65 @@ Popup {
     // Detail page uses. 0 means the metadata is unknown, so Next stays
     // available rather than guessing the work has ended.
     property int lastAvailableEpisode: 0
+
+    function resetClearLogo() {
+        modal.animeAnilistId = 0
+        modal.clearLogoUrl = ""
+        modal.clearLogoReady = false
+        modal.clearLogoFailed = false
+        modal.clearLogoPending = false
+        modal.clearLogoRequestedFor = 0
+    }
+
+    function loadClearLogo() {
+        if (!modal.backend || !DisplayPreferences.clearLogos) return
+        const id = modal.animeAnilistId
+        if (id <= 0) return
+        if (modal.clearLogoRequestedFor === id) return
+        modal.clearLogoRequestedFor = id
+        modal.clearLogoPending = true
+        modal.backend.getClearLogo(id)
+    }
+
+    function setAnimeAnilistId(id) {
+        const next = (typeof id === "number" && id > 0) ? id : 0
+        if (next === modal.animeAnilistId) return
+        modal.clearLogoReady = false
+        modal.clearLogoFailed = false
+        modal.clearLogoPending = false
+        modal.clearLogoUrl = ""
+        modal.animeAnilistId = next
+        modal.clearLogoRequestedFor = 0
+        modal.loadClearLogo()
+    }
+
+    // The stream has loaded; hand over to the video once the ClearLogo has
+    // settled (or its grace window runs out). Called both by the timer and by
+    // the logo resolver so a late-arriving logo is still shown.
+    function logoResolvedForSplash() {
+        if (modal.stage !== "play" || !modal.episodeLoadReady) return
+        if (modal.episodeLoading) {
+            splashReadyTimer.restart()
+            splashGraceTimer.restart()
+        }
+    }
+
+    function resetEpisodeLoadFill() {
+        episodeLoadFillAnim.stop()
+        modal.episodeLoadFill = 0
+    }
+
+    // Advance the splash fill to a loading milestone. Monotonic within one
+    // episode so a later step never makes the lit part shrink.
+    function advanceEpisodeLoadFill(target, duration) {
+        const next = Math.max(0, Math.min(1, target))
+        if (next <= modal.episodeLoadFill) return
+        episodeLoadFillAnim.stop()
+        episodeLoadFillAnim.from = modal.episodeLoadFill
+        episodeLoadFillAnim.to = next
+        episodeLoadFillAnim.duration = duration !== undefined ? duration : 360
+        episodeLoadFillAnim.start()
+    }
 
     function fmtTime(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -191,6 +369,37 @@ Popup {
             modal.resumeSeekTarget = modal.resumeTarget(pos)
         } else {
             modal.resumePromptOpen = true
+        }
+    }
+
+    // Smoothly sweeps the logo-fill boundary between loading milestones.
+    NumberAnimation {
+        id: episodeLoadFillAnim
+        target: modal
+        property: "episodeLoadFill"
+        duration: 360
+        easing.type: Easing.OutCubic
+    }
+
+    // Let the fully lit ClearLogo read for a beat before the video takes over.
+    // If the logo lookup is still in flight the grace timer caps how long the
+    // splash may hold the already-loaded video.
+    Timer {
+        id: splashReadyTimer
+        interval: 520
+        onTriggered: {
+            if (modal.stage !== "play" || !modal.episodeLoadReady) return
+            if (modal.clearLogoWaiting) return
+            modal.episodeLoading = false
+        }
+    }
+
+    Timer {
+        id: splashGraceTimer
+        interval: 1400
+        onTriggered: {
+            if (modal.stage === "play" && modal.episodeLoadReady)
+                modal.episodeLoading = false
         }
     }
 
@@ -442,6 +651,14 @@ Popup {
             const t = parsed.title || {}
             modal.animeTitle = t.userPreferred || t.english || t.romaji || ""
         }
+        if (modal.episodeThumbnail.length === 0)
+            modal.episodeThumbnail = parsed.coverImage || ""
+        if (modal.animeBanner.length === 0)
+            modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
+        const cachedAnilist = (typeof parsed.idAnilist === "number" && parsed.idAnilist > 0)
+            ? parsed.idAnilist
+            : ((parsed.provider || "anilist") === "anilist" ? parsed.id : 0)
+        if (cachedAnilist > 0) modal.setAnimeAnilistId(cachedAnilist)
         modal.applyAnimeFacts(parsed)
     }
 
@@ -776,6 +993,64 @@ Popup {
             hoverEnabled: true
             cursorShape: Qt.PointingHandCursor
             onClicked: topButton.clicked()
+        }
+    }
+
+    component BusyRing: Item {
+        id: busyRing
+        property bool spinning: false
+        width: 44
+        height: 44
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 22
+            color: "transparent"
+            border.width: 3
+            border.color: "#40ffffff"
+        }
+        // A dot travelling round the ring.
+        Item {
+            anchors.fill: parent
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: -2
+                width: 7
+                height: 7
+                radius: 4
+                color: Theme.accent
+            }
+            RotationAnimation on rotation {
+                from: 0
+                to: 360
+                duration: 900
+                loops: Animation.Infinite
+                running: busyRing.spinning
+            }
+        }
+    }
+
+    component SoftWipeMask: Item {
+        id: wipeMask
+        property real fill: 0
+        visible: false
+        layer.enabled: true
+
+        Rectangle {
+            id: wipe
+            readonly property real feather: wipeMask.width * 0.12
+            width: wipeMask.width + feather
+            height: wipeMask.height
+            x: (wipeMask.fill - 1) * width
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "white" }
+                GradientStop {
+                    position: 1 - wipe.feather / wipe.width
+                    color: "white"
+                }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
         }
     }
 
@@ -1322,6 +1597,7 @@ Popup {
         // Per-open search state. The generation bump orphans any reply still
         // in flight from the previous open.
         modal.searchGeneration += 1
+        modal.streamResolved = false
         modal.localPlayback = false
         modal.ramFallback = false
         modal.animeProvider = provider || "anilist"
@@ -1334,6 +1610,7 @@ Popup {
         modal.episodeThumbnail = ""
         modal.animeBanner = ""
         modal.animeTitle = ""
+        modal.resetClearLogo()
         modal.searching = true
         modal.searched = true
         modal.probing = false
@@ -1392,6 +1669,10 @@ Popup {
         modal.episodeNumber = episode
         modal.absoluteEpisode = absolute
         modal.releaseMode = mode
+        // An AniList page's id already IS the AniList id, so the loading splash
+        // can request the logo immediately instead of waiting for metadata.
+        // Kitsu waits for `animeReady` to carry the mapped id.
+        if (modal.animeProvider === "anilist") modal.setAnimeAnilistId(anime)
 
         modal.seedAnimeFacts()
         modal.ensureEpisodeCatalogue()
@@ -1435,6 +1716,7 @@ Popup {
         modal.loadedAnimeId = modal.animeId
         modal.loadedEpisode = modal.episodeNumber
         modal.backend.addTorrentFile(source.path)
+        modal.advanceEpisodeLoadFill(0.08, 180)
         return true
     }
 
@@ -1499,6 +1781,9 @@ Popup {
         modal.episodeThumbnail = data.coverImage || ""
         modal.animeBanner = data.bannerImage || data.coverImage || ""
         modal.animeTitle = data.title || "Downloads"
+        modal.resetClearLogo()
+        if (modal.animeProvider === "anilist") modal.setAnimeAnilistId(modal.animeId)
+        modal.seedAnimeFacts()
         modal.files = data.files
         modal.loadedAnimeId = 0
         modal.loadedEpisode = 0
@@ -1617,6 +1902,7 @@ Popup {
 
     // Per-episode state that must not carry from one file to the next.
     function resetEpisodeState() {
+        modal.streamResolved = false
         modal.lastPlayedRecorded = false
         modal.resumeHandled = false
         modal.resumePromptOpen = false
@@ -1797,6 +2083,7 @@ Popup {
         if (modal.nextReleaseState === "searching") {
             modal.nextAdvancePending = true
             modal.episodeLoading = true
+            modal.advanceEpisodeLoadFill(0.05, 160)
             return true
         }
         if (!modal.autoPickSimilarNextRelease
@@ -1809,6 +2096,7 @@ Popup {
         // Clicked before the 80% prefetch threshold: run the same search live.
         modal.nextAdvancePending = true
         modal.episodeLoading = true
+        modal.advanceEpisodeLoadFill(0.05, 160)
         modal.startNextReleaseSearch()
         return true
     }
@@ -1918,6 +2206,7 @@ Popup {
         modal.episodeNumber = nextEp
         modal.absoluteEpisode = nextAbs
         modal.resetEpisodeState()
+        modal.advanceEpisodeLoadFill(0.08, 180)
         modal.nextReleaseOpening = true
         modal.backend.addMagnet(modal.releaseMagnet)
     }
@@ -1960,6 +2249,7 @@ Popup {
         const p = playerLoader.item
         if (p === null || modal.playingUrl.length === 0) return
         modal.reloadAttempts = 0
+        if (modal.episodeLoading) modal.advanceEpisodeLoadFill(0.62, 320)
         p.command(["loadfile", modal.playingUrl, "replace"])
     }
 
@@ -2171,6 +2461,7 @@ Popup {
         chosenIdx = idx
         // ONE call: select the file, wait for the engine to accept it, warm
         // both ends, then resolve the URL. See Backend::prepareStream.
+        modal.advanceEpisodeLoadFill(0.22, 280)
         backend.prepareStream(torrentId, idx)
     }
 
@@ -2201,7 +2492,9 @@ Popup {
         modal.episodeNumber = file.episode || 0
         modal.absoluteEpisode = file.episode || 0
         modal.playingUrl = path
+        modal.streamResolved = true
         modal.stage = "play"
+        modal.advanceEpisodeLoadFill(0.35, 280)
         if (playerLoader.item) modal.loadStream()
         return true
     }
@@ -2427,6 +2720,10 @@ Popup {
             modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
             modal.animeTitle = t.userPreferred || t.english || t.romaji
                                || modal.downloadTitle()
+            const anilistId = (typeof parsed.idAnilist === "number" && parsed.idAnilist > 0)
+                ? parsed.idAnilist
+                : ((parsed.provider || "anilist") === "anilist" ? parsed.id : 0)
+            modal.setAnimeAnilistId(anilistId)
             modal.applyAnimeFacts(parsed)
             modal.ensureEpisodeCatalogue()
             // A resume that opened straight into the player has nothing to
@@ -2577,6 +2874,7 @@ Popup {
                 modal.directResume = false
                 modal.cachedEpisodeOpen = false
                 modal.stage = "play"
+                modal.advanceEpisodeLoadFill(0.16, 220)
                 const picked = modal.backend.pickFile(
                     JSON.stringify(modal.files), modal.episodeNumber, modal.offset())
                 if (picked >= 0
@@ -2617,6 +2915,7 @@ Popup {
             }
             modal.torrentId = handle.id
             modal.files = handle.files || []
+            if (modal.episodeLoading) modal.advanceEpisodeLoadFill(0.16, 220)
             // Consume the resume flag HERE, before any branch can return.
             //
             // It used to be cleared only on a successful match, so a resume
@@ -2705,6 +3004,7 @@ Popup {
                 modal.episodeLoading = true
                 modal.stage = "play"
                 modal.backend.addTorrentFile(source.path)
+                modal.advanceEpisodeLoadFill(0.10, 200)
                 return
             }
             if (source && source.kind === "magnet" && source.magnet) {
@@ -2719,6 +3019,7 @@ Popup {
                 modal.episodeLoading = true
                 modal.stage = "play"
                 modal.backend.addMagnet(source.magnet)
+                modal.advanceEpisodeLoadFill(0.10, 200)
                 return
             }
             // No exact record for this episode: a previously played pack for
@@ -2787,10 +3088,12 @@ Popup {
                 modal.torrentId = torrentId
             }
             modal.playingUrl = url
+            modal.streamResolved = true
             modal.stage = "play"
             modal.nextReleaseOpening = false
             modal.directResume = false
             modal.cachedEpisodeOpen = false
+            modal.advanceEpisodeLoadFill(0.62, 320)
             modal.backend.holdTorrent(torrentId)
             modal.loadStream()
             if (modal.backend && modal.animeId > 0) {
@@ -2867,6 +3170,17 @@ Popup {
             if (next === null) return
 
             modal.progress = next
+            if (modal.episodeLoading && !modal.episodeLoadReady) {
+                const frac = modal.fileFraction()
+                if (modal.playingUrl.length > 0) {
+                    // The stream URL is open and mpv is buffering its first
+                    // bytes: fill most of the way, then complete on fileLoaded.
+                    modal.advanceEpisodeLoadFill(0.66 + 0.26 * frac, 240)
+                } else if (modal.chosenIdx >= 0) {
+                    // Preparing/selecting the episode file: fill as pieces land.
+                    modal.advanceEpisodeLoadFill(0.24 + 0.34 * frac, 240)
+                }
+            }
         }
 
         function onDownloadDone() { modal.downloadStatus = "Saved." }
@@ -2900,6 +3214,45 @@ Popup {
 
         function onEpisodeDownloadFailed(id, message) {
             modal.downloadStatus = message
+        }
+
+        function onClearLogoReady(anilistId, url) {
+            // Broadcast to every page/modal; adopt only when the setting is on
+            // and this open still belongs to the requested AniList work.
+            if (!DisplayPreferences.clearLogos) return
+            if (anilistId <= 0 || anilistId !== modal.animeAnilistId) return
+            modal.clearLogoPending = false
+            const next = url || ""
+            if (modal.clearLogoUrl !== next) {
+                // Reset readiness BEFORE changing the URL. A cached image can
+                // become Ready synchronously on source assignment, and setting
+                // this afterwards would clobber that back to false.
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+                modal.clearLogoUrl = next
+            } else if (next === "") {
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+            }
+            modal.logoResolvedForSplash()
+        }
+    }
+
+    // Keep the loading splash in step when the setting is toggled while an
+    // episode is open, exactly like DetailPage does for the hero.
+    Connections {
+        target: DisplayPreferences
+        function onClearLogosChanged() {
+            if (!DisplayPreferences.clearLogos) {
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+                modal.clearLogoPending = false
+                modal.clearLogoUrl = ""
+                modal.clearLogoRequestedFor = 0
+            } else {
+                modal.clearLogoRequestedFor = 0
+                modal.loadClearLogo()
+            }
         }
     }
 
@@ -3697,7 +4050,13 @@ Popup {
                             }
                             function onFileLoaded() {
                                 modal.episodeEnded = false
-                                if (modal.episodeLoading) modal.episodeLoading = false
+                                if (modal.episodeLoading && !modal.episodeLoadReady) {
+                                    modal.episodeLoadReady = true
+                                    modal.advanceEpisodeLoadFill(1.0, 300)
+                                    splashGraceTimer.restart()
+                                    if (!modal.clearLogoWaiting)
+                                        splashReadyTimer.restart()
+                                }
                             }
                             function onEndFile(reason, error) {
                                 if (reason === "eof") {
@@ -4402,48 +4761,376 @@ Popup {
                             }
                         }
 
-                        // The same thinking fox as every other wait in the app.
-                        // It sits over the video, so it carries its own scrim
-                        // rather than a solid card.
-                        Item {
-                            anchors.centerIn: parent
-                            z: 15
-                            width: Math.min(340, parent.width - 64)
-                            height: bufferFox.implicitHeight + 24
+                        // Load the ClearLogo independently of the splash's
+                        // visibility. Tracking image readiness on this always
+                        // active item keeps the logo consistent across initial
+                        // loads and later rebuffers.
+                        Image {
+                            id: clearLogoLoader
+                            x: 0
+                            y: 0
+                            width: 1
+                            height: 1
+                            opacity: 0
+                            source: (DisplayPreferences.clearLogos
+                                && modal.clearLogoUrl !== "")
+                                ? modal.clearLogoUrl : ""
+                            asynchronous: true
+                            cache: true
+                            onStatusChanged: {
+                                if (status === Image.Ready) {
+                                    modal.clearLogoFailed = false
+                                    modal.clearLogoReady = true
+                                } else if (status === Image.Error) {
+                                    modal.clearLogoReady = false
+                                    modal.clearLogoFailed = true
+                                } else {
+                                    modal.clearLogoReady = false
+                                    if (status === Image.Null || status === Image.Loading)
+                                        modal.clearLogoFailed = false
+                                }
+                                modal.logoResolvedForSplash()
+                            }
+                        }
 
-                            visible: modal.stage === "play"
-                                && (modal.episodeLoading || modal.playerBuffering())
+                        // Stremio-style loading splash: the work's wide banner
+                        // as a plain darkened backdrop (no blur) with the
+                        // ClearLogo in the middle. The logo starts dark and a
+                        // glowing, true-colour copy sweeps left to right as each
+                        // loading stage succeeds, reaching full glow once mpv
+                        // reports the file ready. Sits below player chrome
+                        // (z 10) so fullscreen controls stay usable.
+                        Item {
+                            id: loadingSplash
+                            anchors.fill: parent
+                            z: 9
+                            visible: modal.stage === "play" && modal.episodeLoading
 
                             Rectangle {
                                 anchors.fill: parent
-                                radius: 8
-                                color: Qt.rgba(0, 0, 0, 0.55)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                color: "#050507"
                             }
 
-                            ErrorState {
-                                id: bufferFox
+                            Image {
+                                id: splashBackdrop
+                                anchors.fill: parent
+                                // The wide banner, falling back to the portrait
+                                // cover only when no banner was provided.
+                                source: modal.animeBanner || modal.episodeThumbnail
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                mipmap: true
+                                smooth: true
+                                visible: status === Image.Ready
+                            }
+
+                            // Darken the banner only; deliberately no blur.
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0.015, 0.015, 0.025, 0.58)
+                            }
+
+                            Column {
                                 anchors.centerIn: parent
-                                width: parent.width - 24
-                                compact: true
-                                kind: "loading"
-                                showActions: false
-                                title: modal.episodeLoading
-                                    ? "Loading episode\u2026" : "Buffering\u2026"
-                                message: modal.episodeLoading
-                                    ? ""
-                                    : (modal.localPlayback
-                                        ? ""
-                                        : (modal.percent(modal.fileFraction()) + "%"))
-                                artWidth: 88
+                                width: Math.min(parent.width - 96, 560)
+                                spacing: 14
+
+                                // Two copies of the ClearLogo: a dim base and a
+                                // true-colour, glowing copy revealed from the
+                                // left up to `episodeLoadFill`.
+                                Item {
+                                    id: splashLogoBox
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    readonly property real naturalW:
+                                        clearLogoLoader.implicitWidth > 0
+                                            ? clearLogoLoader.implicitWidth : 1
+                                    readonly property real naturalH:
+                                        clearLogoLoader.implicitHeight > 0
+                                            ? clearLogoLoader.implicitHeight : 1
+                                    readonly property real fitScale: Math.min(
+                                        Math.min(480, parent.width) / naturalW,
+                                        160 / naturalH)
+                                    readonly property string logoSource:
+                                        (DisplayPreferences.clearLogos
+                                            && modal.clearLogoUrl !== "")
+                                        ? modal.clearLogoUrl : ""
+                                    width: naturalW * fitScale
+                                    height: naturalH * fitScale
+                                    visible: modal.clearLogoVisible
+
+                                    Image {
+                                        id: logoBase
+                                        anchors.fill: parent
+                                        source: splashLogoBox.logoSource
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
+                                        opacity: 0.34
+                                    }
+
+                                    // Lit copy plus glow. Padded so the halo is
+                                    // not cut off, and masked for a soft edge.
+                                    Item {
+                                        id: logoFillLayer
+                                        readonly property real pad: 24
+                                        x: -pad
+                                        y: -pad
+                                        width: splashLogoBox.width + 2 * pad
+                                        height: splashLogoBox.height + 2 * pad
+                                        visible: modal.episodeLoadFill > 0.001
+                                        layer.enabled: true
+                                        layer.effect: MultiEffect {
+                                            autoPaddingEnabled: false
+                                            maskEnabled: true
+                                            maskSource: logoFillMask
+                                            maskThresholdMin: 0.5
+                                            maskSpreadAtMin: 1.0
+                                        }
+
+                                        Image {
+                                            id: logoLitSource
+                                            x: logoFillLayer.pad
+                                            y: logoFillLayer.pad
+                                            width: splashLogoBox.width
+                                            height: splashLogoBox.height
+                                            source: splashLogoBox.logoSource
+                                            fillMode: Image.PreserveAspectFit
+                                            asynchronous: true
+                                            cache: true
+                                            visible: false
+                                        }
+
+                                        MultiEffect {
+                                            anchors.fill: logoLitSource
+                                            source: logoLitSource
+                                            // Warm halo without recolouring the
+                                            // artwork itself.
+                                            shadowEnabled: true
+                                            shadowColor: "#fff3d4"
+                                            shadowBlur: 0.7
+                                            shadowOpacity: 0.75
+                                            shadowHorizontalOffset: 0
+                                            shadowVerticalOffset: 0
+                                        }
+                                    }
+
+                                    SoftWipeMask {
+                                        id: logoFillMask
+                                        width: logoFillLayer.width
+                                        height: logoFillLayer.height
+                                        fill: modal.episodeLoadFill
+                                    }
+                                }
+
+                                // Without a logo, the title fills the same way.
+                                Item {
+                                    id: splashTitleBox
+                                    width: parent.width
+                                    height: splashTitle.implicitHeight
+                                    visible: !modal.clearLogoVisible
+
+                                    Text {
+                                        id: splashTitle
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: modal.animeTitle || modal.playerHeading
+                                        color: Theme.onArtwork
+                                        font.pixelSize: 34
+                                        font.bold: true
+                                        wrapMode: Text.WordWrap
+                                        opacity: 0.34
+                                    }
+
+                                    // Sized to the painted text, so the sweep
+                                    // does not spend time on empty margins.
+                                    Item {
+                                        id: titleFillLayer
+                                        readonly property real pad: 24
+                                        x: (splashTitleBox.width - splashTitle.contentWidth) / 2 - pad
+                                        y: -pad
+                                        width: splashTitle.contentWidth + 2 * pad
+                                        height: splashTitleBox.height + 2 * pad
+                                        visible: modal.episodeLoadFill > 0.001
+                                        layer.enabled: true
+                                        layer.effect: MultiEffect {
+                                            autoPaddingEnabled: false
+                                            maskEnabled: true
+                                            maskSource: titleFillMask
+                                            maskThresholdMin: 0.5
+                                            maskSpreadAtMin: 1.0
+                                        }
+
+                                        Text {
+                                            id: splashTitleLit
+                                            x: -titleFillLayer.x
+                                            y: titleFillLayer.pad
+                                            width: splashTitle.width
+                                            horizontalAlignment: splashTitle.horizontalAlignment
+                                            text: splashTitle.text
+                                            color: splashTitle.color
+                                            font: splashTitle.font
+                                            wrapMode: splashTitle.wrapMode
+                                            visible: false
+                                        }
+
+                                        MultiEffect {
+                                            anchors.fill: splashTitleLit
+                                            source: splashTitleLit
+                                            shadowEnabled: true
+                                            shadowColor: "#fff3d4"
+                                            shadowBlur: 0.7
+                                            shadowOpacity: 0.75
+                                            shadowHorizontalOffset: 0
+                                            shadowVerticalOffset: 0
+                                        }
+                                    }
+
+                                    SoftWipeMask {
+                                        id: titleFillMask
+                                        width: titleFillLayer.width
+                                        height: titleFillLayer.height
+                                        fill: modal.episodeLoadFill
+                                    }
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: parent.width
+                                    horizontalAlignment: Text.AlignHCenter
+                                    visible: text.length > 0
+                                    text: {
+                                        const parts = []
+                                        if (modal.episodeNumber > 0)
+                                            parts.push("Episode " + modal.episodeNumber)
+                                        const title = modal.currentEpisodeTitle()
+                                        if (title.length > 0) parts.push(title)
+                                        return parts.join(" \u00b7 ")
+                                    }
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 15
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modal.loadingStatusText()
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 12
+
+                                    SequentialAnimation on opacity {
+                                        loops: Animation.Infinite
+                                        running: loadingSplash.visible && Theme.animationsEnabled
+                                        NumberAnimation { from: 1.0; to: 0.55; duration: 900 }
+                                        NumberAnimation { from: 0.55; to: 1.0; duration: 900 }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.leftMargin: 14
+                                anchors.topMargin: 14
+                                // The top bar has its own back button.
+                                visible: !modal.chromeVisible
+                                implicitWidth: splashBackText.implicitWidth + 24
+                                implicitHeight: 30
+                                radius: height / 2
+                                color: splashBackMouse.containsMouse
+                                    ? Theme.playerHover : Theme.playerFill
+                                Text {
+                                    id: splashBackText
+                                    anchors.centerIn: parent
+                                    text: modal.localPlayback
+                                        ? "\u2190 Downloads" : "\u2190 Releases"
+                                    color: Theme.onArtwork
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: splashBackMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.leaveLoading()
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: 20
+                                visible: modal.loadingSlow && !modal.localPlayback
+                                    && !modal.episodeLoadReady
+                                implicitWidth: slowText.implicitWidth + 28
+                                implicitHeight: 32
+                                radius: height / 2
+                                color: slowMouse.containsMouse
+                                    ? Theme.playerHover : Theme.playerFill
+                                Text {
+                                    id: slowText
+                                    anchors.centerIn: parent
+                                    text: modal.slowHint + " Pick another"
+                                    color: Theme.onArtwork
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: slowMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.leaveLoading()
+                                }
+                            }
+                        }
+
+                        // Rebuffer after playback has already started: only the
+                        // work logo pulses (scales up and down) over a lightly
+                        // dimmed video, with no cover splash or text.
+                        Item {
+                            id: bufferingOverlay
+                            anchors.fill: parent
+                            z: 9
+                            visible: modal.stage === "play"
+                                && !modal.episodeLoading && modal.playerBuffering()
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0, 0, 0, 0.3)
+                            }
+
+                            BusyRing {
+                                id: bufferingRing
+                                anchors.centerIn: parent
+                                spinning: bufferingOverlay.visible
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.top: bufferingRing.bottom
+                                anchors.topMargin: 14
+                                visible: !modal.localPlayback && modal.torrentId >= 0
+                                    && modal.progress !== null
+                                text: {
+                                    const p = modal.progress
+                                    if (!p) return ""
+                                    const peers = p.peersLive || 0
+                                    return "\u2193 " + (p.downloadMbps || 0).toFixed(1)
+                                        + " MiB/s \u00b7 " + peers
+                                        + (peers === 1 ? " peer" : " peers")
+                                }
+                                color: Theme.ink
+                                font.pixelSize: 13
+                                font.bold: true
                             }
                         }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        visible: !modal.fullscreen
+                        visible: !modal.fullscreen && modal.stage !== "play"
                         Layout.bottomMargin: 16
                         spacing: 16 
                         Text {
@@ -4457,8 +5144,8 @@ Popup {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: modal.localPlayback
-                                    ? modal.backToDownloads()
+                                onClicked: modal.episodeLoading
+                                    ? modal.leaveLoading()
                                     : modal.backToReleases()
                             }
                         }
