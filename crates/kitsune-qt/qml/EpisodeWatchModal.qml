@@ -177,6 +177,35 @@ Popup {
         return parts.join(" \u00b7 ")
     }
 
+    // --- Torrent add requests ----------------------------------------------
+    //
+    // Adds are async and can finish out of order. Each reply carries its
+    // source (magnet or path), so one the reader backed out of is dropped.
+    property string pendingAddSource: ""
+    property var abandonedAdds: []
+
+    function abandonAdd() {
+        if (modal.pendingAddSource === "") return
+        modal.abandonedAdds = modal.abandonedAdds.concat([modal.pendingAddSource])
+        modal.pendingAddSource = ""
+    }
+
+    function requestAdd(source, isFile) {
+        modal.abandonAdd()
+        modal.pendingAddSource = String(source)
+        if (isFile) modal.backend.addTorrentFile(source)
+        else modal.backend.addMagnet(source)
+    }
+
+    function forgetAbandonedAdd(source) {
+        const at = modal.abandonedAdds.indexOf(source)
+        if (at < 0) return false
+        const next = modal.abandonedAdds.slice()
+        next.splice(at, 1)
+        modal.abandonedAdds = next
+        return true
+    }
+
     // The way out of the loading screen.
     function leaveLoading() {
         if (modal.localPlayback) {
@@ -825,6 +854,11 @@ Popup {
         return modal.episodeThumbnail || modal.animeBanner || ""
     }
 
+    // Whole words only: a bare "ed" also matched "Opening Credits".
+    readonly property var openingChapterPattern: /\b(op\d*|opening)\b/i
+    readonly property var endingChapterPattern:
+        /\b(ed\d*|ending|outro)\b|\b(end|ending|closing) credits\b|^credits$/i
+
     // Start time of the chapter currently playing, when it is the ending/ED.
     function endingChapterStart(p) {
         if (!p) return -1
@@ -842,7 +876,7 @@ Popup {
             else break
         }
         if (!current || !current.title) return -1
-        if (!/ed|ending|outro/i.test(String(current.title))) return -1
+        if (!modal.endingChapterPattern.test(String(current.title))) return -1
         const start = Number(current.time)
         return isFinite(start) ? start : -1
     }
@@ -1261,7 +1295,7 @@ Popup {
         if (chapters && chapters.length !== undefined) {
             for (var i = 0; i < chapters.length; i++) {
                 const ch = chapters[i]
-                if (ch && ch.title && /op|opening/i.test(ch.title)) {
+                if (ch && ch.title && modal.openingChapterPattern.test(ch.title)) {
                     if (i + 1 < chapters.length) {
                         p.setProperty("chapter", i + 1)
                         osdToast.trigger("forward", "Skipped " + ch.title)
@@ -1286,7 +1320,7 @@ Popup {
         if (chapters && chapters.length !== undefined) {
             for (var i = 0; i < chapters.length; i++) {
                 const ch = chapters[i]
-                if (ch && ch.title && /ed|ending|outro/i.test(ch.title)) {
+                if (ch && ch.title && modal.endingChapterPattern.test(ch.title)) {
                     if (i + 1 < chapters.length) {
                         p.setProperty("chapter", i + 1)
                         osdToast.trigger("forward", "Skipped " + ch.title)
@@ -1319,7 +1353,7 @@ Popup {
     }
 
     function doSkipSection() {
-        if (/ed|ending|outro/i.test(modal.currentChapterTitle())) modal.doSkipEnding()
+        if (modal.endingChapterPattern.test(modal.currentChapterTitle())) modal.doSkipEnding()
         else modal.doSkipIntro()
     }
 
@@ -1597,6 +1631,7 @@ Popup {
         // Per-open search state. The generation bump orphans any reply still
         // in flight from the previous open.
         modal.searchGeneration += 1
+        modal.abandonAdd()
         modal.streamResolved = false
         modal.localPlayback = false
         modal.ramFallback = false
@@ -1715,8 +1750,8 @@ Popup {
         modal.stage = "play"
         modal.loadedAnimeId = modal.animeId
         modal.loadedEpisode = modal.episodeNumber
-        modal.backend.addTorrentFile(source.path)
         modal.advanceEpisodeLoadFill(0.08, 180)
+        modal.requestAdd(source.path, true)
         return true
     }
 
@@ -2117,6 +2152,7 @@ Popup {
     // Leave the player and run the normal episode search for the current
     // `episodeNumber` (already set to the next episode by the caller).
     function showNextEpisodeSearch() {
+        modal.abandonAdd()
         modal.resumeEligible = false
         modal.resumeLast = false
         modal.directResume = false
@@ -2208,7 +2244,7 @@ Popup {
         modal.resetEpisodeState()
         modal.advanceEpisodeLoadFill(0.08, 180)
         modal.nextReleaseOpening = true
-        modal.backend.addMagnet(modal.releaseMagnet)
+        modal.requestAdd(modal.releaseMagnet, false)
     }
 
     // The chosen next release failed to add or had no file for the next
@@ -2436,7 +2472,7 @@ Popup {
         releaseMagnet = release.magnetUri || ""
         error = ""
         searching = true
-        backend.addMagnet(release.magnetUri)
+        modal.requestAdd(release.magnetUri, false)
     }
 
     function play(idx) {
@@ -2549,6 +2585,7 @@ Popup {
             modal.backToDownloads()
             return
         }
+        modal.abandonAdd()
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
         nextReleaseOpening = false
@@ -2569,6 +2606,7 @@ Popup {
     }
 
     function teardown() {
+        modal.abandonAdd()
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
         stopPlayer()
@@ -2854,8 +2892,19 @@ Popup {
         }
 
         function onTorrentAdded(json) {
-            modal.searching = false
             const handle = JSON.parse(json)
+            if (handle !== null) {
+                if (handle.source !== modal.pendingAddSource) {
+                    // Ours but abandoned: drop the torrent. Anyone else's: leave it.
+                    if (modal.forgetAbandonedAdd(handle.source)
+                            && handle.id !== modal.torrentId
+                            && handle.source !== modal.pendingAddSource)
+                        modal.backend.removeTorrent(handle.id)
+                    return
+                }
+                modal.pendingAddSource = ""
+            }
+            modal.searching = false
             const direct = modal.directResume
             const openingNext = modal.nextReleaseOpening
 
@@ -3003,8 +3052,8 @@ Popup {
                 modal.directResume = true
                 modal.episodeLoading = true
                 modal.stage = "play"
-                modal.backend.addTorrentFile(source.path)
                 modal.advanceEpisodeLoadFill(0.10, 200)
+                modal.requestAdd(source.path, true)
                 return
             }
             if (source && source.kind === "magnet" && source.magnet) {
@@ -3018,8 +3067,8 @@ Popup {
                 modal.directResume = true
                 modal.episodeLoading = true
                 modal.stage = "play"
-                modal.backend.addMagnet(source.magnet)
                 modal.advanceEpisodeLoadFill(0.10, 200)
+                modal.requestAdd(source.magnet, false)
                 return
             }
             // No exact record for this episode: a previously played pack for
@@ -3051,7 +3100,12 @@ Popup {
                 modal.backend.getAnime(modal.animeId, modal.animeProvider)
             }
         }
-        function onTorrentAddFailed(message) {
+        function onTorrentAddFailed(message, source) {
+            if (source !== modal.pendingAddSource) {
+                modal.forgetAbandonedAdd(source)
+                return
+            }
+            modal.pendingAddSource = ""
             if (modal.nextReleaseOpening) {
                 modal.fallbackNextReleaseToSearch()
                 return
@@ -3148,6 +3202,7 @@ Popup {
         }
 
         function onStreamUrlFailed(message) {
+            if (modal.chosenIdx < 0) return   // the reader already backed out
             if (modal.nextReleaseOpening) {
                 modal.fallbackNextReleaseToSearch()
                 return
@@ -4659,8 +4714,8 @@ Popup {
                                 return ""
                             }
                             
-                            readonly property bool isOpTime: /op|opening/i.test(chap)
-                            readonly property bool isEdTime: /ed|ending|outro/i.test(chap)
+                            readonly property bool isOpTime: modal.openingChapterPattern.test(chap)
+                            readonly property bool isEdTime: modal.endingChapterPattern.test(chap)
                             
                             visible: modal.stage === "play" && !modal.episodeLoading
                                 && !modal.nextPromptActive()

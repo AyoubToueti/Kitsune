@@ -1104,7 +1104,7 @@ pub mod qobject {
         fn torrent_added(self: Pin<&mut Self>, json: QString);
         #[qsignal]
         #[cxx_name = "torrentAddFailed"]
-        fn torrent_add_failed(self: Pin<&mut Self>, message: QString);
+        fn torrent_add_failed(self: Pin<&mut Self>, message: QString, source: QString);
 
         #[qsignal]
         #[cxx_name = "streamUrlReady"]
@@ -3397,14 +3397,16 @@ impl qobject::Backend {
                             }
                         }
                     }
-                    let json = torrent_handle_json(&handle);
+                    let json = with_source(torrent_handle_json(&handle), &magnet_uri);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
                 Err(err) => {
                     let message = err.to_string();
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.torrent_add_failed(QString::from(&message)));
+                    let source = magnet_uri.clone();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.torrent_add_failed(QString::from(&message), QString::from(&source))
+                    });
                 }
             }
         });
@@ -7185,17 +7187,34 @@ impl qobject::Backend {
             // torrent came from.
             match player.add_torrent(&path).await {
                 Ok(handle) => {
-                    let json = torrent_handle_json(&handle);
+                    let json = with_source(
+                        torrent_handle_json(&handle),
+                        &(path.to_string_lossy().into_owned()),
+                    );
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
                 Err(err) => {
                     let message = err.to_string();
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.torrent_add_failed(QString::from(&message)));
+                    let source = path.to_string_lossy().into_owned();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.torrent_add_failed(QString::from(&message), QString::from(&source))
+                    });
                 }
             }
         });
+    }
+}
+
+/// Tag a `torrentAdded` payload with the magnet or path that was asked for, so
+/// the caller can tell which of several in-flight adds has answered.
+fn with_source(json: String, source: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(&json) {
+        Ok(mut value) if value.is_object() => {
+            value["source"] = source.into();
+            value.to_string()
+        }
+        _ => json,
     }
 }
 
