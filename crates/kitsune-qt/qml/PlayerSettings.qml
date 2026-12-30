@@ -355,6 +355,57 @@ Item {
         p.setProperty("gamma", "0")
     }
 
+    // Wheel scrolling with a rubber-band overscroll at the top/bottom. The
+    // wheel event is consumed so it cannot reach the player underneath.
+    function scrollWithOverscroll(view, wheel) {
+        const dy = wheel.pixelDelta.y !== 0
+            ? wheel.pixelDelta.y
+            : wheel.angleDelta.y * 0.5
+        if (dy === 0) {
+            wheel.accepted = true
+            return
+        }
+
+        const maxY = Math.max(0, view.contentHeight - view.height)
+        if (maxY <= 0) {
+            view.cancelFlick()
+            view.contentY = 0
+            wheel.accepted = true
+            return
+        }
+
+        const delta = -dy
+        const current = view.contentY
+        const limit = Math.min(72, Math.max(24, view.height * 0.16))
+        let next = current + delta
+
+        if (current < 0) {
+            if (delta > 0) next = Math.min(maxY, current + delta)
+            else next = Math.max(-limit, current + delta * 0.35)
+        } else if (current > maxY) {
+            if (delta < 0) next = Math.max(0, current + delta)
+            else next = Math.min(maxY + limit, current + delta * 0.35)
+        } else if (next < 0) {
+            next = Math.max(-limit, next * 0.5)
+        } else if (next > maxY) {
+            next = Math.min(maxY + limit, maxY + (next - maxY) * 0.5)
+        }
+
+        view.cancelFlick()
+        view.contentY = next
+        overscrollSettle.view = view
+        overscrollSettle.restart()
+        wheel.accepted = true
+    }
+
+    Timer {
+        id: overscrollSettle
+        interval: 120
+        repeat: false
+        property var view: null
+        onTriggered: if (view && view.returnToBounds) view.returnToBounds()
+    }
+
     Item {
         anchors.fill: parent
 
@@ -508,11 +559,22 @@ Item {
                     return 0
                 }
                 clip: true
-                boundsBehavior: Flickable.StopAtBounds
+                boundsBehavior: Flickable.DragAndOvershootBounds
+
+                WheelHandler {
+                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                    blocking: true
+                    onWheel: function (wheel) {
+                        card.scrollWithOverscroll(tabScroll, wheel)
+                    }
+                }
 
                 Connections {
                     target: card
-                    function onTabChanged() { tabScroll.contentY = 0 }
+                    function onTabChanged() {
+                        overscrollSettle.stop()
+                        tabScroll.contentY = 0
+                    }
                 }
 
                 ColumnLayout {

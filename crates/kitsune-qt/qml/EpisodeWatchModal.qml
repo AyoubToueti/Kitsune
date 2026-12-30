@@ -1272,6 +1272,50 @@ Popup {
         }
     }
 
+    // Wheel scrolling with a rubber-band overscroll at the top/bottom. The
+    // WheelHandler owns the event so Flickable's unaccepted at-bounds wheel
+    // events can never fall through to the video's volume handler.
+    function scrollWithOverscroll(view, wheel) {
+        const dy = wheel.pixelDelta.y !== 0
+            ? wheel.pixelDelta.y
+            : wheel.angleDelta.y * 0.5
+        if (dy === 0) {
+            wheel.accepted = true
+            return
+        }
+
+        const maxY = Math.max(0, view.contentHeight - view.height)
+        if (maxY <= 0) {
+            view.cancelFlick()
+            view.contentY = 0
+            wheel.accepted = true
+            return
+        }
+
+        const delta = -dy
+        const current = view.contentY
+        const limit = Math.min(72, Math.max(24, view.height * 0.16))
+        let next = current + delta
+
+        if (current < 0) {
+            if (delta > 0) next = Math.min(maxY, current + delta)
+            else next = Math.max(-limit, current + delta * 0.35)
+        } else if (current > maxY) {
+            if (delta < 0) next = Math.max(0, current + delta)
+            else next = Math.min(maxY + limit, current + delta * 0.35)
+        } else if (next < 0) {
+            next = Math.max(-limit, next * 0.5)
+        } else if (next > maxY) {
+            next = Math.min(maxY + limit, maxY + (next - maxY) * 0.5)
+        }
+
+        view.cancelFlick()
+        view.contentY = next
+        overscrollSettle.view = view
+        overscrollSettle.restart()
+        wheel.accepted = true
+    }
+
     function frameStep(command) {
         if (bottomControls.castViewActive || !playerLoader.item) return
         playerLoader.item.command([command])
@@ -1774,6 +1818,15 @@ Popup {
         }
     }
 
+    // After a wheel overscroll ends, spring the view back into bounds using
+    // Flickable's built-in rebound animation.
+    Timer {
+        id: overscrollSettle
+        interval: 120
+        repeat: false
+        property var view: null
+        onTriggered: if (view && view.returnToBounds) view.returnToBounds()
+    }
 
     function rawProp(name) {
         const p = playerLoader.item
@@ -6312,6 +6365,8 @@ Popup {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: modal.filesDrawerOpen = false
+                            // Consume wheel so scrolling the dimmed area never changes volume.
+                            onWheel: function (wheel) { wheel.accepted = true }
                         }
                     }
 
@@ -6405,6 +6460,7 @@ Popup {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: modal.filesDrawerOpen = false
+                                        onWheel: function (wheel) { wheel.accepted = true }
                                     }
                                 }
                             }
@@ -6484,6 +6540,15 @@ Popup {
                                 onCountChanged: modal.flushDrawerScroll()
                                 onHeightChanged: modal.flushDrawerScroll()
 
+                                // Wheel scrolling with overscroll, always accepted so
+                                // nothing leaks to the video's volume handler underneath.
+                                WheelHandler {
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                    blocking: true
+                                    onWheel: function (wheel) {
+                                        modal.scrollWithOverscroll(episodeView, wheel)
+                                    }
+                                }
 
                                 delegate: Rectangle {
                                     id: episodeRow
@@ -6571,11 +6636,20 @@ Popup {
                                 Layout.fillHeight: true
                                 clip: true
                                 spacing: 6
-                                boundsBehavior: Flickable.StopAtBounds
+                                boundsBehavior: Flickable.DragAndOvershootBounds
                                 model: modal.visibleFiles()
                                 onCountChanged: modal.flushDrawerScroll()
                                 onHeightChanged: modal.flushDrawerScroll()
                                 ScrollBar.vertical: ScrollBar {}
+
+                                // Same wheel takeover as episodeView.
+                                WheelHandler {
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                    blocking: true
+                                    onWheel: function (wheel) {
+                                        modal.scrollWithOverscroll(fileList, wheel)
+                                    }
+                                }
 
                                 delegate: Rectangle {
                                     required property var modelData
