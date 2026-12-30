@@ -1217,7 +1217,8 @@ Popup {
     padding: 0
     // Clicking the dimmed background must not dismiss the player/watch popup;
     // close it explicitly with the header close button (or Escape windowed).
-    closePolicy: modal.fullscreen
+    closePolicy: (modal.fullscreen || modal.filesDrawerOpen
+                  || quickPanel.kind !== "")
         ? Popup.NoAutoClose
         : Popup.CloseOnEscape
 
@@ -1434,8 +1435,16 @@ Popup {
 
     Shortcut {
         enabled: modal.fullscreen && modal.opened
+            && !modal.filesDrawerOpen
+            && quickPanel.kind === ""
         sequence: "Escape"
         onActivated: modal.toggleFullscreen()
+    }
+
+    Shortcut {
+        enabled: quickPanel.kind !== "" && modal.opened
+        sequence: "Escape"
+        onActivated: quickPanel.kind = ""
     }
 
     Shortcut {
@@ -1521,6 +1530,10 @@ Popup {
             if ((modal.fullscreen && topBarHover.hovered)
                     || bottomControlsHover.hovered
                     || modal.settingsOpen
+                    || modal.filesDrawerOpen
+                    || quickPanel.kind !== ""
+                    || modal.infoOpen
+                    || topBarHover.hovered
                     || bottomControls.chapterMenuOpen
                     || bottomControls.castMenuOpen) {
                 hideChrome.restart()
@@ -1532,7 +1545,11 @@ Popup {
 
     onStageChanged: {
         if (modal.stage === "play") modal.wakeChrome()
-        else modal.filesDrawerOpen = false
+        else {
+            modal.filesDrawerOpen = false
+            quickPanel.kind = ""
+            modal.infoOpen = false
+        }
     }
 
     // Whether the Continue record has been written for this playback.
@@ -4628,7 +4645,19 @@ Popup {
                             fileIdx: modal.chosenIdx
                             files: modal.files
                             fullscreen: modal.fullscreen
-                            onOpenSettings: modal.settingsOpen = !modal.settingsOpen
+                            onOpenSettings: {
+                                quickPanel.kind = ""
+                                modal.settingsOpen = !modal.settingsOpen
+                            }
+                            // "Subs & audio" and the speed button have
+                            // their own small panels above the bar.
+                            onOpenSettingsTab: (tab) => {
+                                const kind = tab === "subtitles" ? "tracks" : "speed"
+                                const same = quickPanel.kind === kind
+                                    || (kind === "tracks" && quickPanel.isDelay)
+                                modal.settingsOpen = false
+                                quickPanel.kind = same ? "" : kind
+                            }
                             onToggleFullscreen: modal.toggleFullscreen()
                             onTriggerOSD: (icon, label) => osdToast.trigger(icon, label)
                             onSkipIntro: modal.doSkipIntro()
@@ -4636,7 +4665,6 @@ Popup {
                             hasNextEpisode: modal.hasNextEpisode && !modal.episodeLoading
                             nextEpisodeLabel: modal.nextEpisodeLabel
                             onNextEpisode: if (!modal.episodeLoading) modal.advanceEpisode(1)
-                            onOpenInfo: modal.infoOpen = !modal.infoOpen
                         }
 
                         NextEpisodeCard {
@@ -4848,7 +4876,8 @@ Popup {
                             
                             visible: modal.stage === "play" && !modal.episodeLoading
                                 && !modal.nextPromptActive()
-                                && modal.chromeVisible && (isOpTime || isEdTime)
+                                && modal.chromeVisible && !quickPanel.visible
+                                && (isOpTime || isEdTime)
 
                             RowLayout {
                                 id: skipOverlayRow
@@ -4974,6 +5003,37 @@ Popup {
                                         modal.clearLogoFailed = false
                                 }
                                 modal.logoResolvedForSplash()
+                            }
+                        }
+
+                        // A click on the picture closes the quick panel; the
+                        // control bar below stays usable.
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.bottomMargin: bottomControls.height + 14
+                            z: 30
+                            visible: quickPanel.visible
+                            onClicked: quickPanel.kind = ""
+                        }
+
+                        QuickPanel {
+                            id: quickPanel
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.rightMargin: 20
+                            anchors.bottomMargin: bottomControls.height + 22
+                            maxHeight: parent.height - bottomControls.height - 100
+                            z: 31
+                            player: playerLoader.item
+                            onReleaseKeyboardRequested: modal.forceActiveFocus()
+
+                            Connections {
+                                target: modal
+                                function onChosenIdxChanged() { quickPanel.kind = "" }
+                                function onEpisodeLoadingChanged() { quickPanel.kind = "" }
+                                function onSettingsOpenChanged() {
+                                    if (modal.settingsOpen) quickPanel.kind = ""
+                                }
                             }
                         }
 

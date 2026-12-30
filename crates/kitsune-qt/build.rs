@@ -34,6 +34,7 @@ fn main() {
             .qml_file("qml/PlayerControls.qml")
             .qml_file("qml/PlayerSettings.qml")
             .qml_file("qml/SubtitleColorWheelPicker.qml")
+            .qml_file("qml/QuickPanel.qml")
             .qml_file("qml/PlayerIcon.qml")
             .qml_file("qml/GlassPanel.qml")
             .qml_file("qml/WatchPage.qml")

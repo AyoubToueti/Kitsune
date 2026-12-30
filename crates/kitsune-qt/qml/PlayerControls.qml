@@ -130,6 +130,7 @@ Item {
         && bar.castSelectedLocation.length > 0
 
     signal openSettings()
+    signal openSettingsTab(string tab)
     signal toggleFullscreen()
     signal triggerOSD(string icon, string label)
     signal skipIntro()
@@ -3191,10 +3192,20 @@ Item {
                     onClicked: bar.openCastMenu()
                 }
 
-                SquareButton {
-                    icon: "info"
-                    tip: "Video details"
-                    onClicked: bar.openInfo()
+                TextPillButton {
+                    flat: bar.flat
+                    visible: !bar.castActive
+                    label: "Subs & audio"
+                    tip: "Subtitle and audio tracks"
+                    onClicked: bar.openSettingsTab("subtitles")
+                }
+
+                TextPillButton {
+                    flat: bar.flat
+                    visible: !bar.castActive
+                    label: Number(bar.rate().toFixed(2)) + "\u00d7"
+                    tip: "Playback speed"
+                    onClicked: bar.openSettingsTab("playback")
                 }
 
                 SquareButton {
