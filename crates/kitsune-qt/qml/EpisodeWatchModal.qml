@@ -618,6 +618,163 @@ Popup {
             + String(modal.animeId || 0)
     }
 
+    property string animeSynopsis: ""
+    // The combined drawer lists episodes, each with the file that would play
+    // for it; this switches it to the plain file list.
+    property bool drawerFilesOnly: false
+    readonly property bool drawerShowsFiles:
+        drawerFilesOnly || episodeNumber <= 0
+
+    // The file behind an episode row, or null. Mirrors `playEpisode`.
+    function fileForEpisode(n) {
+        if (modal.localPlayback) {
+            for (const f of modal.files) {
+                if (modal.episodeOfFile(f) === n) return f
+            }
+            return null
+        }
+        const chosen = modal.fileByIdx(modal.chosenIdx)
+        if (n === modal.episodeNumber) return chosen
+        const current = modal.episodeOfFile(chosen)
+        if (modal.torrentId < 0 || current <= 0 || modal.episodeNumber <= 0)
+            return null
+        const wanted = current + (n - modal.episodeNumber)
+        for (const f of modal.orderedPlayableFiles()) {
+            if (modal.episodeOfFile(f) === wanted) return f
+        }
+        return null
+    }
+
+    function toggleDrawer() {
+        modal.filesDrawerOpen = !modal.filesDrawerOpen
+    }
+
+    // --- Drawer auto-scroll ------------------------------------------------
+
+    property bool drawerScrollPending: false
+    property int drawerScrollTries: 0
+
+    Timer {
+        id: drawerScrollTimer
+        interval: 50
+        repeat: true
+        onTriggered: modal.flushDrawerScroll()
+    }
+
+    // Row of the playing episode inside episodeList(), or -1. Searching by
+    // number (instead of assuming number-1) keeps local downloads correct:
+    // their list only contains files that exist, so rows are not contiguous.
+    function episodeDrawerRow() {
+        const rows = modal.episodeList()
+        for (let i = 0; i < rows.length; i++) {
+            if (rows[i].number === modal.episodeNumber) return i
+        }
+        return -1
+    }
+
+    function requestDrawerScroll() {
+        if (!modal.filesDrawerOpen) return
+        modal.drawerScrollPending = true
+        modal.drawerScrollTries = 0
+        drawerScrollTimer.restart()
+        Qt.callLater(modal.flushDrawerScroll)
+    }
+
+    function flushDrawerScroll() {
+        if (!modal.drawerScrollPending || !modal.filesDrawerOpen) {
+            drawerScrollTimer.stop()
+            return
+        }
+        const view = modal.drawerShowsFiles ? fileList : episodeView
+        // Wait for rows AND laid-out geometry; the timer keeps retrying.
+        if (!view || view.count <= 0 || view.height <= 0) return
+        // The reader grabbed the list: never yank it back.
+        if (view.flicking || view.dragging) {
+            modal.drawerScrollPending = false
+            drawerScrollTimer.stop()
+            return
+        }
+        const row = modal.drawerShowsFiles
+            ? modal.chosenFileRow() : modal.episodeDrawerRow()
+        if (row >= 0)
+            view.positionViewAtIndex(Math.min(row, view.count - 1), ListView.Center)
+        modal.drawerScrollTries += 1
+        if (modal.drawerScrollTries >= 3 || row < 0) {
+            modal.drawerScrollPending = false
+            drawerScrollTimer.stop()
+        }
+    }
+
+    onFilesDrawerOpenChanged: modal.requestDrawerScroll()
+    onDrawerShowsFilesChanged: modal.requestDrawerScroll()
+    onEpisodeNumberChanged: if (modal.filesDrawerOpen) modal.requestDrawerScroll()
+    onChosenIdxChanged: if (modal.filesDrawerOpen) modal.requestDrawerScroll()
+
+    // Rows for the episode drawer.
+    function episodeList() {
+        const rows = []
+        if (modal.localPlayback) {
+            const seen = ({})
+            for (const f of modal.orderedPlayableFiles()) {
+                const n = modal.episodeOfFile(f)
+                if (n <= 0 || seen[n]) continue
+                seen[n] = true
+                const known = modal.episodeCatalogue[String(n)]
+                rows.push({
+                    "number": n,
+                    "title": known ? modal.cleanEpisodeTitle(known.title, n) : "",
+                    "thumbnail": known ? known.thumbnail : ""
+                })
+            }
+            return rows
+        }
+        const known = modal.lastAvailableEpisode > 0
+            ? modal.lastAvailableEpisode : modal.animeEpisodeCount
+        const count = Math.max(known, modal.episodeNumber)
+        for (let n = 1; n <= count; n++) {
+            const entry = modal.episodeCatalogue[String(n)]
+            rows.push({
+                "number": n,
+                "title": entry ? modal.cleanEpisodeTitle(entry.title, n) : "",
+                "thumbnail": entry ? entry.thumbnail : ""
+            })
+        }
+        return rows
+    }
+
+    // Jump to any episode: from this pack or download list when it is there,
+    // otherwise through the normal release list.
+    function playEpisode(n) {
+        modal.filesDrawerOpen = false
+        if (n === modal.episodeNumber) return
+        if (modal.localPlayback) {
+            for (let i = 0; i < modal.files.length; i++) {
+                if (modal.episodeOfFile(modal.files[i]) === n) {
+                    modal.resumeEligible = false
+                    modal.playLocal(i)
+                    return
+                }
+            }
+            return
+        }
+        const current = modal.episodeOfFile(modal.fileByIdx(modal.chosenIdx))
+        if (modal.torrentId >= 0 && current > 0 && modal.episodeNumber > 0) {
+            const wanted = current + (n - modal.episodeNumber)
+            for (const f of modal.orderedPlayableFiles()) {
+                if (modal.episodeOfFile(f) === wanted) {
+                    modal.resumeEligible = false
+                    modal.play(f.idx)
+                    return
+                }
+            }
+        }
+        const shift = modal.offset()
+        modal.finishCurrentEpisode()
+        modal.episodeNumber = n
+        modal.absoluteEpisode = n + shift
+        modal.showNextEpisodeSearch()
+    }
+
     function topSubtitle() {
         if (modal.episodeNumber <= 0) return modal.chosenFileName()
         let text = "Episode " + modal.episodeNumber
@@ -656,6 +813,7 @@ Popup {
     }
 
     function clearAnimeAvailability() {
+        modal.animeSynopsis = ""
         modal.animeEpisodeCount = 0
         modal.animeAiredEpisodes = 0
         modal.animeStatus = ""
@@ -673,6 +831,9 @@ Popup {
         modal.animeAiredEpisodes = isFinite(aired) && aired > 0 ? Math.round(aired) : 0
         modal.animeStatus = String(parsed.status || "")
         modal.animeNextAiring = parsed.nextAiring || null
+        modal.animeSynopsis = String(parsed.description || "")
+            .replace(/<br\s*\/?>/gi, " ").replace(/<[^>]*>/g, "")
+            .replace(/\s+/g, " ").trim()
         modal.rebuildLastAvailableEpisode()
     }
 
@@ -1456,6 +1617,12 @@ Popup {
         enabled: quickPanel.kind !== "" && modal.opened
         sequence: "Escape"
         onActivated: quickPanel.kind = ""
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: modal.sc("episodes", "E")
+        onActivated: modal.toggleDrawer()
     }
 
     Shortcut {
@@ -5477,7 +5644,10 @@ Popup {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: modal.filesDrawerOpen = true
+                                onClicked: {
+                                    modal.drawerFilesOnly = true
+                                    modal.filesDrawerOpen = true
+                                }
                             }
                         }
                     }
@@ -5569,25 +5739,14 @@ Popup {
                     clip: true
                     visible: modal.filesDrawerOpen || drawerPanel.x < drawerLayer.width
                     onVisibleChanged: {
-                        // The search box must NEVER keep keyboard focus on its own:
-                        // a focused TextField swallows Space and the arrow keys, which
-                        // are the player's pause and seek shortcuts. It only gets
-                        // focus when the reader clicks into it, and gives it back
-                        // whenever the drawer closes.
                         fileSearch.focus = false
                         modal.forceActiveFocus()
-                        if (visible) {
-                            if (fileList.count > 0)
-                                fileList.positionViewAtIndex(
-                                    Math.max(0, modal.chosenFileRow()), ListView.Center)
-                        } else {
-                            fileSearch.clear()
-                        }
+                        if (!visible) fileSearch.clear()
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        color: Qt.rgba(0, 0, 0, 0.55)
+                        color: Qt.rgba(0, 0, 0, 0.25)
                         opacity: modal.filesDrawerOpen ? 1 : 0
                         Behavior on opacity {
                             NumberAnimation { duration: Theme.animationsEnabled ? 180 : 0 }
@@ -5598,14 +5757,11 @@ Popup {
                         }
                     }
 
-                    GlassPanel {
+                    Item {
                         id: drawerPanel
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
-                        anchors.margins: 8
                         width: Math.min(400, drawerLayer.width - 40)
-                        radius: 8
-                        strong: true
                         x: drawerLayer.width
 
                         states: State {
@@ -5613,7 +5769,7 @@ Popup {
                             when: modal.filesDrawerOpen
                             PropertyChanges {
                                 target: drawerPanel
-                                x: drawerLayer.width - drawerPanel.width - 8
+                                x: drawerLayer.width - drawerPanel.width
                             }
                         }
 
@@ -5627,12 +5783,30 @@ Popup {
                             }
                         }
 
-                        // Swallow clicks so they never reach the scrim behind.
-                        MouseArea { anchors.fill: parent }
+                        Rectangle {
+                            anchors.fill: parent
+                            // The fade reaches past the panel, so hide it once
+                            // the panel has slid off screen.
+                            visible: drawerPanel.x < drawerLayer.width - 1
+                            anchors.leftMargin: -90
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: "#00000000" }
+                                GradientStop { position: 0.12; color: "#b3000000" }
+                                GradientStop { position: 0.26; color: "#f6050508" }
+                                GradientStop { position: 1.0; color: "#fc050508" }
+                            }
+                        }
+
+                        // Swallow clicks and wheel so they never reach the player behind.
+                        MouseArea {
+                            anchors.fill: parent
+                            onWheel: function (wheel) { wheel.accepted = true }
+                        }
 
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 12
+                            anchors.margins: 16
                             spacing: 8
 
                             RowLayout {
@@ -5640,7 +5814,8 @@ Popup {
                                 spacing: 8
 
                                 Text {
-                                    text: modal.localPlayback ? "DOWNLOADED FILES" : "RELEASE FILES"
+                                    text: !modal.drawerShowsFiles ? "EPISODES"
+                                        : (modal.localPlayback ? "DOWNLOADED FILES" : "RELEASE FILES")
                                     color: Theme.accent
                                     font.pixelSize: 11
                                     font.bold: true
@@ -5648,23 +5823,22 @@ Popup {
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modal.files.length
-                                        + (modal.files.length === 1 ? " file" : " files")
-                                    color: Theme.inkFaint
+                                    text: !modal.drawerShowsFiles ? ""
+                                        : modal.files.length
+                                            + (modal.files.length === 1 ? " file" : " files")
+                                    color: Theme.onArtworkFaint
                                     font.pixelSize: 11
                                 }
                                 Rectangle {
                                     Layout.alignment: Qt.AlignVCenter
-                                    Layout.preferredWidth: 26
-                                    Layout.preferredHeight: 26
-                                    radius: 6
-                                    color: drawerCloseMouse.containsMouse ? Theme.glassFillHover : "transparent"
-                                    border.width: 1
-                                    border.color: Theme.glassBorder
+                                    Layout.preferredWidth: 30
+                                    Layout.preferredHeight: 30
+                                    radius: 15
+                                    color: drawerCloseMouse.containsMouse ? Theme.playerHover : "transparent"
                                     PlayerIcon {
                                         anchors.centerIn: parent
                                         kind: "close"
-                                        color: Theme.inkMuted
+                                        color: Theme.onArtworkMuted
                                         width: 11; height: 11
                                     }
                                     MouseArea {
@@ -5677,31 +5851,172 @@ Popup {
                                 }
                             }
 
-                            TextField {
-                                id: fileSearch
+                            // "Show files only" + search + switch on one row.
+                            // - Episodes mode (switch off): label fills, search hidden, switch right.
+                            // - Files mode with episode context: label | search (fills) | switch.
+                            // - Direct file list (episodeNumber <= 0): search fills full width.
+                            RowLayout {
                                 Layout.fillWidth: true
-                                focus: false
-                                placeholderText: "Search files\u2026"
-                                color: Theme.ink
-                                placeholderTextColor: Theme.inkFaint
-                                font.pixelSize: 12
-                                background: Rectangle {
-                                    radius: 8; color: Theme.glassFillSubtle; border.width: 1
-                                    border.color: fileSearch.activeFocus ? Theme.accent : Theme.glassBorder
+                                spacing: 8
+
+                                Text {
+                                    visible: modal.episodeNumber > 0
+                                    Layout.fillWidth: !modal.drawerShowsFiles
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: "Show files only"
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
                                 }
-                                onTextChanged: modal.fileFilter = text
-                                // Enter or Escape hands the keyboard back to the player.
-                                Keys.onReturnPressed: { fileSearch.focus = false; modal.forceActiveFocus() }
+
+                                TextField {
+                                    id: fileSearch
+                                    visible: modal.drawerShowsFiles
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 28
+                                    Layout.alignment: Qt.AlignVCenter
+                                    leftPadding: 12
+                                    rightPadding: 12
+                                    topPadding: 0
+                                    bottomPadding: 0
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    focus: false
+                                    placeholderText: "Search files\u2026"
+                                    color: Theme.onArtwork
+                                    placeholderTextColor: Theme.onArtworkFaint
+                                    font.pixelSize: 11
+                                    background: Rectangle {
+                                        radius: height / 2
+                                        color: Theme.playerFill
+                                        border.width: fileSearch.activeFocus ? 1 : 0
+                                        border.color: Theme.accent
+                                    }
+                                    onTextChanged: modal.fileFilter = text
+                                    // Enter or Escape hands the keyboard back to the player.
+                                    Keys.onReturnPressed: {
+                                        fileSearch.focus = false
+                                        modal.forceActiveFocus()
+                                    }
+                                    Keys.onEscapePressed: {
+                                        fileSearch.focus = false
+                                        modal.forceActiveFocus()
+                                    }
+                                }
+
+                                ThemedSwitch {
+                                    visible: modal.episodeNumber > 0
+                                    Layout.alignment: Qt.AlignVCenter
+                                    checked: modal.drawerFilesOnly
+                                    onToggled: modal.drawerFilesOnly = checked
+                                }
+                            }
+
+                            ListView {
+                                id: episodeView
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                visible: !modal.drawerShowsFiles
+                                clip: true
+                                spacing: 4
+                                boundsBehavior: Flickable.DragAndOvershootBounds
+                                ScrollBar.vertical: ScrollBar {}
+                                model: modal.episodeList()
+
+                                // A pending auto-scroll flushes as soon as rows and geometry exist.
+                                onCountChanged: modal.flushDrawerScroll()
+                                onHeightChanged: modal.flushDrawerScroll()
+
+
+                                delegate: Rectangle {
+                                    id: episodeRow
+                                    required property var modelData
+                                    readonly property bool current:
+                                        modelData.number === modal.episodeNumber
+                                    readonly property var file:
+                                        modal.fileForEpisode(modelData.number)
+                                    width: ListView.view.width - 10
+                                    height: 58
+                                    radius: 8
+                                    color: current ? Theme.playerSelected
+                                        : (episodeMouse.containsMouse ? Theme.playerHover : "transparent")
+
+                                    Rectangle {
+                                        id: episodeArt
+                                        x: 6
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 80
+                                        height: 45
+                                        radius: 5
+                                        color: Theme.playerFill
+                                        clip: true
+                                        Image {
+                                            anchors.fill: parent
+                                            source: episodeRow.modelData.thumbnail
+                                                || modal.episodeThumbnail
+                                            sourceSize.width: 160
+                                            fillMode: Image.PreserveAspectCrop
+                                            asynchronous: true
+                                        }
+                                    }
+                                    Column {
+                                        anchors.left: episodeArt.right
+                                        anchors.right: parent.right
+                                        anchors.margins: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 2
+                                        Text {
+                                            width: parent.width
+                                            text: (episodeRow.modelData.title
+                                                ? episodeRow.modelData.number + ". "
+                                                    + episodeRow.modelData.title
+                                                : "Episode " + episodeRow.modelData.number)
+                                            color: Theme.onArtwork
+                                            font.pixelSize: 12
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                        }
+                                        Text {
+                                            width: parent.width
+                                            text: episodeRow.file
+                                                ? (episodeRow.file.name || "")
+                                                : "No matching file"
+                                            color: Theme.onArtworkFaint
+                                            font.pixelSize: 10
+                                            // The episode number and quality tags sit at
+                                            // the end of a release name, so keep both ends.
+                                            elide: Text.ElideMiddle
+                                        }
+                                        Text {
+                                            visible: episodeRow.current
+                                            text: "Playing"
+                                            color: Theme.accent
+                                            font.pixelSize: 10
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: episodeMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modal.filesDrawerOpen = false
+                                            modal.playEpisode(episodeRow.modelData.number)
+                                        }
+                                    }
+                                }
                             }
 
                             ListView {
                                 id: fileList
+                                visible: modal.drawerShowsFiles
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 clip: true
                                 spacing: 6
                                 boundsBehavior: Flickable.StopAtBounds
                                 model: modal.visibleFiles()
+                                onCountChanged: modal.flushDrawerScroll()
+                                onHeightChanged: modal.flushDrawerScroll()
                                 ScrollBar.vertical: ScrollBar {}
 
                                 delegate: Rectangle {
@@ -5710,11 +6025,14 @@ Popup {
 
                                     width: ListView.view.width - 10
                                     height: 48
-                                    interactive: true
-                                    border.color: chosen ? Theme.accent : Theme.glassBorder
+                                    radius: 8
+                                    color: chosen ? Theme.playerSelected
+                                        : (fileRowMouse.containsMouse ? Theme.playerHover : "transparent")
 
                                     MouseArea {
+                                        id: fileRowMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             modal.filesDrawerOpen = false
@@ -5739,14 +6057,14 @@ Popup {
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modal.fileDisplayLabel(modelData)
-                                                color: Theme.ink
+                                                color: Theme.onArtwork
                                                 font.pixelSize: 11
                                                 elide: Text.ElideRight
                                             }
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modal.fileSubtitle(modelData)
-                                                color: Theme.inkFaint
+                                                color: Theme.onArtworkFaint
                                                 font.pixelSize: 10
                                                 elide: Text.ElideRight
                                             }
@@ -5773,7 +6091,7 @@ Popup {
                                     anchors.centerIn: parent
                                     visible: fileList.count === 0
                                     text: "No files match."
-                                    color: Theme.inkFaint
+                                    color: Theme.onArtworkFaint
                                     font.pixelSize: 12
                                 }
                             }
