@@ -86,6 +86,15 @@ pub mod qobject {
         #[cxx_name = "getAnime"]
         fn get_anime(self: Pin<&mut Self>, id: i64, provider: QString);
 
+        /// Resolve the transparent title logo for a work by its AniList id.
+        ///
+        /// Runs asynchronously and emits `clearLogoReady(anilistId, url)` with
+        /// an empty URL when the work has no logo or the lookup failed. A
+        /// failure never affects the detail page itself; the plain title stays.
+        #[qinvokable]
+        #[cxx_name = "getClearLogo"]
+        fn get_clear_logo(self: Pin<&mut Self>, anilist_id: i64);
+
         /// A page of recommendations for one work.
         #[qinvokable]
         #[cxx_name = "getRecommendations"]
@@ -982,6 +991,13 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "animeReady"]
         fn anime_ready(self: Pin<&mut Self>, json: QString);
+        /// Result of `getClearLogo`. Echoes the requested AniList id so a
+        /// hidden or navigated-away detail page cannot adopt another work's
+        /// artwork. An empty `url` means "no logo / failed" and keeps the
+        /// plain text title.
+        #[qsignal]
+        #[cxx_name = "clearLogoReady"]
+        fn clear_logo_ready(self: Pin<&mut Self>, anilist_id: i64, url: QString);
         /// Echoes the request identity for the same reason as
         /// `episodesFailed`: a hidden DetailPage must not adopt another
         /// work's failure and paint an error over a healthy page.
@@ -1317,6 +1333,7 @@ use kitsune_core::auth::{flow, TokenStore};
 use kitsune_core::cast::{
     CastDiscoveryCancel, CastLoadOptions, CastManager, CastSession, MediaDetails,
 };
+use kitsune_core::clear_logo::ClearLogoService;
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, cached_torrent_path_in, plan_queue, remove_cached_torrent,
@@ -1509,6 +1526,10 @@ pub struct BackendRust {
     tokens: Arc<TokenStore>,
     /// The reader's preferences, read and written by the Qt app.
     settings: Arc<SettingsStore>,
+    /// Resolves transparent anime title logos from AniZip, falling back to
+    /// MetaHub, with a persistent cache. Decorative only: failures never touch
+    /// the detail request.
+    clear_logos: Arc<ClearLogoService>,
     /// The GitHub Releases client. `None` only when its HTTP client could not
     /// be built; update checks then report that instead of crashing startup.
     updater: Option<Arc<Updater>>,
@@ -1689,6 +1710,7 @@ impl Default for BackendRust {
             cast_discovery_epoch: Arc::new(AtomicU64::new(0)),
             cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
+            clear_logos: Arc::new(ClearLogoService::new()),
             indexers: Arc::new(IndexerRegistry::new()),
             releases: Arc::new(ReleaseCache::new()),
             // A bad client build is not worth failing startup over: it needs
@@ -2798,6 +2820,33 @@ impl qobject::Backend {
                     });
                 }
             }
+        });
+    }
+
+    fn get_clear_logo(self: Pin<&mut Self>, anilist_id: i64) {
+        // A non-positive id cannot identify an AniList work. Answer with an
+        // empty URL rather than starting a doomed request; the UI simply keeps
+        // the plain title.
+        if anilist_id <= 0 {
+            self.clear_logo_ready(anilist_id, QString::from(""));
+            return;
+        }
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let service = Arc::clone(&self.rust().clear_logos);
+
+        runtime.spawn(async move {
+            let url = match service.resolve(anilist_id).await {
+                Ok(url) => url.unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!("could not resolve the clear logo for {anilist_id}: {err}");
+                    String::new()
+                }
+            };
+
+            let _ = qt_thread
+                .queue(move |qobject| qobject.clear_logo_ready(anilist_id, QString::from(&url)));
         });
     }
 

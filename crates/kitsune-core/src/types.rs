@@ -427,6 +427,14 @@ pub struct Anime {
     /// linked, so episode enrichment is skipped rather than guessed at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id_mal: Option<i64>,
+    /// The work's id on AniList, when the provider knows it.
+    ///
+    /// AniList carries this natively. Kitsu fills it from the `anilist/anime`
+    /// mapping on its single-title response. It is the key used by auxiliary
+    /// AniList-indexed services such as AniZip's ClearLogo endpoint, so a work
+    /// opened from a Kitsu card still resolves the same artwork.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_anilist: Option<i64>,
     /// Cover image URL, already sized by the provider layer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_image: Option<String>,
@@ -955,6 +963,7 @@ mod tests {
             id: 21,
             provider: ProviderId::AniList,
             id_mal: Some(21),
+            id_anilist: Some(21),
             title: Title {
                 romaji: Some("One Piece".into()),
                 english: Some("One Piece".into()),

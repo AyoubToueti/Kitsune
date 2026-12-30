@@ -2003,6 +2003,8 @@ fn map_media(media: Media) -> Anime {
         id: media.id,
         provider: ProviderId::AniList,
         id_mal: media.id_mal,
+        // An AniList id IS this provider's native id.
+        id_anilist: Some(media.id),
         // `nextAiringEpisode.episode` is the episode ABOUT to air, so one less
         // is how many have aired. A finished work reports no next episode,
         // which correctly yields `None` -- its `episode_count` already says
@@ -3201,6 +3203,14 @@ mod tests {
         // The season is a separate field from the year: AniList reports them
         // independently, and the home page renders them as one column.
         assert_eq!(first.season.as_deref(), Some("FALL"));
+    }
+
+    #[tokio::test]
+    async fn anilist_id_is_always_its_own_native_id() {
+        let (_server, provider) = provider_with(page_response(vec![media_json()]), 200).await;
+
+        let anime = provider.trending(1).await.unwrap();
+        assert_eq!(anime[0].id_anilist, Some(anime[0].id));
     }
 
     #[tokio::test]

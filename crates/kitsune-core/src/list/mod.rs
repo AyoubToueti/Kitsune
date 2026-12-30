@@ -22,6 +22,7 @@ pub(crate) fn test_anime(provider: crate::types::ProviderId, id: i64) -> crate::
         provider,
         title: crate::types::Title::default(),
         id_mal: None,
+        id_anilist: None,
         cover_image: None,
         banner_image: None,
         description: None,

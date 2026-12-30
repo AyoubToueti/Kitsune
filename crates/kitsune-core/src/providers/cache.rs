@@ -306,6 +306,7 @@ impl<P: AnimeProvider> CachedProvider<P> {
                 status: relation.status.clone(),
                 episode_count: relation.episode_count,
                 id_mal: None,
+                id_anilist: None,
                 aired_episodes: None,
                 next_airing: None,
                 banner_image: None,
