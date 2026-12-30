@@ -644,6 +644,17 @@ Popup {
         return p.downloadMbps >= modal.stallSpeed ? Theme.healthYellow : Theme.healthRed
     }
 
+    function frameStep(command) {
+        if (bottomControls.castViewActive || !playerLoader.item) return
+        playerLoader.item.command([command])
+    }
+
+    function chapterStep(delta) {
+        if (bottomControls.castViewActive || !playerLoader.item) return
+        playerLoader.item.command(["add", "chapter", String(delta)])
+        modal.seekPeek()
+    }
+
     function clearAnimeAvailability() {
         modal.animeEpisodeCount = 0
         modal.animeAiredEpisodes = 0
@@ -1445,6 +1456,30 @@ Popup {
         enabled: quickPanel.kind !== "" && modal.opened
         sequence: "Escape"
         onActivated: quickPanel.kind = ""
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: ","
+        onActivated: modal.frameStep("frame-back-step")
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "."
+        onActivated: modal.frameStep("frame-step")
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "PgUp"
+        onActivated: modal.chapterStep(-1)
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "PgDown"
+        onActivated: modal.chapterStep(1)
     }
 
     Shortcut {
