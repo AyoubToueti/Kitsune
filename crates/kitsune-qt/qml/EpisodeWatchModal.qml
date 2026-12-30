@@ -801,6 +801,477 @@ Popup {
         return p.downloadMbps >= modal.stallSpeed ? Theme.healthYellow : Theme.healthRed
     }
 
+    function langName(code) {
+        const c = String(code || "").toLowerCase()
+        const names = {
+            "en": "English", "eng": "English",
+            "ja": "Japanese", "jpn": "Japanese",
+            "ar": "Arabic", "ara": "Arabic",
+            "fr": "French", "fre": "French", "fra": "French",
+            "de": "German", "ger": "German", "deu": "German",
+            "es": "Spanish", "spa": "Spanish",
+            "it": "Italian", "ita": "Italian",
+            "pt": "Portuguese", "por": "Portuguese",
+            "ru": "Russian", "rus": "Russian",
+            "ko": "Korean", "kor": "Korean",
+            "zh": "Chinese", "chi": "Chinese", "zho": "Chinese",
+            "hi": "Hindi", "hin": "Hindi",
+            "id": "Indonesian", "ind": "Indonesian",
+            "ms": "Malay", "msa": "Malay", "may": "Malay",
+            "th": "Thai", "tha": "Thai",
+            "vi": "Vietnamese", "vie": "Vietnamese",
+            "tr": "Turkish", "tur": "Turkish",
+            "pl": "Polish", "pol": "Polish",
+            "nl": "Dutch", "dut": "Dutch", "nld": "Dutch",
+            "sv": "Swedish", "swe": "Swedish",
+            "fi": "Finnish", "fin": "Finnish",
+            "no": "Norwegian", "nor": "Norwegian",
+            "da": "Danish", "dan": "Danish",
+            "cs": "Czech", "ces": "Czech", "cze": "Czech",
+            "hu": "Hungarian", "hun": "Hungarian",
+            "ro": "Romanian", "ron": "Romanian", "rum": "Romanian",
+            "uk": "Ukrainian", "ukr": "Ukrainian",
+            "he": "Hebrew", "heb": "Hebrew",
+            "und": "Undetermined"
+        }
+        return names[c] || String(code || "")
+    }
+
+    function friendlyCodec(codec, desc) {
+        const c = String(codec || "").toLowerCase()
+        const labels = {
+            "ass": "ASS",
+            "ssa": "SSA",
+            "subrip": "SubRip",
+            "srt": "SubRip",
+            "webvtt": "WebVTT",
+            "vtt": "WebVTT",
+            "hdmv_pgs_subtitle": "PGS",
+            "pgs": "PGS",
+            "pgssub": "PGS",
+            "dvd_subtitle": "DVD",
+            "dvdsub": "DVD",
+            "dvb_subtitle": "DVB",
+            "dvbsub": "DVB",
+            "mov_text": "TX3G",
+            "tx3g": "TX3G",
+            "text": "Text",
+            "eia_608": "CEA-608",
+            "arib_caption": "ARIB",
+            "h264": "H.264",
+            "avc": "H.264",
+            "hevc": "HEVC",
+            "h265": "HEVC",
+            "av1": "AV1",
+            "vp9": "VP9",
+            "vp8": "VP8",
+            "mpeg2video": "MPEG-2",
+            "mpeg4": "MPEG-4",
+            "aac": "AAC",
+            "ac3": "AC-3",
+            "eac3": "E-AC-3",
+            "dts": "DTS",
+            "truehd": "TrueHD",
+            "flac": "FLAC",
+            "opus": "Opus",
+            "vorbis": "Vorbis",
+            "mp3": "MP3",
+            "pcm_s16le": "PCM",
+            "pcm_s24le": "PCM"
+        }
+        if (labels[c]) return labels[c]
+        if (validValue(desc)) return String(desc)
+        return validValue(codec) ? String(codec) : ""
+    }
+
+    function friendlyColor(v) {
+        if (!validValue(v)) return ""
+        const key = String(v).toLowerCase()
+        const names = {
+            "bt.601": "BT.601",
+            "bt.601-525": "BT.601 (525)",
+            "bt.601-625": "BT.601 (625)",
+            "bt.709": "BT.709",
+            "bt.2020": "BT.2020",
+            "bt.2020-ncl": "BT.2020 (NCL)",
+            "bt.2020-cl": "BT.2020 (CL)",
+            "bt.2100-pq": "BT.2100 PQ (HDR10)",
+            "bt.2100-hlg": "BT.2100 HLG",
+            "bt.470m": "BT.470M",
+            "bt.1886": "BT.1886",
+            "smpte-240m": "SMPTE 240M",
+            "smpte170m": "SMPTE 170M",
+            "smpte240m": "SMPTE 240M",
+            "smpte428": "SMPTE 428",
+            "smpte431": "SMPTE 431",
+            "smpte432": "SMPTE 432",
+            "smpte2084": "PQ (HDR10)",
+            "arib-std-b67": "HLG",
+            "pq": "PQ (HDR10)",
+            "hlg": "HLG",
+            "st428": "ST 428",
+            "srgb": "sRGB",
+            "linear": "Linear",
+            "gamma1.8": "Gamma 1.8",
+            "gamma2.0": "Gamma 2.0",
+            "gamma2.2": "Gamma 2.2",
+            "gamma2.4": "Gamma 2.4",
+            "gamma2.6": "Gamma 2.6",
+            "gamma2.8": "Gamma 2.8",
+            "dci-p3": "DCI-P3",
+            "display-p3": "Display P3",
+            "dolbyvision": "Dolby Vision",
+            "limited": "Limited",
+            "full": "Full",
+            "tv": "Limited (TV)",
+            "pc": "Full (PC)",
+            "rgb": "RGB",
+            "xyz": "XYZ",
+            "ycgco": "YCGCO",
+            "film-c": "Film C",
+            "film": "Film"
+        }
+        return names[key] || String(v)
+    }
+
+    function friendlyContainer(v) {
+        if (!validValue(v)) return ""
+        const f = String(v).toLowerCase()
+        if (f === "mkv" || f.indexOf("matroska") >= 0)
+            return "Matroska (MKV)"
+        if (f === "webm") return "WebM"
+        if (f.indexOf("mp4") >= 0 || f.indexOf("mov") >= 0)
+            return "MP4 / MOV"
+        if (f.indexOf("mpegts") >= 0) return "MPEG-TS"
+        if (f.indexOf("avi") >= 0) return "AVI"
+        if (f.indexOf("flv") >= 0) return "FLV"
+        if (f.indexOf("ogg") >= 0) return "Ogg"
+        return String(v)
+    }
+
+    function fmtBitrate(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        if (n >= 1000000) return String(Math.round(n / 100000) / 10) + " Mb/s"
+        if (n >= 1000) return Math.round(n / 1000) + " kb/s"
+        return Math.round(n) + " b/s"
+    }
+
+    function fmtSampleRate(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        if (n >= 1000) return String(Math.round(n / 100) / 10) + " kHz"
+        return Math.round(n) + " Hz"
+    }
+
+    function fmtFps(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        return String(Math.round(n * 1000) / 1000) + " fps"
+    }
+
+    function fmtSize(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        const units = ["B", "KB", "MB", "GB", "TB"]
+        let value = n
+        let unit = 0
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024
+            unit++
+        }
+        return value.toFixed(unit === 0 ? 0 : (value < 10 ? 2 : 1))
+            + " " + units[unit]
+    }
+
+    function fmtDuration(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        return modal.fmtTime(n)
+    }
+
+    function fmtChannels() {
+        const count = Number(modal.rawProp("audio-params/channel-count"))
+        const human = modal.rawProp("audio-params/hr-channels")
+        const layout = modal.rawProp("audio-params/channels")
+        let layoutText = ""
+        if (validValue(human)) layoutText = String(human)
+        else if (validValue(layout)) layoutText = String(layout)
+        if (isFinite(count) && count > 0) {
+            if (layoutText.length > 0) return count + " ch \u00b7 " + layoutText
+            if (count === 1) return "1 ch \u00b7 Mono"
+            if (count === 2) return "2 ch \u00b7 Stereo"
+            if (count === 6) return "6 ch \u00b7 5.1"
+            if (count === 8) return "8 ch \u00b7 7.1"
+            return count + " ch"
+        }
+        return layoutText
+    }
+
+    function currentTrackCodec(kind) {
+        return friendlyCodec(prop("current-tracks/" + kind + "/codec"),
+            prop("current-tracks/" + kind + "/codec-desc"))
+    }
+
+    function currentTrackProfile(kind) {
+        const v = rawProp("current-tracks/" + kind + "/codec-profile")
+        return validValue(v) ? String(v) : ""
+    }
+
+    function trackRows(kind) {
+        const out = []
+        if (!playerLoader.item || !playerLoader.item.getProperty) return out
+        const count = Number(rawProp("track-list/count")) || 0
+        for (let i = 0; i < count; i++) {
+            const base = "track-list/" + i + "/"
+            if (String(rawProp(base + "type") || "") !== kind) continue
+            out.push({
+                id: Number(rawProp(base + "id")) || 0,
+                codec: String(rawProp(base + "codec") || ""),
+                codecDesc: String(rawProp(base + "codec-desc") || ""),
+                lang: String(rawProp(base + "lang") || ""),
+                title: String(rawProp(base + "title") || ""),
+                default: rawProp(base + "default") === true,
+                forced: rawProp(base + "forced") === true,
+                external: rawProp(base + "external") === true,
+                selected: rawProp(base + "selected") === true
+            })
+        }
+        return out
+    }
+
+    function selectedTrackIn(tracks) {
+        for (let i = 0; i < tracks.length; i++) {
+            if (tracks[i].selected) return tracks[i]
+        }
+        return null
+    }
+
+    function trackIdentity(t, fallback) {
+        if (!t) return ""
+        const parts = []
+        const lang = t.lang ? langName(t.lang) : ""
+        if (lang) parts.push(lang)
+        if (t.title && t.title.toLowerCase() !== lang.toLowerCase())
+            parts.push(t.title)
+        if (parts.length === 0) parts.push((fallback || "Track") + " " + t.id)
+        return parts.join(" \u00b7 ")
+    }
+
+    function trackDescription(t, includeSelected, fallback) {
+        const parts = [trackIdentity(t, fallback)]
+        const codec = friendlyCodec(t.codec, t.codecDesc)
+        if (codec) parts.push(codec)
+        const flags = []
+        if (includeSelected && t.selected) flags.push("Selected")
+        if (t.default) flags.push("Default")
+        if (t.forced) flags.push("Forced")
+        if (t.external) flags.push("External")
+        if (flags.length > 0) parts.push(flags.join(", "))
+        return parts.join(" \u00b7 ")
+    }
+
+    function detailSections() {
+        const _tick = modal.infoTick
+        const sections = []
+
+        const streamRows = []
+        const p = modal.progress
+        if (!modal.localPlayback && modal.torrentId >= 0 && p) {
+            streamRows.push({ k: "Download", v: (p.downloadMbps || 0).toFixed(1) + " MiB/s" })
+            streamRows.push({ k: "Upload", v: (p.uploadMbps || 0).toFixed(1) + " MiB/s" })
+            streamRows.push({ k: "Peers", v: String(p.peersLive || 0) })
+            streamRows.push({ k: "Cached ahead",
+                v: bottomControls.fmtCacheAhead(bottomControls.cacheAheadSeconds()) })
+            const disk = bottomControls.cachedInfo()
+            if (disk) streamRows.push({ k: "On disk",
+                v: bottomControls.fmtBytes(disk.done) + " / "
+                    + bottomControls.fmtBytes(disk.total) })
+            const ram = p.ramBuffer
+            if (ram) streamRows.push({ k: "RAM buffer",
+                v: bottomControls.fmtMib(ram.storedBytes) + " / "
+                    + bottomControls.fmtMib(ram.limitBytes) + " MiB" })
+        }
+        const fileName = modal.chosenFileName()
+        if (validValue(fileName)) streamRows.push({ k: "File", v: fileName })
+        const size = modal.fmtSize(modal.rawProp("file-size"))
+        if (size) streamRows.push({ k: "Size", v: size })
+        const container = modal.friendlyContainer(modal.prop("file-format"))
+        if (container) streamRows.push({ k: "Container", v: container })
+        const duration = modal.fmtDuration(modal.rawProp("duration"))
+        if (duration) streamRows.push({ k: "Duration", v: duration })
+        if (streamRows.length > 0)
+            sections.push({ title: "Stream", rows: streamRows })
+
+        const videoRows = []
+        const resolution = modal.videoSize()
+        if (validValue(resolution))
+            videoRows.push({ k: "Resolution", v: resolution })
+        const containerFps = modal.fmtFps(modal.rawProp("container-fps"))
+        if (containerFps)
+            videoRows.push({ k: "Container FPS", v: containerFps })
+        const measuredFps = modal.fmtFps(modal.rawProp("estimated-vf-fps"))
+        if (measuredFps)
+            videoRows.push({ k: "Measured FPS", v: measuredFps })
+        const videoCodec = modal.currentTrackCodec("video")
+        if (videoCodec)
+            videoRows.push({ k: "Video codec", v: videoCodec })
+        const videoProfile = modal.currentTrackProfile("video")
+        if (videoProfile)
+            videoRows.push({ k: "Video profile", v: videoProfile })
+        const pixelFormat = modal.rawProp("video-params/pixelformat")
+        if (validValue(pixelFormat))
+            videoRows.push({ k: "Pixel format", v: String(pixelFormat) })
+        const videoBitrate = modal.fmtBitrate(modal.rawProp("video-bitrate"))
+        if (videoBitrate)
+            videoRows.push({ k: "Video bitrate", v: videoBitrate })
+        const primaries = modal.friendlyColor(modal.rawProp("video-params/primaries"))
+        if (primaries)
+            videoRows.push({ k: "Primaries", v: primaries })
+        const transfer = modal.friendlyColor(modal.rawProp("video-params/gamma"))
+        if (transfer)
+            videoRows.push({ k: "Transfer", v: transfer })
+        const matrix = modal.friendlyColor(modal.rawProp("video-params/colormatrix"))
+        if (matrix)
+            videoRows.push({ k: "Color matrix", v: matrix })
+        const range = modal.friendlyColor(modal.rawProp("video-params/colorlevels"))
+        if (range)
+            videoRows.push({ k: "Color range", v: range })
+        const rotation = Number(modal.rawProp("video-params/rotate"))
+        if (isFinite(rotation) && rotation !== 0)
+            videoRows.push({ k: "Rotation", v: Math.round(rotation) + "\u00b0" })
+        const hwdecRaw = modal.rawProp("hwdec-current")
+        if (validValue(hwdecRaw)) {
+            const hw = String(hwdecRaw).toLowerCase() === "no"
+                ? "Software" : String(hwdecRaw)
+            videoRows.push({ k: "HW decoding", v: hw })
+        }
+        if (videoRows.length > 0)
+            sections.push({ title: "Video", rows: videoRows })
+
+        const audioTracks = modal.trackRows("audio")
+        const selectedAudio = modal.selectedTrackIn(audioTracks)
+        const audioRows = []
+        if (selectedAudio)
+            audioRows.push({ k: "Track", v: modal.trackIdentity(selectedAudio, "Audio") })
+        const audioCodec = modal.currentTrackCodec("audio")
+        if (audioCodec)
+            audioRows.push({ k: "Audio codec", v: audioCodec })
+        const audioProfile = modal.currentTrackProfile("audio")
+        if (audioProfile)
+            audioRows.push({ k: "Audio profile", v: audioProfile })
+        const channels = modal.fmtChannels()
+        if (channels)
+            audioRows.push({ k: "Channels", v: channels })
+        const sampleRate = modal.fmtSampleRate(modal.rawProp("audio-params/samplerate"))
+        if (sampleRate)
+            audioRows.push({ k: "Sample rate", v: sampleRate })
+        const audioBitrate = modal.fmtBitrate(modal.rawProp("audio-bitrate"))
+        if (audioBitrate)
+            audioRows.push({ k: "Audio bitrate", v: audioBitrate })
+        if (audioTracks.length > 1) {
+            for (let i = 0; i < audioTracks.length; i++) {
+                audioRows.push({ k: "Audio " + (i + 1),
+                    v: modal.trackDescription(audioTracks[i], true, "Audio") })
+            }
+        }
+        if (audioRows.length > 0)
+            sections.push({ title: "Audio", rows: audioRows })
+
+        const subTracks = modal.trackRows("sub")
+        const selectedSub = modal.selectedTrackIn(subTracks)
+        const subRows = []
+        if (selectedSub) {
+            subRows.push({ k: "Selected",
+                v: modal.trackDescription(selectedSub, false, "Subtitle") })
+        } else {
+            subRows.push({ k: "Selected",
+                v: subTracks.length > 0
+                    ? "Off \u00b7 " + subTracks.length
+                        + (subTracks.length === 1
+                            ? " track available" : " tracks available")
+                    : "None" })
+        }
+        const subBitrate = modal.fmtBitrate(modal.rawProp("sub-bitrate"))
+        if (subBitrate)
+            subRows.push({ k: "Subtitle bitrate", v: subBitrate })
+        if (subTracks.length > 0 && (subTracks.length > 1 || !selectedSub)) {
+            for (let j = 0; j < subTracks.length; j++) {
+                subRows.push({ k: "Track " + (j + 1),
+                    v: modal.trackDescription(subTracks[j], true, "Subtitle") })
+            }
+        }
+        sections.push({ title: "Subtitles", rows: subRows })
+
+        return sections
+    }
+
+    // Refresh the info popup through a stable ListModel. Live values (speed,
+    // cache, bitrate, ...) are updated in place so the Repeater keeps its
+    // delegates and the Flickable does not jump back to the top every second.
+    // Only a structural change (file/track list) rebuilds the rows.
+    function refreshInfoDetails() {
+        if (!modal.infoOpen) return
+        const sections = modal.detailSections()
+        const flat = []
+        for (let si = 0; si < sections.length; si++) {
+            const sec = sections[si]
+            flat.push({
+                entryKind: "header",
+                entryTitle: sec.title,
+                entryKey: "",
+                entryValue: "",
+                entryTop: si > 0
+            })
+            for (let ri = 0; ri < sec.rows.length; ri++) {
+                const row = sec.rows[ri]
+                flat.push({
+                    entryKind: "row",
+                    entryTitle: "",
+                    entryKey: row.k,
+                    entryValue: row.v,
+                    entryTop: false
+                })
+            }
+        }
+
+        let sameShape = flat.length === infoModel.count
+        if (sameShape) {
+            for (let i = 0; i < flat.length; i++) {
+                const m = infoModel.get(i)
+                if (!m || m.entryKind !== flat[i].entryKind
+                        || m.entryTitle !== flat[i].entryTitle
+                        || m.entryKey !== flat[i].entryKey
+                        || m.entryTop !== flat[i].entryTop) {
+                    sameShape = false
+                    break
+                }
+            }
+        }
+
+        if (!sameShape) {
+            const oldY = infoScroll.contentY
+            infoModel.clear()
+            for (let k = 0; k < flat.length; k++) infoModel.append(flat[k])
+            Qt.callLater(function () {
+                const maxY = Math.max(0, infoScroll.contentHeight - infoScroll.height)
+                infoScroll.contentY = Math.max(0, Math.min(oldY, maxY))
+            })
+            return
+        }
+
+        for (let j = 0; j < flat.length; j++) {
+            if (flat[j].entryKind !== "row") continue
+            if (infoModel.get(j).entryValue !== flat[j].entryValue)
+                infoModel.setProperty(j, "entryValue", flat[j].entryValue)
+        }
+    }
+
     function frameStep(command) {
         if (bottomControls.castViewActive || !playerLoader.item) return
         playerLoader.item.command([command])
@@ -1289,11 +1760,37 @@ Popup {
     // wires it to the page stack so the modal cannot reach the stack itself.
     signal openDownloadsPage()
 
+    ListModel {
+        id: infoModel
+    }
+
     Timer {
         interval: 1000
         repeat: true
         running: modal.infoOpen && modal.stage === "play"
-        onTriggered: modal.infoTick++
+        onTriggered: {
+            modal.infoTick++
+            modal.refreshInfoDetails()
+        }
+    }
+
+
+    function rawProp(name) {
+        const p = playerLoader.item
+        if (!p || !p.getProperty) return undefined
+        try {
+            return p.getProperty(name)
+        } catch (e) {
+            return undefined
+        }
+    }
+
+    function validValue(v) {
+        if (v === undefined || v === null) return false
+        const s = String(v).trim()
+        if (s.length === 0 || s === "\u2014") return false
+        const low = s.toLowerCase()
+        return low !== "unknown" && low !== "unavailable" && low !== "none"
     }
 
     function prop(name) {
@@ -4893,28 +5390,51 @@ Popup {
                             anchors.margins: 14
                             anchors.topMargin: 70
                             z: 15
-                            radius: 8
-                            width: 300
-                            implicitHeight: infoCol.implicitHeight + 24
+                            radius: 12
+                            color: Theme.playerPanel
+                            width: Math.min(390, Math.max(180,
+                                (parent ? parent.width : 390) - 28))
+                            readonly property real maxHeight: parent
+                                ? Math.max(180, parent.height - 70 - 24) : 420
+                            implicitHeight: Math.min(maxHeight, infoCol.implicitHeight + 24)
+                            height: implicitHeight
+                            onVisibleChanged: {
+                                if (visible) {
+                                    infoScroll.contentY = 0
+                                    modal.refreshInfoDetails()
+                                }
+                            }
+
+                            // Swallow wheel over the card padding/header so it
+                            // never falls through to the video volume handler.
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.NoButton
+                                onWheel: function (wheel) { wheel.accepted = true }
+                            }
 
                             ColumnLayout {
                                 id: infoCol
-                                anchors.fill: parent
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
                                 anchors.margins: 12
-                                spacing: 4
+                                spacing: 6
 
                                 RowLayout {
+                                    id: infoHeader
                                     Layout.fillWidth: true
+                                    spacing: 8
                                     Text {
                                         Layout.fillWidth: true
-                                        text: "Video details"
-                                        color: Theme.ink
+                                        text: "Media details"
+                                        color: Theme.onArtwork
                                         font.pixelSize: 12
                                         font.bold: true
                                     }
                                     Text {
                                         text: "\u2715"
-                                        color: infoCloseMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                                        color: infoCloseMouse.containsMouse ? Theme.accent : Theme.onArtworkMuted
                                         font.pixelSize: 13
                                         MouseArea {
                                             id: infoCloseMouse
@@ -4926,39 +5446,77 @@ Popup {
                                     }
                                 }
 
-                                Repeater {
-                                    model: {
-                                        const _ = modal.infoTick
-                                        return [
-                                            { k: "Resolution", v: modal.videoSize() },
-                                            { k: "Container FPS", v: modal.prop("container-fps") },
-                                            { k: "Video codec", v: modal.prop("video-codec") },
-                                            { k: "Pixel format", v: modal.prop("video-format") },
-                                            { k: "Audio codec", v: modal.prop("audio-codec") },
-                                            { k: "Audio channels", v: modal.prop("audio-params/channel-count") },
-                                            { k: "Sample rate", v: modal.prop("audio-params/samplerate") },
-                                            { k: "HW decoding", v: modal.prop("hwdec-current") },
-                                            { k: "Video bitrate", v: modal.prop("video-bitrate") },
-                                            { k: "Audio bitrate", v: modal.prop("audio-bitrate") }
-                                        ]
-                                    }
-                                    delegate: RowLayout {
-                                        required property var modelData
-                                        Layout.fillWidth: true
-                                        spacing: 8
-                                        Text {
-                                            text: modelData.k
-                                            color: Theme.inkFaint
-                                            font.pixelSize: 11
-                                            Layout.preferredWidth: 110
+                                Flickable {
+                                    id: infoScroll
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: Math.min(infoBody.implicitHeight,
+                                        Math.max(60, infoCard.maxHeight - 24
+                                            - infoHeader.implicitHeight - 6))
+                                    contentWidth: width
+                                    contentHeight: infoBody.implicitHeight
+                                    clip: true
+                                    boundsBehavior: Flickable.DragAndOvershootBounds
+                                    flickableDirection: Flickable.VerticalFlick
+
+                                    // Always consume wheel events so they never fall
+                                    // through to the player's volume handler.
+                                    WheelHandler {
+                                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                        blocking: true
+                                        onWheel: function (wheel) {
+                                            modal.scrollWithOverscroll(infoScroll, wheel)
                                         }
-                                        Text {
-                                            text: modelData.v
-                                            color: Theme.ink
-                                            font.pixelSize: 11
-                                            font.family: "monospace"
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
+                                    }
+
+                                    ColumnLayout {
+                                        id: infoBody
+                                        width: infoScroll.width
+                                        spacing: 3
+
+                                        Repeater {
+                                            model: infoModel
+                                            delegate: ColumnLayout {
+                                                id: infoEntry
+                                                required property string entryKind
+                                                required property string entryTitle
+                                                required property string entryKey
+                                                required property string entryValue
+                                                required property bool entryTop
+                                                Layout.fillWidth: true
+                                                Layout.topMargin: entryTop ? 9 : 0
+                                                spacing: 3
+
+                                                Text {
+                                                    visible: infoEntry.entryKind === "header"
+                                                    text: infoEntry.entryTitle
+                                                    color: Theme.accent
+                                                    font.pixelSize: 10
+                                                    font.bold: true
+                                                    font.letterSpacing: 0.4
+                                                }
+
+                                                RowLayout {
+                                                    visible: infoEntry.entryKind === "row"
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+
+                                                    Text {
+                                                        text: infoEntry.entryKey
+                                                        color: Theme.onArtworkFaint
+                                                        font.pixelSize: 11
+                                                        Layout.preferredWidth: 112
+                                                        Layout.alignment: Qt.AlignTop
+                                                    }
+                                                    Text {
+                                                        text: infoEntry.entryValue
+                                                        color: Theme.onArtwork
+                                                        font.pixelSize: 11
+                                                        font.family: "monospace"
+                                                        wrapMode: Text.Wrap
+                                                        Layout.fillWidth: true
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
