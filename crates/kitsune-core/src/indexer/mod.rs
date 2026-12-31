@@ -24,6 +24,7 @@ pub mod query;
 pub mod rank;
 pub mod similar;
 pub mod traits;
+pub mod update;
 pub mod wasm;
 
 pub use cache::ReleaseCache;
@@ -39,8 +40,8 @@ pub use similar::pick_similar_next;
 pub use traits::{Indexer, IndexerError};
 pub use wasm::WasmIndexer;
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::types::{Release, ReleasePreference};
 
@@ -198,63 +199,105 @@ pub fn refine(
 /// Lives here rather than in a frontend so both the Tauri and Qt apps search
 /// the same indexer set with the same fan-out.
 pub struct IndexerRegistry {
-    indexers: Vec<Arc<dyn Indexer>>,
+    /// Behind a lock so an updated extension can be swapped in while running.
+    indexers: RwLock<Vec<Arc<dyn Indexer>>>,
+}
+
+/// Where extensions are installed.
+pub fn extensions_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kitsune")
+        .join("extensions")
+}
+
+/// The built-in source plus the extensions in `dir`. One that fails to load is
+/// logged and skipped. One named `nyaa` replaces the built-in.
+fn load_indexers(dir: &Path) -> Vec<Arc<dyn Indexer>> {
+    let mut folders: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        // `.` folders are the updater's work in progress.
+        .filter(|path| {
+            path.is_dir()
+                && !path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
+        .collect();
+    folders.sort();
+
+    let mut indexers: Vec<Arc<dyn Indexer>> = Vec::new();
+    for folder in folders {
+        match WasmIndexer::load(&folder) {
+            Ok(extension) if indexers.iter().any(|i| i.name() == extension.name()) => {
+                tracing::warn!("skipping duplicate extension in {}", folder.display());
+            }
+            Ok(extension) => indexers.push(Arc::new(extension)),
+            Err(error) => {
+                tracing::warn!("skipping extension {}: {error}", folder.display());
+            }
+        }
+    }
+    if !indexers.iter().any(|i| i.name() == "nyaa") {
+        indexers.insert(0, Arc::new(NyaaIndexer::new()));
+    }
+    indexers
 }
 
 impl IndexerRegistry {
     /// A registry holding one Nyaa indexer.
     pub fn new() -> Self {
-        Self {
-            indexers: vec![Arc::new(NyaaIndexer::new())],
-        }
+        Self::with_indexers(vec![Arc::new(NyaaIndexer::new())])
     }
 
     /// The built-in source plus every extension in the user's data directory.
     pub fn load() -> Self {
-        let dir = dirs::data_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("kitsune")
-            .join("extensions");
-        Self::load_from(&dir)
+        Self::load_from(&extensions_dir())
     }
 
-    /// As [`Self::load`], from a given directory. An extension that fails to
-    /// load is logged and skipped. One named `nyaa` replaces the built-in.
+    /// As [`Self::load`], from a given directory.
     pub fn load_from(dir: &Path) -> Self {
-        let mut folders: Vec<_> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-        folders.sort();
+        Self::with_indexers(load_indexers(dir))
+    }
 
-        let mut indexers: Vec<Arc<dyn Indexer>> = Vec::new();
-        for folder in folders {
-            match WasmIndexer::load(&folder) {
-                Ok(extension) if indexers.iter().any(|i| i.name() == extension.name()) => {
-                    tracing::warn!("skipping duplicate extension in {}", folder.display());
-                }
-                Ok(extension) => indexers.push(Arc::new(extension)),
-                Err(error) => {
-                    tracing::warn!("skipping extension {}: {error}", folder.display());
-                }
+    /// Replace the set with what `dir` holds now. Searches already running
+    /// keep the set they started with.
+    pub fn reload(&self, dir: &Path) {
+        let fresh = load_indexers(dir);
+        *self
+            .indexers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = fresh;
+    }
+
+    /// Fetch newer extensions and, if any arrived, start using them.
+    pub async fn update(&self, index_url: &str) {
+        let dir = extensions_dir();
+        match update::update_extensions(index_url, &dir).await {
+            Ok(updated) if !updated.is_empty() => {
+                tracing::info!("updated extensions: {}", updated.join(", "));
+                self.reload(&dir);
             }
+            Ok(_) => {}
+            Err(error) => tracing::warn!("extension update check failed: {error}"),
         }
-        if !indexers.iter().any(|i| i.name() == "nyaa") {
-            indexers.insert(0, Arc::new(NyaaIndexer::new()));
-        }
-        Self { indexers }
     }
 
     /// A registry over an explicit set, for tests.
     pub fn with_indexers(indexers: Vec<Arc<dyn Indexer>>) -> Self {
-        Self { indexers }
+        Self {
+            indexers: RwLock::new(indexers),
+        }
     }
 
-    /// The indexers, in search order.
-    pub fn indexers(&self) -> &[Arc<dyn Indexer>] {
-        &self.indexers
+    /// The indexers, in search order, as they are right now.
+    pub fn indexers(&self) -> Vec<Arc<dyn Indexer>> {
+        self.indexers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -679,6 +722,29 @@ mod tests {
         )
         .await
         .expect("the searches must overlap");
+    }
+
+    #[test]
+    fn reload_picks_up_a_new_extension_and_ignores_staging_folders() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let registry = IndexerRegistry::load_from(dir.path());
+        let names = |r: &IndexerRegistry| -> Vec<String> {
+            r.indexers().iter().map(|i| i.name().to_string()).collect()
+        };
+        assert_eq!(names(&registry), ["nyaa"]);
+
+        for (folder, id) in [("demo", "demo"), (".other.new", "other")] {
+            let path = dir.path().join(folder);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("extension.wasm"), b"\0asm\x01\0\0\0").unwrap();
+            let manifest = format!(
+                r#"{{"id":"{id}","name":"x","version":"1.0.0","api_version":1,"allowed_hosts":[]}}"#
+            );
+            std::fs::write(path.join("manifest.json"), manifest).unwrap();
+        }
+        registry.reload(dir.path());
+
+        assert_eq!(names(&registry), ["nyaa", "demo"]);
     }
 
     #[test]

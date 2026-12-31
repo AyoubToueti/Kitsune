@@ -1,0 +1,62 @@
+name: publish extensions
+
+# Publishes to the `extensions` release, which the app checks at startup.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "extensions/**"
+      - "crates/kitsune-ext-api/**"
+      - "scripts/publish-extensions.py"
+      - ".github/workflows/extensions.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-extensions
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build every extension
+        run: |
+          for dir in extensions/*/; do
+            (cd "$dir" && cargo build --locked --release --target wasm32-unknown-unknown)
+          done
+
+      # A pre-release is never `releases/latest`, which the app updater reads.
+      - name: Ensure the release exists
+        run: |
+          gh release view extensions >/dev/null 2>&1 ||
+            gh release create extensions --prerelease --title "Extensions" \
+              --notes "Downloaded by the app. Not an app release."
+
+      - name: Build the index
+        run: |
+          # No previous index is normal the first time only.
+          if gh release view extensions --json assets --jq '.assets[].name' | grep -qx index.json; then
+            gh release download extensions --pattern index.json --dir previous
+          fi
+          scripts/publish-extensions.py dist \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/extensions" \
+            previous/index.json
+
+      # Modules first, so the index never points at a file that is not there.
+      - name: Upload
+        run: |
+          shopt -s nullglob
+          for wasm in dist/*.wasm; do
+            gh release upload extensions "$wasm" --clobber
+          done
+          gh release upload extensions dist/index.json --clobber

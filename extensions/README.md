@@ -9,6 +9,20 @@ The data dir is `~/.local/share` on Linux and `%APPDATA%` on Windows. They are
 loaded at startup. An extension with the id `nyaa` replaces the built-in Nyaa
 source.
 
+## Updates
+
+At startup the app reads `index.json` from the repository's `extensions`
+release and installs anything missing or newer. To ship a fix, change the
+extension, **raise `version` in its `manifest.json`**, and push to `main`;
+`.github/workflows/extensions.yml` does the rest. Without a new version nothing
+is published.
+
+Anyone who can push to `main` or edit releases can therefore run extension code
+on users' machines, inside the sandbox below.
+
+Set `KITSUNE_EXTENSION_INDEX=off` while working on an extension locally, or the
+published copy may replace yours if its version is higher.
+
 ## Build and install the Nyaa extension (Linux)
 
     rustup target add wasm32-unknown-unknown

@@ -155,7 +155,7 @@ impl WasmIndexer {
     }
 }
 
-fn validate(manifest: &Manifest) -> Result<(), String> {
+pub(super) fn validate(manifest: &Manifest) -> Result<(), String> {
     if manifest.api_version != API_VERSION {
         return Err(format!(
             "needs extension API {}, this app has {API_VERSION}",

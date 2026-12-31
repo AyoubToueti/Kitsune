@@ -1340,6 +1340,7 @@ use kitsune_core::downloads::{
     remove_download_cache, save_cached_torrent, torrent_cache_root, DownloadPriority,
     DownloadRecord, DownloadStatus, DownloadsStore, QueueAction,
 };
+use kitsune_core::indexer::update::index_url;
 use kitsune_core::indexer::{
     download_to, probe_rank, probe_releases_standalone, rank, HealthBadge, IndexerRegistry,
     ProbeOutcome, ReleaseCache, ReleaseRequest, SearchMode,
@@ -1685,6 +1686,14 @@ impl Default for BackendRust {
             media_list.clone(),
         ));
 
+        // Searches use the installed extensions until the update finishes.
+        // Tests stay offline.
+        let indexers = Arc::new(IndexerRegistry::load());
+        if let Some(url) = index_url().filter(|_| !cfg!(test)) {
+            let indexers = Arc::clone(&indexers);
+            runtime.spawn(async move { indexers.update(&url).await });
+        }
+
         Self {
             runtime: Arc::new(runtime),
             provider,
@@ -1711,7 +1720,7 @@ impl Default for BackendRust {
             cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
             clear_logos: Arc::new(ClearLogoService::new()),
-            indexers: Arc::new(IndexerRegistry::load()),
+            indexers,
             releases: Arc::new(ReleaseCache::new()),
             // A bad client build is not worth failing startup over: it needs
             // a TLS backend, which is present in every shipped build, so a
@@ -3278,7 +3287,7 @@ impl qobject::Backend {
             // A cache hit answers immediately; `force` (Retry) always searches.
             let found = releases
                 .search(
-                    indexers.indexers(),
+                    &indexers.indexers(),
                     &request,
                     &preference,
                     ttl::RELEASES,
@@ -3350,7 +3359,7 @@ impl qobject::Backend {
             // similarity pass still leaves the normal list ready to show.
             let found = releases
                 .search(
-                    indexers.indexers(),
+                    &indexers.indexers(),
                     &request,
                     &preference,
                     ttl::RELEASES,

@@ -53,3 +53,21 @@ pub struct RawRelease {
     #[serde(default)]
     pub trusted: bool,
 }
+
+/// The list of published extensions the app updates from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Index {
+    pub extensions: Vec<IndexEntry>,
+}
+
+/// One published extension. The manifest travels in the index, so a site that
+/// moves to a new domain needs no app release either.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexEntry {
+    /// `version` must be semantic (`1.2.3`): only a newer one is installed.
+    pub manifest: Manifest,
+    /// Where to download `extension.wasm`.
+    pub url: String,
+    /// Hex SHA-256 of that file.
+    pub sha256: String,
+}
