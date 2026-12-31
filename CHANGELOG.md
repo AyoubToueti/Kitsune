@@ -2,6 +2,39 @@
 
 All notable changes to Kitsune, generated from the git history. v1.0.0 is the first public release, so it covers both the original Tauri/SvelteKit era and the Qt6/QML rewrite; the backend is the same throughout.
 
+## 1.7.0 (2026-12-31)
+
+### Features
+
+**player**
+
+- show anime title logos on episode loading screen ([44b7db4](https://github.com/AyoubToueti/Kitsune/commit/44b7db41b7e65ceb7072dba9b6185405d0e82c65), 2026-12-30)
+- add subtitle theming and customization ([4fc0784](https://github.com/AyoubToueti/Kitsune/commit/4fc0784cadf6373353787ac32859bfc7ab9129f7), 2026-12-30)
+- restyle player chrome and windowed layout ([88eea58](https://github.com/AyoubToueti/Kitsune/commit/88eea58d4f9bff946f1309ba3787b6c8c5967e0e), 2026-12-30)
+- expand and stabilize media details popup ([8f663b4](https://github.com/AyoubToueti/Kitsune/commit/8f663b4be58261a3617102565d7e716c75b7849b), 2026-12-30)
+- add rubber-band overscroll scrolling ([c017024](https://github.com/AyoubToueti/Kitsune/commit/c0170248fde5e13c570c68aba59c7b8a4fac0027), 2026-12-30)
+- add frame and chapter stepping shortcuts ([cf2bf59](https://github.com/AyoubToueti/Kitsune/commit/cf2bf59ee782cb09b1cd4dd06bd01331fba0c7cf), 2026-12-30)
+- add quick audio, subtitle and speed panels ([e52ede5](https://github.com/AyoubToueti/Kitsune/commit/e52ede5e134ba0018399d05d75a5674958cc2166), 2026-12-30)
+- combine episode and file drawer ([efd4db9](https://github.com/AyoubToueti/Kitsune/commit/efd4db9fd0e805b8a9b973fb90ce3d0f1550e154), 2026-12-30)
+
+**core**
+
+- resolve transparent anime title logos ([17849d7](https://github.com/AyoubToueti/Kitsune/commit/17849d72667197e745f974a08131fb9d318b226c), 2026-12-30)
+
+### Fixes
+
+**player**
+
+- release RAM buffers on transitions and seeks ([ecb196c](https://github.com/AyoubToueti/Kitsune/commit/ecb196c157697e6116a9cbece54dd8232a3803e7), 2026-12-31)
+- exit fullscreen with the close button ([53c0367](https://github.com/AyoubToueti/Kitsune/commit/53c036719a52896c8264eaad7335a78c033bb1bd), 2026-12-30)
+- detect seek and cache rebuffering ([8f8660e](https://github.com/AyoubToueti/Kitsune/commit/8f8660ec0fdc9c8480be571bcb48a797387be914), 2026-12-30)
+- harden episode loading and chapter matching ([a4cdfc6](https://github.com/AyoubToueti/Kitsune/commit/a4cdfc6dc2ea66aac75c1923d18708433de2649b), 2026-12-30)
+
+**general**
+
+- preserve Continue Watching progress and resume flow ([0037969](https://github.com/AyoubToueti/Kitsune/commit/0037969ead0e98caaed481a0a56cfc0ef2545a19), 2026-12-30)
+
+
 ## 1.6.0 (2026-12-26)
 
 ### Features
