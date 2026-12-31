@@ -147,6 +147,7 @@ mod tests {
         Release {
             title: format!("release-{resolution:?}-{source:?}-{seeders}"),
             indexer: "nyaa".into(),
+            sources: Vec::new(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,

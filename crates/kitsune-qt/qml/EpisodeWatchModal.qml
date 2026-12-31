@@ -54,6 +54,10 @@ Popup {
 
     property string releaseMode: "episodes"
     property string releaseQuery: ""
+    // "" shows every source.
+    property string sourceFilter: ""
+    // Sources that did not answer the current search.
+    property var failedSources: []
     property var resolutionFilter: []
     property var badges: ({})
 
@@ -2541,6 +2545,8 @@ Popup {
         modal.releaseMagnet = ""
         modal.releaseQuery = ""
         modal.resolutionFilter = []
+        modal.sourceFilter = ""
+        modal.failedSources = []
         modal.releaseSortKey = "match"
         modal.releaseSortDesc = true
         modal.stage = "releases"
@@ -2700,6 +2706,8 @@ Popup {
         modal.releaseMagnet = ""
         modal.releaseQuery = ""
         modal.resolutionFilter = []
+        modal.sourceFilter = ""
+        modal.failedSources = []
         modal.releaseMode = "episodes"
         modal.episodeThumbnail = data.coverImage || ""
         modal.animeBanner = data.bannerImage || data.coverImage || ""
@@ -3249,9 +3257,31 @@ Popup {
         return order.filter(function (r) { return seen[r] })
     }
 
+    function sourceName(id) {
+        const known = { "nyaa": "Nyaa", "nekobt": "nekoBT", "subsplease": "SubsPlease" }
+        return known[id] || id
+    }
+
+    // The "All" chip, then one per source with how many releases it listed.
+    // Empty when there is only one source, where filtering means nothing.
+    function sourceOptions() {
+        const counts = {}
+        for (const r of modal.releases) {
+            for (const id of (r.sources || [])) counts[id] = (counts[id] || 0) + 1
+        }
+        const ids = Object.keys(counts).sort()
+        if (ids.length < 2) return []
+        return [{ "id": "", "label": "All " + modal.releases.length }].concat(
+            ids.map(function (id) {
+                return { "id": id, "label": modal.sourceName(id) + " " + counts[id] }
+            }))
+    }
+
     function visibleReleases() {
         const needle = modal.releaseQuery.trim().toLowerCase()
         const filtered = modal.releases.filter(function (r) {
+            if (modal.sourceFilter !== ""
+                && (r.sources || []).indexOf(modal.sourceFilter) < 0) return false
             if (needle !== "" && r.title.toLowerCase().indexOf(needle) < 0) return false
             if (modal.resolutionFilter.length > 0
                 && modal.resolutionFilter.indexOf(r.resolution) < 0) return false
@@ -3349,6 +3379,8 @@ Popup {
         error = ""
         releases = []
         badges = ({})
+        sourceFilter = ""
+        failedSources = []
         modal.backend.searchReleases(
             modal.searchTag,
             JSON.stringify(titles),
@@ -3729,6 +3761,11 @@ Popup {
             if (modal.autoPlay && modal.releases.length > 0) {
                 modal.pickRelease(modal.releases[0])
             }
+        }
+
+        function onSourcesFailed(tag, json) {
+            if (tag !== modal.searchTag) return
+            modal.failedSources = JSON.parse(json) || []
         }
 
         function onReleasesFailed(tag, message) {
@@ -4543,6 +4580,46 @@ Popup {
                     // file/stream failures, and Retry means nothing there. An
                     // empty result set counts as a failed search, so either way
                     // the primary button forces a real search.
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: modal.stage === "releases" && !modal.searching
+                            && modal.failedSources.length > 0
+                        implicitHeight: failedRow.implicitHeight + 14
+                        radius: 8
+                        color: "#26f5a524"
+                        border.width: 1
+                        border.color: "#80f5a524"
+
+                        RowLayout {
+                            id: failedRow
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            spacing: 10
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: modal.failedSources.map(modal.sourceName).join(", ")
+                                    + " did not answer."
+                                color: Theme.ink
+                                font.pixelSize: 12
+                                wrapMode: Text.WordWrap
+                            }
+                            Text {
+                                text: "Retry"
+                                color: Theme.accent
+                                font.pixelSize: 12
+                                font.bold: true
+                                MouseArea {
+                                    anchors.fill: parent
+                                    anchors.margins: -8
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.search(true)
+                                }
+                            }
+                        }
+                    }
+
                     ErrorState {
                         // A search that found nothing is not a failure: `kind`
                         // is left to `failureMessage`, which maps "No ... found"
@@ -4587,6 +4664,40 @@ Popup {
                                 border.color: releaseFilter.activeFocus ? Theme.accent : Theme.glassBorder
                             }
                             onTextChanged: modal.releaseQuery = text
+                        }
+
+                        Flow {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: childrenRect.height
+                            visible: sourceChips.count > 0
+                            spacing: 6
+                            Repeater {
+                                id: sourceChips
+                                model: modal.sourceOptions()
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    readonly property bool active: modal.sourceFilter === modelData.id
+                                    radius: 12
+                                    color: active ? Theme.accent : Theme.glassFillSubtle
+                                    border.width: 1
+                                    border.color: active ? Theme.accent : Theme.glassBorder
+                                    implicitWidth: sourceLabel.implicitWidth + 22
+                                    implicitHeight: 24
+
+                                    Text {
+                                        id: sourceLabel
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: active ? "white" : Theme.inkMuted
+                                        font.pixelSize: 11
+                                    }
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: modal.sourceFilter = modelData.id
+                                    }
+                                }
+                            }
                         }
 
                         Flow {
@@ -4815,6 +4926,32 @@ Popup {
                                     }
                                     Row {
                                         spacing: 6
+                                        // Best match, then where it was listed.
+                                        Repeater {
+                                            model: (modal.releases.length > 0
+                                                && releaseCard.modelData.magnetUri === modal.releases[0].magnetUri
+                                                ? ["Best match"] : [])
+                                                .concat((releaseCard.modelData.sources || [])
+                                                    .map(modal.sourceName))
+                                            delegate: Rectangle {
+                                                required property string modelData
+                                                radius: 5
+                                                color: modelData === "Best match"
+                                                    ? Theme.accent : "transparent"
+                                                border.width: 1
+                                                border.color: Theme.accent
+                                                implicitWidth: tagText.implicitWidth + 12
+                                                implicitHeight: 18
+                                                Text {
+                                                    id: tagText
+                                                    anchors.centerIn: parent
+                                                    text: modelData
+                                                    color: modelData === "Best match"
+                                                        ? "white" : Theme.ink
+                                                    font.pixelSize: 10
+                                                }
+                                            }
+                                        }
                                         Repeater {
                                             model: {
                                                 const out = []

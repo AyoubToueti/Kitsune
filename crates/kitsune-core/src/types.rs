@@ -880,6 +880,9 @@ pub struct Release {
     /// The source's id, such as `nyaa`. A string because extensions add
     /// sources at runtime.
     pub indexer: String,
+    /// Every source that listed this torrent. Empty outside a combined search.
+    #[serde(default)]
+    pub sources: Vec<String>,
     /// Full magnet URI, validated by the indexer layer.
     pub magnet_uri: String,
     /// Direct `.torrent` download URL, when the indexer exposed one.

@@ -1097,6 +1097,12 @@ pub mod qobject {
 
         // --- Release / torrent results ---------------------------------------
 
+        /// The sources that did not answer a release search, as a JSON array
+        /// of ids. Emitted just before `releasesReady` with the same tag.
+        #[qsignal]
+        #[cxx_name = "sourcesFailed"]
+        fn sources_failed(self: Pin<&mut Self>, tag: QString, json: QString);
+
         #[qsignal]
         #[cxx_name = "releasesReady"]
         fn releases_ready(self: Pin<&mut Self>, tag: QString, json: QString);
@@ -3312,10 +3318,17 @@ impl qobject::Backend {
                 .await
                 .unwrap_or_default();
 
-            let json = serde_json::to_string(&found).unwrap_or_else(|_| "[]".into());
+            let failed = serde_json::to_string(&found.failed).unwrap_or_else(|_| "[]".into());
+            let json = serde_json::to_string(&found.releases).unwrap_or_else(|_| "[]".into());
             let tag = QString::from(&tag);
-            let _ =
-                qt_thread.queue(move |qobject| qobject.releases_ready(tag, QString::from(&json)));
+            // Both in one closure, so no other search can land between them.
+            // The failures go first: the popup reads them with the list.
+            let _ = qt_thread.queue(move |mut qobject| {
+                qobject
+                    .as_mut()
+                    .sources_failed(tag.clone(), QString::from(&failed));
+                qobject.releases_ready(tag, QString::from(&json));
+            });
         });
     }
 
@@ -3382,7 +3395,8 @@ impl qobject::Backend {
                     false,
                 )
                 .await
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .releases;
 
             let picked = kitsune_core::indexer::pick_similar_next(
                 &reference,

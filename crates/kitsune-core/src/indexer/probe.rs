@@ -2026,6 +2026,7 @@ mod tests {
         crate::types::Release {
             title: title.to_string(),
             indexer: "nyaa".into(),
+            sources: Vec::new(),
             magnet_uri: magnet.to_string(),
             torrent_url: None,
             info_hash: None,

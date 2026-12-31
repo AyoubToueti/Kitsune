@@ -186,6 +186,7 @@ pub fn item_to_release(item: &NyaaItem) -> Option<Release> {
     Some(Release {
         title: item.title.clone(),
         indexer: "nyaa".into(),
+        sources: Vec::new(),
         magnet_uri: magnet.uri,
         torrent_url: if item.torrent_url.is_empty() {
             None

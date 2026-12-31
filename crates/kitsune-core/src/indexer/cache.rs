@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use super::probe_rank::ProbeOutcome;
 use super::traits::IndexerError;
-use super::{search_all, Indexer, ReleaseRequest};
+use super::{search_all, Indexer, ReleaseRequest, SearchOutcome};
 use crate::providers::cache::TtlCache;
 use crate::types::{Release, ReleasePreference};
 
@@ -63,7 +63,7 @@ fn probe_key(releases: &[Release]) -> String {
 /// The two caches share a key scheme for searches but the probe cache is keyed
 /// by the list itself, since a probe call never sees the request that built it.
 pub struct ReleaseCache {
-    releases: TtlCache<Vec<Release>>,
+    releases: TtlCache<SearchOutcome>,
     probes: TtlCache<Vec<ProbeOutcome>>,
 }
 
@@ -100,7 +100,7 @@ impl ReleaseCache {
         preference: &ReleasePreference,
         ttl: Duration,
         force: bool,
-    ) -> Result<Vec<Release>, IndexerError> {
+    ) -> Result<SearchOutcome, IndexerError> {
         let key = release_key(request, preference);
         if force {
             self.releases.invalidate(&key);
@@ -110,13 +110,14 @@ impl ReleaseCache {
             .get_or_load(&key, ttl, || async {
                 // An indexer that fails contributes nothing rather than
                 // failing the search; see `search_all`.
-                Ok::<Vec<Release>, IndexerError>(search_all(indexers, request, preference).await)
+                Ok::<SearchOutcome, IndexerError>(search_all(indexers, request, preference).await)
             })
             .await?;
 
         // An empty list must not stick for the TTL: Retry is the reader's only
-        // way out of it, and it has to do real work.
-        if found.is_empty() {
+        // way out of it, and it has to do real work. Nor may a list with a
+        // source missing, or that source stays missing until it expires.
+        if found.releases.is_empty() || !found.failed.is_empty() {
             self.releases.invalidate(&key);
         }
 
@@ -174,6 +175,7 @@ mod tests {
         Release {
             title: title.to_string(),
             indexer: "nyaa".into(),
+            sources: Vec::new(),
             magnet_uri: format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
             torrent_url: None,
             info_hash: None,
@@ -302,7 +304,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(first.is_empty());
+        assert!(first.releases.is_empty());
         let after_first = calls.load(Ordering::SeqCst);
 
         cache
@@ -320,6 +322,65 @@ mod tests {
             calls.load(Ordering::SeqCst) > after_first,
             "an empty result must be searched again"
         );
+    }
+
+    /// A source that is always down.
+    struct FailingIndexer;
+
+    #[async_trait::async_trait]
+    impl Indexer for FailingIndexer {
+        fn name(&self) -> &str {
+            "broken"
+        }
+
+        async fn search(&self, _query: &str) -> Result<Vec<Release>, IndexerError> {
+            Err(IndexerError::Transport("down".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_source_is_reported_and_not_cached() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let indexers: Vec<Arc<dyn Indexer>> =
+            vec![Arc::new(indexer(&calls)), Arc::new(FailingIndexer)];
+        let cache = ReleaseCache::new();
+        let request = request(5);
+        let preference = ReleasePreference::default();
+        let ttl = Duration::from_secs(60);
+
+        let first = cache
+            .search(&indexers, &request, &preference, ttl, false)
+            .await
+            .unwrap();
+        assert_eq!(first.failed, ["broken"]);
+        assert_eq!(first.releases.len(), 1);
+        let after_first = calls.load(Ordering::SeqCst);
+
+        cache
+            .search(&indexers, &request, &preference, ttl, false)
+            .await
+            .unwrap();
+        assert!(calls.load(Ordering::SeqCst) > after_first);
+    }
+
+    #[tokio::test]
+    async fn a_torrent_on_two_sources_names_both() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct Other(CountingIndexer);
+        #[async_trait::async_trait]
+        impl Indexer for Other {
+            fn name(&self) -> &str {
+                "other"
+            }
+            async fn search(&self, query: &str) -> Result<Vec<Release>, IndexerError> {
+                self.0.search(query).await
+            }
+        }
+        let indexers: Vec<Arc<dyn Indexer>> =
+            vec![Arc::new(indexer(&calls)), Arc::new(Other(indexer(&calls)))];
+        let found = search_all(&indexers, &request(5), &ReleasePreference::default()).await;
+        assert_eq!(found.releases.len(), 1);
+        assert_eq!(found.releases[0].sources, ["counting", "other"]);
     }
 
     #[tokio::test]

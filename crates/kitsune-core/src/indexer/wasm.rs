@@ -235,6 +235,7 @@ fn to_release(id: &str, allowed_hosts: &[String], raw: RawRelease) -> Option<Rel
         parsed: parse_release(&raw.title),
         title: raw.title,
         indexer: id.to_string(),
+        sources: Vec::new(),
         magnet_uri: magnet.uri,
         torrent_url,
         info_hash: magnet.info_hash,

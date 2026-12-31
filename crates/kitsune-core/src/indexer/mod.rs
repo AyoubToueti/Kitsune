@@ -148,8 +148,9 @@ pub async fn search(
 /// output is an order, so doing it afterwards would mean sorting entries
 /// that are about to be thrown away.
 pub fn dedupe(releases: &mut Vec<Release>) {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    releases.retain(|release| {
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    let mut kept: Vec<Release> = Vec::with_capacity(releases.len());
+    for release in releases.drain(..) {
         let key = match release.info_hash.as_deref() {
             Some(hash) if !hash.trim().is_empty() => format!("hash:{}", hash.trim().to_lowercase()),
             _ => format!(
@@ -157,8 +158,22 @@ pub fn dedupe(releases: &mut Vec<Release>) {
                 normalize::normalize(&release.title).to_lowercase()
             ),
         };
-        seen.insert(key)
-    });
+        match seen.get(&key) {
+            // The first copy wins, but remembers who else listed it.
+            Some(&at) => {
+                for source in release.sources {
+                    if !kept[at].sources.contains(&source) {
+                        kept[at].sources.push(source);
+                    }
+                }
+            }
+            None => {
+                seen.insert(key, kept.len());
+                kept.push(release);
+            }
+        }
+    }
+    *releases = kept;
 }
 
 /// Filter and rank an already-fetched set of releases.
@@ -390,6 +405,15 @@ impl Default for IndexerRegistry {
     }
 }
 
+/// What a search across every source came back with.
+#[derive(Debug, Clone, Default)]
+pub struct SearchOutcome {
+    /// One ranked list, each release naming the sources that listed it.
+    pub releases: Vec<Release>,
+    /// Sources that did not answer.
+    pub failed: Vec<String>,
+}
+
 /// Query every indexer concurrently and return one ranked list.
 ///
 /// A failing indexer contributes nothing rather than an error: a single dead
@@ -399,7 +423,7 @@ pub async fn search_all(
     indexers: &[Arc<dyn Indexer>],
     request: &ReleaseRequest,
     preference: &ReleasePreference,
-) -> Vec<Release> {
+) -> SearchOutcome {
     // `join_all` polls every search at once. Awaiting them one at a time would
     // add their delays together.
     let searches = indexers.iter().map(|indexer| async move {
@@ -410,10 +434,19 @@ pub async fn search_all(
     });
 
     let mut merged: Vec<Release> = Vec::new();
+    let mut failed = Vec::new();
     for (name, result) in futures_util::future::join_all(searches).await {
         match result {
-            Ok(mut found) => merged.append(&mut found),
-            Err(error) => tracing::warn!("source {name} failed: {error}"),
+            Ok(mut found) => {
+                for release in &mut found {
+                    release.sources = vec![name.to_string()];
+                }
+                merged.append(&mut found);
+            }
+            Err(error) => {
+                tracing::warn!("source {name} failed: {error}");
+                failed.push(name.to_string());
+            }
         }
     }
     // Two sources may list the same torrent. De-duplication keeps the first,
@@ -425,7 +458,10 @@ pub async fn search_all(
     // puts a better release from the second indexer above a worse one from the
     // first, which per-indexer ranking cannot do.
     rank::rank(&mut merged, preference);
-    merged
+    SearchOutcome {
+        releases: merged,
+        failed,
+    }
 }
 
 #[cfg(test)]
@@ -437,6 +473,7 @@ mod tests {
         Release {
             title: title.to_string(),
             indexer: "nyaa".into(),
+            sources: Vec::new(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,
