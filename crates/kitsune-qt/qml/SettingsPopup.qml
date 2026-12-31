@@ -42,6 +42,7 @@ Popup {
         if (backend) {
             backend.getSettings()
             backend.authStatus()
+            extensionsSection.refresh()
         }
     }
 
@@ -1286,6 +1287,15 @@ Popup {
                             }
                         }
                     }
+                }
+
+                // ===== Extensions =======================================
+                ExtensionsSection {
+                    id: extensionsSection
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 24
+                    Layout.rightMargin: 24
+                    backend: popup.backend
                 }
 
                 // ===== Playback & downloads =============================

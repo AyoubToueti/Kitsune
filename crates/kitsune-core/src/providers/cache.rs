@@ -178,6 +178,13 @@ impl<V: Clone> TtlCache<V> {
         inner.order.retain(|k| k != key);
     }
 
+    /// Forget every key.
+    pub(crate) fn clear(&self) {
+        let mut inner = self.inner.lock().expect("cache poisoned");
+        inner.map.clear();
+        inner.order.clear();
+    }
+
     /// Note `key` as most-recently inserted and evict the oldest if over cap.
     fn touch(&self, key: &str) {
         let mut inner = self.inner.lock().expect("cache poisoned");

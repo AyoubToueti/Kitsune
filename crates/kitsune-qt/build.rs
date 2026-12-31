@@ -27,6 +27,7 @@ fn main() {
             .qml_file("qml/AvailabilityPopup.qml")
             .qml_file("qml/ActionButton.qml")
             .qml_file("qml/SettingsPopup.qml")
+            .qml_file("qml/ExtensionsSection.qml")
             .qml_file("qml/CastHelpPopup.qml")
             .qml_file("qml/CastingOverlay.qml")
             .qml_file("qml/EpisodeWatchModal.qml")

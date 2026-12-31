@@ -11,6 +11,7 @@ use kitsune_ext_api::{Index, IndexEntry, Manifest};
 use semver::Version;
 use sha2::{Digest, Sha256};
 
+use super::manage::{folders, State, BUILT_IN};
 use super::wasm::{validate, WasmIndexer};
 
 /// The `extensions` pre-release on the app's repository.
@@ -32,36 +33,45 @@ pub fn index_url() -> Option<String> {
     }
 }
 
-/// Install every extension in the index that is missing or newer.
-///
-/// Returns the ids that changed. One bad entry is logged and skipped; only a
-/// failure to read the index itself is an error.
-pub async fn update_extensions(index_url: &str, dir: &Path) -> Result<Vec<String>, String> {
-    run(index_url, dir, true).await
-}
-
-async fn run(index_url: &str, dir: &Path, https_only: bool) -> Result<Vec<String>, String> {
-    let client = reqwest::Client::builder()
+fn client(https_only: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         // Also applies to redirects, which GitHub's downloads rely on.
         .https_only(https_only)
         .timeout(Duration::from_secs(60))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
 
-    let bytes = fetch(&client, index_url, MAX_INDEX).await?;
+/// Tests serve the index from a local plain-HTTP mock.
+const HTTPS_ONLY: bool = !cfg!(test);
+
+/// Read the published index.
+pub(super) async fn fetch_index(index_url: &str) -> Result<Vec<IndexEntry>, String> {
+    let bytes = fetch(&client(HTTPS_ONLY)?, index_url, MAX_INDEX).await?;
     let index: Index = serde_json::from_slice(&bytes).map_err(|e| format!("bad index: {e}"))?;
+    Ok(index.extensions)
+}
 
+/// Bring installed extensions up to date, and install the built-in's
+/// replacement unless the reader removed it. Anything else waits to be picked.
+///
+/// One bad entry is logged and skipped. Returns the ids that changed.
+pub(super) async fn update_installed(dir: &Path, entries: &[IndexEntry]) -> Vec<String> {
+    let removed = State::read(dir).removed;
+    let installed: Vec<String> = folders(dir).iter().map(|f| f.id()).collect();
     let mut updated = Vec::new();
-    for entry in &index.extensions {
-        match install(&client, dir, entry).await {
-            Ok(true) => updated.push(entry.manifest.id.clone()),
+    for entry in entries {
+        let id = &entry.manifest.id;
+        if !installed.contains(id) && (id != BUILT_IN || removed.contains(id)) {
+            continue;
+        }
+        match install(dir, entry).await {
+            Ok(true) => updated.push(id.clone()),
             Ok(false) => {}
-            Err(error) => {
-                tracing::warn!("extension {} not updated: {error}", entry.manifest.id);
-            }
+            Err(error) => tracing::warn!("extension {id} not updated: {error}"),
         }
     }
-    Ok(updated)
+    updated
 }
 
 async fn fetch(client: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> {
@@ -91,17 +101,25 @@ fn installed_version(folder: &Path) -> Option<Version> {
     Version::parse(&manifest.version).ok()
 }
 
-async fn install(client: &reqwest::Client, dir: &Path, entry: &IndexEntry) -> Result<bool, String> {
+/// Install or upgrade one entry. `false` when it is already current.
+pub(super) async fn install(dir: &Path, entry: &IndexEntry) -> Result<bool, String> {
     let manifest = &entry.manifest;
     // Before the id is used in a path.
     validate(manifest)?;
     let version = Version::parse(&manifest.version).map_err(|e| format!("version: {e}"))?;
-    let target = dir.join(&manifest.id);
-    if installed_version(&target).is_some_and(|installed| installed >= version) {
+    // Update in place, whatever the reader named the folder.
+    let target = folders(dir)
+        .into_iter()
+        .find(|f| f.id() == manifest.id)
+        .map_or_else(|| dir.join(&manifest.id), |f| f.path);
+    // A version that no longer loads is downloaded again.
+    if installed_version(&target).is_some_and(|installed| installed >= version)
+        && WasmIndexer::load(&target).is_ok()
+    {
         return Ok(false);
     }
 
-    let wasm = fetch(client, &entry.url, MAX_WASM).await?;
+    let wasm = fetch(&client(HTTPS_ONLY)?, &entry.url, MAX_WASM).await?;
     if !hex::encode(Sha256::digest(&wasm)).eq_ignore_ascii_case(&entry.sha256) {
         return Err("the download does not match its SHA-256".into());
     }
@@ -176,15 +194,28 @@ mod tests {
         format!("{}/index.json", server.uri())
     }
 
+    async fn entries(server: &MockServer, entry: IndexEntry) -> Vec<IndexEntry> {
+        let url = publish(server, vec![entry]).await;
+        fetch_index(&url).await.unwrap()
+    }
+
     #[tokio::test]
-    async fn installs_then_only_moves_forward() {
+    async fn only_moves_forward() {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
 
-        for (version, changes) in [("1.0.0", 1), ("1.0.0", 0), ("1.10.0", 1), ("1.9.0", 0)] {
-            let url = publish(&server, vec![entry(&server, "demo", version)]).await;
-            let updated = run(&url, dir.path(), false).await.unwrap();
-            assert_eq!(updated.len(), changes, "at {version}");
+        for (version, changed) in [
+            ("1.0.0", true),
+            ("1.0.0", false),
+            ("1.10.0", true),
+            ("1.9.0", false),
+        ] {
+            let list = entries(&server, entry(&server, "demo", version)).await;
+            assert_eq!(
+                install(dir.path(), &list[0]).await,
+                Ok(changed),
+                "at {version}"
+            );
         }
         assert_eq!(
             installed_version(&dir.path().join("demo")),
@@ -193,17 +224,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn updates_never_add_what_was_not_picked_or_was_removed() {
+        let server = MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let other = entries(&server, entry(&server, "demo", "1.0.0")).await;
+        assert!(update_installed(dir.path(), &other).await.is_empty());
+
+        let nyaa = entries(&server, entry(&server, "nyaa", "1.0.0")).await;
+        let mut state = State::default();
+        state.removed.insert("nyaa".into());
+        state.write(dir.path()).unwrap();
+        assert!(update_installed(dir.path(), &nyaa).await.is_empty());
+
+        State::default().write(dir.path()).unwrap();
+        assert_eq!(update_installed(dir.path(), &nyaa).await, ["nyaa"]);
+    }
+
+    #[tokio::test]
     async fn a_wrong_hash_keeps_the_installed_version() {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
-        let url = publish(&server, vec![entry(&server, "demo", "1.0.0")]).await;
-        run(&url, dir.path(), false).await.unwrap();
+        let list = entries(&server, entry(&server, "demo", "1.0.0")).await;
+        install(dir.path(), &list[0]).await.unwrap();
 
         let mut bad = entry(&server, "demo", "2.0.0");
         bad.sha256 = "00".repeat(32);
-        let url = publish(&server, vec![bad]).await;
+        let list = entries(&server, bad).await;
 
-        assert!(run(&url, dir.path(), false).await.unwrap().is_empty());
+        assert!(install(dir.path(), &list[0]).await.is_err());
         assert_eq!(
             installed_version(&dir.path().join("demo")),
             Some(Version::new(1, 0, 0))
@@ -215,17 +264,17 @@ mod tests {
         let server = MockServer::start().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("extensions");
-        let url = publish(&server, vec![entry(&server, "../escape", "1.0.0")]).await;
+        let list = entries(&server, entry(&server, "../escape", "1.0.0")).await;
 
-        assert!(run(&url, &root, false).await.unwrap().is_empty());
+        assert!(install(&root, &list[0]).await.is_err());
         assert!(!dir.path().join("escape").exists());
     }
 
     #[tokio::test]
     async fn plain_http_is_refused_outside_tests() {
         let server = MockServer::start().await;
-        let dir = tempfile::tempdir().unwrap();
         let url = publish(&server, vec![]).await;
-        assert!(update_extensions(&url, dir.path()).await.is_err());
+        let strict = client(true).unwrap();
+        assert!(fetch(&strict, &url, MAX_INDEX).await.is_err());
     }
 }

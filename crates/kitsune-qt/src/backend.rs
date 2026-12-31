@@ -803,6 +803,18 @@ pub mod qobject {
         #[cxx_name = "restartApp"]
         fn restart_app(self: Pin<&mut Self>);
 
+        /// Manage source extensions. `action` is `list`, `refresh`, `enable`,
+        /// `disable`, `remove`, `install` or `check`; `id` is empty for `list` and
+        /// the checks. Answers with `extensionsReady`.
+        #[qinvokable]
+        #[cxx_name = "extensionAction"]
+        fn extension_action(self: Pin<&mut Self>, action: QString, id: QString);
+
+        /// `{ extensions: [...], action, error }`.
+        #[qsignal]
+        #[cxx_name = "extensionsReady"]
+        fn extensions_ready(self: Pin<&mut Self>, json: QString);
+
         /// The restart could not be started; the app is still running.
         #[qsignal]
         #[cxx_name = "restartFailed"]
@@ -1691,7 +1703,11 @@ impl Default for BackendRust {
         let indexers = Arc::new(IndexerRegistry::load());
         if let Some(url) = index_url().filter(|_| !cfg!(test)) {
             let indexers = Arc::clone(&indexers);
-            runtime.spawn(async move { indexers.update(&url).await });
+            runtime.spawn(async move {
+                if let Err(error) = indexers.update(&url).await {
+                    tracing::warn!("extension update check failed: {error}");
+                }
+            });
         }
 
         Self {
@@ -6784,6 +6800,46 @@ impl qobject::Backend {
 
     fn app_version(self: Pin<&mut Self>) -> QString {
         QString::from(kitsune_core::update::current_version())
+    }
+
+    fn extension_action(self: Pin<&mut Self>, action: QString, id: QString) {
+        let (action, id) = (action.to_string(), id.to_string());
+        let indexers = Arc::clone(&self.rust().indexers);
+        let releases = Arc::clone(&self.rust().releases);
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+
+        runtime.spawn(async move {
+            let online = || index_url().ok_or("Online updates are switched off.".to_string());
+            let result = match action.as_str() {
+                "enable" => indexers.set_enabled(&id, true).await,
+                "disable" => indexers.set_enabled(&id, false).await,
+                "remove" => indexers.remove(&id).await,
+                "install" => match online() {
+                    Ok(url) => indexers.install(&id, &url).await,
+                    Err(error) => Err(error),
+                },
+                // `refresh` is the check the Settings page makes by itself.
+                "check" | "refresh" => match online() {
+                    Ok(url) => indexers.update(&url).await.map(drop),
+                    Err(error) => Err(error),
+                },
+                _ => Ok(()),
+            };
+            // Cached searches came from the previous set of sources.
+            if action != "list" {
+                releases.clear();
+            }
+            let payload = serde_json::json!({
+                "extensions": indexers.extensions(),
+                "action": action,
+                "error": result.err().unwrap_or_default(),
+            })
+            .to_string();
+            let _ = qt_thread.queue(move |qobject| {
+                qobject.extensions_ready(QString::from(&payload));
+            });
+        });
     }
 
     fn check_for_updates(self: Pin<&mut Self>, silent: bool) {

@@ -13,6 +13,7 @@
 
 pub mod cache;
 pub mod download;
+pub mod manage;
 pub mod match_spec;
 pub mod normalize;
 pub mod nyaa;
@@ -29,6 +30,7 @@ pub mod wasm;
 
 pub use cache::ReleaseCache;
 pub use download::{download_to, DownloadError};
+pub use manage::ExtensionInfo;
 pub use match_spec::{EpisodeRequest, MatchRejection};
 pub use nyaa::{NyaaIndexer, NYAA_ENDPOINT};
 pub use probe::{probe_releases_on_own_session, probe_releases_standalone};
@@ -42,6 +44,8 @@ pub use wasm::WasmIndexer;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
+
+use kitsune_ext_api::IndexEntry;
 
 use crate::types::{Release, ReleasePreference};
 
@@ -199,8 +203,16 @@ pub fn refine(
 /// Lives here rather than in a frontend so both the Tauri and Qt apps search
 /// the same indexer set with the same fan-out.
 pub struct IndexerRegistry {
-    /// Behind a lock so an updated extension can be swapped in while running.
+    /// Behind a lock so extensions can change while the app is running.
     indexers: RwLock<Vec<Arc<dyn Indexer>>>,
+    /// Empty for a registry built from an explicit set.
+    dir: PathBuf,
+    /// Extension folders that failed to load, and why.
+    errors: RwLock<Vec<(PathBuf, String)>>,
+    /// The last index fetched.
+    catalog: RwLock<Vec<IndexEntry>>,
+    /// One change to the folder at a time.
+    changes: tokio::sync::Mutex<()>,
 }
 
 /// Where extensions are installed.
@@ -211,39 +223,37 @@ pub fn extensions_dir() -> PathBuf {
         .join("extensions")
 }
 
-/// The built-in source plus the extensions in `dir`. One that fails to load is
-/// logged and skipped. One named `nyaa` replaces the built-in.
-fn load_indexers(dir: &Path) -> Vec<Arc<dyn Indexer>> {
-    let mut folders: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| Some(entry.ok()?.path()))
-        // `.` folders are the updater's work in progress.
-        .filter(|path| {
-            path.is_dir()
-                && !path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-        })
-        .collect();
-    folders.sort();
+type Loaded = (Vec<Arc<dyn Indexer>>, Vec<(PathBuf, String)>);
 
+/// The enabled sources in `dir`, plus the failures. A working extension named
+/// `nyaa` replaces the built-in.
+fn load_indexers(dir: &Path) -> Loaded {
+    let state = manage::State::read(dir);
     let mut indexers: Vec<Arc<dyn Indexer>> = Vec::new();
-    for folder in folders {
-        match WasmIndexer::load(&folder) {
-            Ok(extension) if indexers.iter().any(|i| i.name() == extension.name()) => {
-                tracing::warn!("skipping duplicate extension in {}", folder.display());
-            }
-            Ok(extension) => indexers.push(Arc::new(extension)),
-            Err(error) => {
-                tracing::warn!("skipping extension {}: {error}", folder.display());
-            }
+    let mut errors = Vec::new();
+    for folder in manage::folders(dir) {
+        if state.disabled.contains(&folder.id()) {
+            continue;
         }
+        let error = match WasmIndexer::load(&folder.path) {
+            Ok(extension) if indexers.iter().any(|i| i.name() == extension.name()) => {
+                "another folder already provides this id".to_string()
+            }
+            Ok(extension) => {
+                indexers.push(Arc::new(extension));
+                continue;
+            }
+            Err(error) => error,
+        };
+        tracing::warn!("skipping extension {}: {error}", folder.path.display());
+        errors.push((folder.path, error));
     }
-    if !indexers.iter().any(|i| i.name() == "nyaa") {
+    if !state.disabled.contains(manage::BUILT_IN)
+        && !indexers.iter().any(|i| i.name() == manage::BUILT_IN)
+    {
         indexers.insert(0, Arc::new(NyaaIndexer::new()));
     }
-    indexers
+    (indexers, errors)
 }
 
 impl IndexerRegistry {
@@ -259,37 +269,31 @@ impl IndexerRegistry {
 
     /// As [`Self::load`], from a given directory.
     pub fn load_from(dir: &Path) -> Self {
-        Self::with_indexers(load_indexers(dir))
-    }
-
-    /// Replace the set with what `dir` holds now. Searches already running
-    /// keep the set they started with.
-    pub fn reload(&self, dir: &Path) {
-        let fresh = load_indexers(dir);
-        *self
-            .indexers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = fresh;
-    }
-
-    /// Fetch newer extensions and, if any arrived, start using them.
-    pub async fn update(&self, index_url: &str) {
-        let dir = extensions_dir();
-        match update::update_extensions(index_url, &dir).await {
-            Ok(updated) if !updated.is_empty() => {
-                tracing::info!("updated extensions: {}", updated.join(", "));
-                self.reload(&dir);
-            }
-            Ok(_) => {}
-            Err(error) => tracing::warn!("extension update check failed: {error}"),
-        }
+        let mut registry = Self::with_indexers(Vec::new());
+        registry.dir = dir.to_path_buf();
+        registry.reload();
+        registry
     }
 
     /// A registry over an explicit set, for tests.
     pub fn with_indexers(indexers: Vec<Arc<dyn Indexer>>) -> Self {
         Self {
             indexers: RwLock::new(indexers),
+            dir: PathBuf::new(),
+            errors: RwLock::default(),
+            catalog: RwLock::default(),
+            changes: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Re-read the folder. Searches already running keep the set they had.
+    fn reload(&self) {
+        let (indexers, errors) = load_indexers(&self.dir);
+        *self
+            .indexers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = indexers;
+        *self.errors.write().unwrap_or_else(PoisonError::into_inner) = errors;
     }
 
     /// The indexers, in search order, as they are right now.
@@ -298,6 +302,85 @@ impl IndexerRegistry {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The rows for the extension manager.
+    pub fn extensions(&self) -> Vec<ExtensionInfo> {
+        manage::rows(
+            &self.dir,
+            &self.catalog.read().unwrap_or_else(PoisonError::into_inner),
+            &self.errors.read().unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Turn a source on or off.
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let _guard = self.changes.lock().await;
+        let mut state = manage::State::read(&self.dir);
+        if enabled {
+            state.disabled.remove(id);
+        } else {
+            state.disabled.insert(id.to_string());
+        }
+        state.write(&self.dir)?;
+        self.reload();
+        Ok(())
+    }
+
+    /// Delete an installed extension and keep the updater from restoring it.
+    /// Removing `nyaa` leaves the built-in source.
+    pub async fn remove(&self, id: &str) -> Result<(), String> {
+        let _guard = self.changes.lock().await;
+        let mut state = manage::State::read(&self.dir);
+        state.removed.insert(id.to_string());
+        state.disabled.remove(id);
+        state.write(&self.dir)?;
+        // Only folders found by listing are deleted; `id` is never a path.
+        for folder in manage::folders(&self.dir) {
+            if folder.id() == id {
+                std::fs::remove_dir_all(&folder.path)
+                    .map_err(|e| format!("could not remove: {e}"))?;
+            }
+        }
+        self.reload();
+        Ok(())
+    }
+
+    /// Fetch the index, so the manager can show what is available.
+    async fn refresh_catalog(&self, index_url: &str) -> Result<Vec<IndexEntry>, String> {
+        let entries = update::fetch_index(index_url).await?;
+        *self.catalog.write().unwrap_or_else(PoisonError::into_inner) = entries.clone();
+        Ok(entries)
+    }
+
+    /// Install one extension the reader picked.
+    pub async fn install(&self, id: &str, index_url: &str) -> Result<(), String> {
+        let entries = self.refresh_catalog(index_url).await?;
+        let entry = entries
+            .iter()
+            .find(|e| e.manifest.id == id)
+            .ok_or_else(|| format!("{id} is not in the index"))?;
+        let _guard = self.changes.lock().await;
+        update::install(&self.dir, entry).await?;
+        let mut state = manage::State::read(&self.dir);
+        state.removed.remove(id);
+        state.disabled.remove(id);
+        state.write(&self.dir)?;
+        self.reload();
+        Ok(())
+    }
+
+    /// Update what is installed, and install `nyaa` unless it was removed.
+    /// Returns the ids that changed.
+    pub async fn update(&self, index_url: &str) -> Result<Vec<String>, String> {
+        let entries = self.refresh_catalog(index_url).await?;
+        let _guard = self.changes.lock().await;
+        let updated = update::update_installed(&self.dir, &entries).await;
+        if !updated.is_empty() {
+            tracing::info!("updated extensions: {}", updated.join(", "));
+            self.reload();
+        }
+        Ok(updated)
     }
 }
 
@@ -726,27 +809,54 @@ mod tests {
         .expect("the searches must overlap");
     }
 
-    #[test]
-    fn reload_picks_up_a_new_extension_and_ignores_staging_folders() {
+    /// An extension folder whose module compiles; it is never called.
+    fn put_extension(dir: &Path, folder: &str, id: &str) {
+        let path = dir.join(folder);
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("extension.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"x","version":"1.0.0","api_version":1,"allowed_hosts":[]}}"#
+        );
+        std::fs::write(path.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn names(registry: &IndexerRegistry) -> Vec<String> {
+        registry
+            .indexers()
+            .iter()
+            .map(|i| i.name().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn disabling_and_removing_change_what_is_searched_and_persist() {
         let dir = tempfile::tempdir().expect("temp dir");
+        put_extension(dir.path(), "demo", "demo");
+        put_extension(dir.path(), ".other.new", "other");
         let registry = IndexerRegistry::load_from(dir.path());
-        let names = |r: &IndexerRegistry| -> Vec<String> {
-            r.indexers().iter().map(|i| i.name().to_string()).collect()
-        };
-        assert_eq!(names(&registry), ["nyaa"]);
-
-        for (folder, id) in [("demo", "demo"), (".other.new", "other")] {
-            let path = dir.path().join(folder);
-            std::fs::create_dir(&path).unwrap();
-            std::fs::write(path.join("extension.wasm"), b"\0asm\x01\0\0\0").unwrap();
-            let manifest = format!(
-                r#"{{"id":"{id}","name":"x","version":"1.0.0","api_version":1,"allowed_hosts":[]}}"#
-            );
-            std::fs::write(path.join("manifest.json"), manifest).unwrap();
-        }
-        registry.reload(dir.path());
-
         assert_eq!(names(&registry), ["nyaa", "demo"]);
+
+        registry.set_enabled("nyaa", false).await.unwrap();
+        assert_eq!(names(&IndexerRegistry::load_from(dir.path())), ["demo"]);
+        assert!(!registry.extensions()[0].enabled);
+
+        registry.set_enabled("nyaa", true).await.unwrap();
+        registry.remove("demo").await.unwrap();
+        assert_eq!(names(&registry), ["nyaa"]);
+        assert!(!dir.path().join("demo").exists());
+        assert!(manage::State::read(dir.path()).removed.contains("demo"));
+    }
+
+    #[test]
+    fn a_broken_extension_is_listed_with_its_error() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        put_extension(dir.path(), "demo", "demo");
+        std::fs::write(dir.path().join("demo/extension.wasm"), b"junk").unwrap();
+
+        let rows = IndexerRegistry::load_from(dir.path()).extensions();
+
+        let demo = rows.iter().find(|r| r.id == "demo").expect("listed");
+        assert!(demo.error.is_some());
     }
 
     #[test]

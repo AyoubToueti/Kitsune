@@ -76,6 +76,11 @@ impl ReleaseCache {
         }
     }
 
+    /// Forget every search, for when the set of sources changes.
+    pub fn clear(&self) {
+        self.releases.clear();
+    }
+
     /// Search every indexer, or serve a recent identical search.
     ///
     /// `ttl` is how long a hit stays fresh. `force` drops any entry first, so
