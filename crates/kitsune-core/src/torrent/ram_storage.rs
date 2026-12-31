@@ -293,6 +293,56 @@ impl RamPool {
         }
     }
 
+    /// Evict pieces of one torrent that are outside `keep` (inclusive piece
+    /// range). Returns the number of bytes released.
+    ///
+    /// Unlike [`Self::forget`], this keeps the torrent registered as
+    /// RAM-backed and preserves its ghost bookkeeping. Used on seeks and
+    /// in-pack file switches: the torrent stays alive, but the region the
+    /// reader has left stops occupying memory immediately instead of sitting
+    /// there until the next write hits the cap. A later read into a dropped
+    /// region is repaired by the vendored ghost-read path and re-downloaded.
+    pub fn retain_piece_range(&self, info_hash: Id20, keep_start: u32, keep_end: u32) -> u64 {
+        self.evict_pieces(info_hash, |piece| {
+            piece < keep_start || piece > keep_end
+        })
+    }
+
+    /// Drop every resident piece of one torrent while keeping it registered.
+    ///
+    /// Used when leaving the player for the file list: the torrent remains
+    /// available for picking another file, but its RAM buffer goes back to
+    /// zero right away.
+    pub fn clear_torrent(&self, info_hash: Id20) -> u64 {
+        self.evict_pieces(info_hash, |_| true)
+    }
+
+    fn evict_pieces(&self, info_hash: Id20, mut should_evict: impl FnMut(u32) -> bool) -> u64 {
+        let mut g = self.lock();
+        let Some(key) = g.by_info_hash.get(&info_hash.0).copied() else {
+            return 0;
+        };
+        let doomed: Vec<(u64, u32)> = g
+            .pieces
+            .keys()
+            .filter(|(k, piece)| *k == key && should_evict(*piece))
+            .copied()
+            .collect();
+        let mut freed = 0u64;
+        for k in doomed {
+            if let Some(entry) = g.pieces.remove(&k) {
+                let len = entry.data.len() as u64;
+                g.stored_bytes = g.stored_bytes.saturating_sub(len);
+                g.evictions += 1;
+                freed += len;
+                if let Some(t) = g.torrents.get_mut(&key) {
+                    t.ghosts.insert(k.1);
+                }
+            }
+        }
+        freed
+    }
+
     fn lock(&self) -> MutexGuard<'_, PoolInner> {
         self.inner.lock()
     }
@@ -1079,6 +1129,47 @@ mod tests {
         assert_eq!(stats.pieces, 0);
         assert_eq!(stats.stored_bytes, 0);
         assert!(!pool.is_ram_backed(Id20::new(info_hash)));
+    }
+
+    #[test]
+    fn retain_piece_range_and_clear_drop_pieces_immediately() {
+        let (pool, storage) = make_storage(&[64 * 1024], PIECE, 1024 * 1024);
+        let info_hash = [11u8; 20];
+        {
+            let mut g = pool.lock();
+            g.by_info_hash.insert(info_hash, storage.torrent_key);
+            g.torrents.insert(
+                storage.torrent_key,
+                TorrentEntry {
+                    ghosts: BTreeSet::new(),
+                    ghost_reads: 0,
+                },
+            );
+        }
+        for p in 0..4u32 {
+            storage
+                .pwrite_all(0, p as u64 * PIECE as u64, &fill(100, p as u64))
+                .unwrap();
+        }
+        assert_eq!(pool.stats().stored_bytes, 4 * PIECE as u64);
+
+        let freed = pool.retain_piece_range(Id20::new(info_hash), 1, 2);
+        assert_eq!(freed, 2 * PIECE as u64);
+        let stats = pool.stats();
+        assert_eq!(stats.stored_bytes, 2 * PIECE as u64);
+        assert_eq!(stats.pieces, 2);
+        assert!(pool.is_ram_backed(Id20::new(info_hash)));
+
+        // A dropped region is now a ghost read, not invisible data.
+        let mut probe = [0u8; 4];
+        assert!(storage.pread_exact(0, 0, &mut probe).is_err());
+        assert_eq!(pool.stats().ghost_reads, 1);
+
+        let freed = pool.clear_torrent(Id20::new(info_hash));
+        assert_eq!(freed, 2 * PIECE as u64);
+        assert_eq!(pool.stats().stored_bytes, 0);
+        assert_eq!(pool.stats().pieces, 0);
+        assert!(pool.is_ram_backed(Id20::new(info_hash)));
     }
 
     #[test]

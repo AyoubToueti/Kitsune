@@ -805,6 +805,9 @@ fn map_anime(resource: &AnimeResource, included: &[MappingResource]) -> Anime {
         // work.
         provider: ProviderId::Kitsu,
         id_mal: external_id(included, MAL_MAPPING_SITE),
+        // Filled only on the single-title lookup, which asks for mappings and
+        // brings back the AniList id among them.
+        id_anilist: external_id(included, ANILIST_MAPPING_SITE),
         // Unknown from a LIST response: Kitsu exposes the aired count only
         // through `/anime/{id}/episodes`' `meta.count`, which is a separate
         // request. The detail page fills this in; a card does not need it.
@@ -1501,6 +1504,7 @@ mod tests {
         let items = provider.anime_page("filter[text]=titan", 5).await.unwrap();
 
         assert_eq!(items[0].id_mal, None);
+        assert_eq!(items[0].id_anilist, None);
     }
 
     #[tokio::test]
@@ -1523,6 +1527,9 @@ mod tests {
         let anime = provider.anime_by_id(7442).await.unwrap().unwrap();
 
         assert_eq!(anime.id_mal, Some(16498));
+        // The same mapping response also carries the AniList id used for
+        // ClearLogos, so the detail page needs no extra lookup.
+        assert_eq!(anime.id_anilist, Some(16498));
         // The Kitsu id stays the Kitsu id: mapping is not re-keying.
         assert_eq!(anime.id, 7442);
         assert_eq!(anime.provider, ProviderId::Kitsu);
@@ -1544,6 +1551,7 @@ mod tests {
         let anime = provider.anime_by_id(7442).await.unwrap().unwrap();
 
         assert_eq!(anime.id_mal, None);
+        assert_eq!(anime.id_anilist, None);
     }
 
     #[tokio::test]

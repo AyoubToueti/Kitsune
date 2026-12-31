@@ -16,6 +16,78 @@ use serde::{Deserialize, Serialize};
 
 use crate::types::Resolution;
 
+/// The reader's subtitle appearance, persisted across episodes and launches.
+///
+/// Every field has a default, so a settings file written before subtitle
+/// themes existed still parses. The frontend normalises and clamps every value
+/// before sending it back; these types just keep the shape stable on disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SubtitleStyle {
+    /// Font family name passed to mpv's `sub-font`.
+    pub font_family: String,
+    /// Multiplier for `sub-scale`.
+    pub scale: f64,
+    pub bold: bool,
+    pub italic: bool,
+    /// Extra letter spacing, in scaled pixels (`sub-spacing`).
+    pub spacing: f64,
+    /// Text opacity, 0..1 (applied to the text colour alpha).
+    pub opacity: f64,
+    /// Text colour as `#rrggbb`.
+    pub color: String,
+    /// Outline colour as `#rrggbb`.
+    pub outline_color: String,
+    /// Outline thickness in scaled pixels (`sub-outline-size`).
+    pub outline_size: f64,
+    /// Shadow/background colour as `#rrggbb`.
+    pub shadow_color: String,
+    /// Shadow size, or box padding when a background box is enabled.
+    pub shadow_size: f64,
+    /// Whether to draw a background box behind subtitles.
+    pub box_enabled: bool,
+    /// Background box opacity, 0..1.
+    pub box_opacity: f64,
+    /// Vertical anchor: `"bottom"`, `"lower"`, `"middle"` or `"top"`.
+    pub position: String,
+    /// Additional vertical offset in percent of viewport height; positive
+    /// values raise the subtitles.
+    pub position_offset: f64,
+    /// Horizontal alignment for plain-text subtitles: `"left"`, `"center"`
+    /// or `"right"`.
+    pub align_x: String,
+    /// Horizontal screen margin in scaled pixels (`sub-margin-x`).
+    pub margin_x: f64,
+    /// Whether to force the theme onto styled ASS subtitles
+    /// (`sub-ass-override=force`). Off by default so typesetting survives.
+    pub force_ass: bool,
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            font_family: "sans-serif".to_string(),
+            scale: 1.0,
+            bold: false,
+            italic: false,
+            spacing: 0.0,
+            opacity: 1.0,
+            color: "#FFFFFF".to_string(),
+            outline_color: "#000000".to_string(),
+            outline_size: 1.65,
+            shadow_color: "#000000".to_string(),
+            shadow_size: 0.0,
+            box_enabled: false,
+            box_opacity: 0.55,
+            position: "bottom".to_string(),
+            position_offset: 0.0,
+            align_x: "center".to_string(),
+            margin_x: 19.0,
+            force_ass: false,
+        }
+    }
+}
+
 /// The whole of the reader's preferences.
 ///
 /// `rename_all = "camelCase"` so the wire shape the frontend sees and the file
@@ -172,6 +244,15 @@ pub struct Settings {
     /// written once and survive restarts. Read through [`Settings::cast_port`],
     /// which clamps hand-edited values; 0 asks for an ephemeral port.
     pub cast_port: u16,
+    /// Subtitle appearance (colour, outline, font, position) persisted across
+    /// launches.
+    pub subtitle_style: SubtitleStyle,
+    /// Whether the episode loading screen shows a work's transparent title
+    /// logo instead of the plain text title, when one can be loaded.
+    ///
+    /// Defaults to `true`. A missing logo, a failed image load, or turning
+    /// this off all fall back to the plain text title.
+    pub enable_clear_logos: bool,
     /// Whether Kitsune quietly asks GitHub for a newer release at startup.
     ///
     /// The check is throttled to once every 24 hours by
@@ -237,6 +318,10 @@ impl Default for Settings {
             // volume and break everything else on it.
             disk_reserve_mib: 2048,
             cast_port: crate::torrent::DEFAULT_CAST_PORT,
+            subtitle_style: SubtitleStyle::default(),
+            // On by default: artwork makes the detail hero more recognisable,
+            // and everything falls back to the text title when unavailable.
+            enable_clear_logos: true,
             // On by default: a silent, throttled check is how the reader
             // learns about security fixes without watching the Releases page.
             auto_check_updates: true,
@@ -470,7 +555,28 @@ mod tests {
             ram_buffer_mib: 128,
             disk_reserve_mib: 512,
             cast_port: 49300,
+            enable_clear_logos: false,
             auto_check_updates: false,
+            subtitle_style: SubtitleStyle {
+                font_family: "serif".into(),
+                scale: 1.4,
+                bold: true,
+                italic: false,
+                spacing: 1.5,
+                opacity: 0.9,
+                color: "#FFE45C".into(),
+                outline_color: "#101010".into(),
+                outline_size: 2.5,
+                shadow_color: "#000000".into(),
+                shadow_size: 2.0,
+                box_enabled: true,
+                box_opacity: 0.6,
+                position: "lower".into(),
+                position_offset: 4.0,
+                align_x: "left".into(),
+                margin_x: 28.0,
+                force_ass: true,
+            },
         };
 
         store.write(&settings).expect("write");
@@ -710,6 +816,32 @@ mod tests {
     }
 
     #[test]
+    fn clear_logos_default_to_on() {
+        assert!(Settings::default().enable_clear_logos);
+    }
+
+    #[test]
+    fn a_legacy_file_without_clear_logo_setting_keeps_them_on() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        assert!(store.read().enable_clear_logos);
+    }
+
+    #[test]
+    fn clear_logo_preference_round_trips() {
+        let (_dir, store) = store();
+        let settings = Settings {
+            enable_clear_logos: false,
+            ..Settings::default()
+        };
+
+        store.write(&settings).expect("write");
+        assert!(!store.read().enable_clear_logos);
+    }
+
+    #[test]
     fn automatic_update_checks_default_to_on() {
         assert!(Settings::default().auto_check_updates);
     }
@@ -737,5 +869,77 @@ mod tests {
 
         store.write(&settings).expect("write");
         assert!(!store.read().auto_check_updates);
+    }
+
+    #[test]
+    fn subtitle_style_defaults_are_stable() {
+        let style = SubtitleStyle::default();
+        assert_eq!(style.font_family, "sans-serif");
+        assert_eq!(style.scale, 1.0);
+        assert_eq!(style.color, "#FFFFFF");
+        assert_eq!(style.outline_size, 1.65);
+        assert_eq!(style.shadow_size, 0.0);
+        assert!(!style.box_enabled);
+        assert_eq!(style.position, "bottom");
+        assert_eq!(style.align_x, "center");
+        assert_eq!(style.margin_x, 19.0);
+        assert!(!style.force_ass);
+    }
+
+    #[test]
+    fn a_legacy_file_without_subtitle_style_gets_defaults() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(store.path(), r#"{"player":"mpv","theme":"dark"}"#).unwrap();
+
+        let settings = store.read();
+        assert_eq!(settings.subtitle_style, SubtitleStyle::default());
+    }
+
+    #[test]
+    fn a_legacy_subtitle_preset_field_is_ignored() {
+        let (_dir, store) = store();
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.path(),
+            r#"{"subtitleStyle":{"preset":"cinema","fontFamily":"serif","forceAss":true}}"#,
+        )
+        .unwrap();
+
+        let style = store.read().subtitle_style;
+        assert_eq!(style.font_family, "serif");
+        assert!(style.force_ass);
+        assert_eq!(style.scale, SubtitleStyle::default().scale);
+    }
+
+    #[test]
+    fn subtitle_style_round_trips() {
+        let (_dir, store) = store();
+        let style = SubtitleStyle {
+            font_family: "monospace".into(),
+            scale: 1.8,
+            bold: true,
+            italic: true,
+            spacing: -1.0,
+            opacity: 0.75,
+            color: "#AABBCC".into(),
+            outline_color: "#112233".into(),
+            outline_size: 3.5,
+            shadow_color: "#445566".into(),
+            shadow_size: 4.0,
+            box_enabled: true,
+            box_opacity: 0.4,
+            position: "middle".into(),
+            position_offset: -10.0,
+            align_x: "right".into(),
+            margin_x: 42.0,
+            force_ass: true,
+        };
+        let settings = Settings {
+            subtitle_style: style.clone(),
+            ..Settings::default()
+        };
+        store.write(&settings).expect("write");
+        assert_eq!(store.read().subtitle_style, style);
     }
 }

@@ -26,6 +26,15 @@ const ONLY_FILES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 /// How often [`TorrentEngine::set_only_files`] re-checks the torrent state.
 const ONLY_FILES_POLL: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Pieces behind the new playhead kept resident after a seek. Matches mpv's
+/// 16 MiB back-cache, so a short seek back still hits RAM while older regions
+/// are released immediately.
+const SEEK_KEEP_BACK_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Pieces ahead of the new playhead kept resident after a seek. Covers mpv's
+/// 64 MiB forward demuxer cache plus a little in-flight read-ahead.
+const SEEK_KEEP_AHEAD_BYTES: u64 = 80 * 1024 * 1024;
+
 /// A download-progress snapshot for one torrent, as the watch page polls it.
 ///
 /// Built from librqbit's own `TorrentStats` by [`summarize`], which is pure so
@@ -698,13 +707,141 @@ impl TorrentEngine {
     /// False in disk mode, and false for a torrent the pool does not know
     /// (metadata not yet resolved, or already removed).
     pub fn is_ram_backed(&self, id: usize) -> bool {
-        let Some(pool) = &self.ram else {
+        let Some(pool) = self.active_ram_pool() else {
             return false;
         };
         let Some(handle) = self.session.get(id.into()) else {
             return false;
         };
         pool.is_ram_backed(handle.info_hash())
+    }
+
+    /// The pool a playback torrent may be using: the session pool in RAM
+    /// mode, or the lazily-created pool used by a forced disk-full fallback.
+    fn active_ram_pool(&self) -> Option<Arc<RamPool>> {
+        self.ram
+            .clone()
+            .or_else(|| self.lazy_ram.get().cloned())
+    }
+
+    /// Keep only the pieces belonging to `file_idx` for a RAM torrent.
+    ///
+    /// Called before switching episodes inside a multi-file pack: the torrent
+    /// stays alive, but the old episode's buffered pieces are released
+    /// immediately instead of waiting for the pool cap or the read grace to
+    /// age them out.
+    pub fn trim_ram_to_file(&self, id: usize, file_idx: usize) -> u64 {
+        let Some(handle) = self.session.get(id.into()) else {
+            return 0;
+        };
+        let Some(pool) = self.active_ram_pool() else {
+            return 0;
+        };
+        let hash = handle.info_hash();
+        if !pool.is_ram_backed(hash) {
+            return 0;
+        }
+        let keep = handle
+            .with_metadata(|meta| meta.file_infos.get(file_idx).map(|fi| fi.piece_range.clone()))
+            .ok()
+            .flatten();
+        let Some(range) = keep else {
+            return 0;
+        };
+        if range.end <= range.start {
+            return 0;
+        }
+        let freed = pool.retain_piece_range(hash, range.start, range.end - 1);
+        tracing::debug!(
+            "RAM trim: torrent {id} kept file {file_idx} pieces {}..{}, freed {:.1} MiB",
+            range.start,
+            range.end - 1,
+            freed as f64 / 1024.0 / 1024.0
+        );
+        freed
+    }
+
+    /// Drop every resident RAM piece of one torrent while keeping the torrent
+    /// registered. Used when leaving the player for the file drawer.
+    pub fn clear_ram_torrent(&self, id: usize) -> u64 {
+        let Some(handle) = self.session.get(id.into()) else {
+            return 0;
+        };
+        let Some(pool) = self.active_ram_pool() else {
+            return 0;
+        };
+        let freed = pool.clear_torrent(handle.info_hash());
+        tracing::debug!(
+            "RAM clear: torrent {id} freed {:.1} MiB",
+            freed as f64 / 1024.0 / 1024.0
+        );
+        freed
+    }
+
+    /// Trim a RAM torrent to a window around a seek target, keeping a small
+    /// back window and the forward read-ahead mpv can still consume.
+    ///
+    /// `position_secs` is the new playhead and `duration_secs` the media
+    /// duration; the file length from torrent metadata converts that to a
+    /// byte offset. Returns bytes released.
+    pub fn trim_ram_seek_window(
+        &self,
+        id: usize,
+        file_idx: usize,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> u64 {
+        if !position_secs.is_finite() || !duration_secs.is_finite() || duration_secs <= 0.0 {
+            return 0;
+        }
+        let Some(handle) = self.session.get(id.into()) else {
+            return 0;
+        };
+        let Some(pool) = self.active_ram_pool() else {
+            return 0;
+        };
+        let hash = handle.info_hash();
+        if !pool.is_ram_backed(hash) {
+            return 0;
+        }
+        let info = handle
+            .with_metadata(|meta| {
+                let fi = meta.file_infos.get(file_idx)?;
+                Some((
+                    fi.offset_in_torrent,
+                    fi.len,
+                    u64::from(meta.lengths().default_piece_length()),
+                ))
+            })
+            .ok()
+            .flatten();
+        let Some((file_offset, file_len, piece_len)) = info else {
+            return 0;
+        };
+        if file_len == 0 || piece_len == 0 {
+            return 0;
+        }
+        let position = position_secs.clamp(0.0, duration_secs);
+        let bytes_per_sec = file_len as f64 / duration_secs;
+        let target = ((position * bytes_per_sec).round() as u64).min(file_len);
+        let keep_from = target.saturating_sub(SEEK_KEEP_BACK_BYTES);
+        let keep_to = target
+            .saturating_add(SEEK_KEEP_AHEAD_BYTES)
+            .min(file_len);
+        if keep_to <= keep_from {
+            return 0;
+        }
+        let abs_start = file_offset.saturating_add(keep_from);
+        let abs_end = file_offset.saturating_add(keep_to);
+        let first_piece = (abs_start / piece_len).min(u32::MAX as u64) as u32;
+        let last_piece = ((abs_end - 1) / piece_len).min(u32::MAX as u64) as u32;
+        let freed = pool.retain_piece_range(hash, first_piece, last_piece);
+        tracing::debug!(
+            "RAM seek trim: torrent {id} file {file_idx} pos {position:.1}s kept pieces \
+             {first_piece}..{last_piece}, freed {:.1} MiB",
+            freed as f64 / 1024.0 / 1024.0
+        );
+        freed
     }
 
     /// On-disk path where librqbit writes file `file_idx` of torrent `id`.

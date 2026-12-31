@@ -20,6 +20,7 @@ Item {
     // shelf's own status/sort, rather than a generic browse.
     signal openBrowseFiltered(string status, string sort, bool reversed)
     signal openGenre(string genre)
+    signal openContinueDetails(int animeId, int episodeNumber, string provider)
     signal openWatch(int animeId, int episodeNumber, string provider)
     // Declared for the window's wiring even though the navbar now owns these
     // two routes: an unwired signal is harmless, a missing one is a load error.
@@ -358,7 +359,8 @@ Item {
                         required property var modelData
                         entry: modelData
                         position: page.positionFor(modelData.anime.id)
-                        onOpenAnime: (id, provider) => page.openAnime(id, provider)
+                        onOpenDetails: (animeId, episode, provider) =>
+                            page.openContinueDetails(animeId, episode, provider)
                         onOpenWatch: (animeId, episode, provider) =>
                             page.openWatch(animeId, episode, provider)
                     }

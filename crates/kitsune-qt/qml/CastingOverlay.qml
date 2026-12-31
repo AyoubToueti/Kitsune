@@ -80,7 +80,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: Theme.surface
+        color: "#07070a"
     }
 
     Image {
@@ -274,7 +274,7 @@ Item {
             anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width
             text: root.deviceHeadline
-            color: Theme.ink
+            color: Theme.onArtwork
             font.pixelSize: Math.min(24, Math.max(17, root.height * 0.034))
             font.bold: true
             horizontalAlignment: Text.AlignHCenter
@@ -299,7 +299,7 @@ Item {
             Text {
                 anchors.verticalCenter: parent.verticalCenter
                 text: root.statusText
-                color: Theme.inkMuted
+                color: Theme.onArtworkMuted
                 font.pixelSize: 10
                 font.weight: Font.DemiBold
             }
@@ -308,7 +308,7 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
                 visible: root.deviceAddress.length > 0
                 text: "\u00b7 " + root.deviceAddress
-                color: Theme.inkFaint
+                color: Theme.onArtworkFaint
                 font.pixelSize: 9
                 font.family: "monospace"
             }
@@ -319,7 +319,7 @@ Item {
             anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width
             text: root.animeTitle.length > 0 ? root.animeTitle : "Remote playback"
-            color: Theme.ink
+            color: Theme.onArtwork
             font.pixelSize: Math.min(26, Math.max(18, root.height * 0.04))
             font.bold: true
             horizontalAlignment: Text.AlignHCenter
@@ -333,7 +333,7 @@ Item {
             width: parent.width
             visible: root.episodeTitle.length > 0
             text: root.episodeTitle
-            color: Theme.inkMuted
+            color: Theme.onArtworkMuted
             font.pixelSize: 12
             horizontalAlignment: Text.AlignHCenter
             elide: Text.ElideRight
@@ -363,7 +363,7 @@ Item {
                     width: parent.width
                     height: root.barHovered || root.scrubbing ? 6 : 4
                     radius: height / 2
-                    color: Theme.glassFillHover
+                    color: Theme.playerHover
                     Behavior on height { NumberAnimation { duration: 120 } }
                 }
 
@@ -390,7 +390,7 @@ Item {
                     radius: 6
                     color: Theme.accent
                     border.width: 2
-                    border.color: Theme.surfaceRaised
+                    border.color: Theme.playerPanel
                 }
 
                 MouseArea {
@@ -432,12 +432,12 @@ Item {
                 }
                 Text {
                     text: "/"
-                    color: Theme.inkFaint
+                    color: Theme.onArtworkFaint
                     font.pixelSize: 10
                 }
                 Text {
                     text: root.fmt(root.safeDuration)
-                    color: Theme.inkMuted
+                    color: Theme.onArtworkMuted
                     font.pixelSize: 10
                     font.family: "monospace"
                     font.bold: true
@@ -489,7 +489,7 @@ Item {
                 text: root.connecting
                       ? "CANCEL CASTING"
                       : (root.busy ? "STOPPING…" : "STOP CASTING")
-                color: stopMouse.containsMouse ? Theme.danger : Theme.inkMuted
+                color: stopMouse.containsMouse ? Theme.danger : Theme.onArtworkMuted
                 font.pixelSize: 10
                 font.bold: true
                 font.letterSpacing: 1.2
@@ -536,7 +536,7 @@ Item {
         radius: width / 2
         color: primary
             ? (mouse.containsMouse ? Theme.accentHover : Theme.accent)
-            : (mouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle)
+            : (mouse.containsMouse ? Theme.playerHover : Theme.playerFill)
         border.width: primary ? 0 : 1
         border.color: Theme.glassBorder
 
@@ -545,7 +545,7 @@ Item {
             width: parent.width * (control.primary ? 0.36 : 0.4)
             height: width
             kind: control.icon
-            color: control.primary ? "white" : Theme.ink
+            color: control.primary ? "white" : Theme.onArtwork
         }
 
         ToolTip.visible: mouse.containsMouse && control.tip.length > 0

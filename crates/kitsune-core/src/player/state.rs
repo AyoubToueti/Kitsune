@@ -8,11 +8,12 @@
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{watch, OnceCell, RwLock};
 
 use crate::cast::CastProtocol;
 use crate::settings::SettingsStore;
@@ -385,6 +386,17 @@ impl Holds {
     fn cancel_pending(&mut self, id: usize) {
         self.pending.remove(&id);
     }
+
+    /// Drop every hold on `id` and return how many were outstanding.
+    ///
+    /// Used by the embedded player's close/next-episode path, where the player
+    /// itself owns the only hold and has already stopped reading. If a bug ever
+    /// double-held the id, this still guarantees the torrent (and its RAM
+    /// buffer) is removed instead of staying pending forever.
+    fn force_release(&mut self, id: usize) -> usize {
+        self.pending.remove(&id);
+        self.counts.remove(&id).unwrap_or(0)
+    }
 }
 
 /// Player state shared across the Tauri commands.
@@ -397,6 +409,16 @@ impl Holds {
 pub struct PlayerState {
     inner: Arc<Inner>,
 }
+
+/// One in-flight warm-up: a unique id (so a finishing old task cannot remove
+/// a replacement's entry) and a cancellation channel that reaches both the
+/// awaited head request and the detached tail task.
+struct WarmupEntry {
+    id: u64,
+    cancel: watch::Sender<bool>,
+}
+
+static NEXT_WARMUP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The state behind [`PlayerState`], shared by every clone of it.
 struct Inner {
@@ -431,18 +453,18 @@ struct Inner {
     /// falls back to the built-in defaults, which keeps the existing suite
     /// hermetic and free of disk access.
     settings: Option<Arc<SettingsStore>>,
-    /// `(torrent, file)` pairs with a warm-up already in flight.
-    ///
-    /// The watch page calls `prepare_stream` several times for the same file
-    /// (measured: four calls inside one second). Each one used to spawn its
-    /// own head AND tail reader, and librqbit shares the piece queue EQUALLY
-    /// between open readers (`iter_next_pieces` round-robins them), so nine
-    /// readers turned the tail -- the one range mpv blocks on for the Matroska
-    /// index -- into 1/9th priority. That is why a torrent with 91MB down and
-    /// 23 healthy peers still sat at `00:00 / 00:00`.
+    /// `(torrent, file)` pairs with a warm-up already in flight, plus the
+    /// cancellation channel for each. The watch page calls `prepare_stream`
+    /// several times for the same file (measured: four calls inside one
+    /// second). Each one used to spawn its own head AND tail reader, and
+    /// librqbit shares the piece queue EQUALLY between open readers
+    /// (`iter_next_pieces` round-robins them), so nine readers turned the tail
+    /// -- the one range mpv blocks on for the Matroska index -- into 1/9th
+    /// priority. That is why a torrent with 91MB down and 23 healthy peers
+    /// still sat at `00:00 / 00:00`.
     ///
     /// Synchronous and never held across an await, so a plain mutex.
-    warmups: Mutex<HashSet<(usize, usize)>>,
+    warmups: Mutex<HashMap<(usize, usize), WarmupEntry>>,
     /// Torrent ids a player is currently streaming.
     ///
     /// Distinct from `holds`, which tracks players the app LAUNCHED: a stream
@@ -461,7 +483,7 @@ impl PlayerState {
                 holds: Mutex::new(Holds::default()),
                 pending_space_check: Mutex::new(HashMap::new()),
                 settings: None,
-                warmups: Mutex::new(HashSet::new()),
+                warmups: Mutex::new(HashMap::new()),
                 streams: Mutex::new(HashSet::new()),
             }),
         }
@@ -482,7 +504,7 @@ impl PlayerState {
                 holds: Mutex::new(Holds::default()),
                 pending_space_check: Mutex::new(HashMap::new()),
                 settings: Some(store),
-                warmups: Mutex::new(HashSet::new()),
+                warmups: Mutex::new(HashMap::new()),
                 streams: Mutex::new(HashSet::new()),
             }),
         }
@@ -748,6 +770,57 @@ impl PlayerState {
     pub fn is_ram_streaming(&self, id: usize) -> bool {
         self.session_snapshot()
             .is_some_and(|s| s.engine.is_ram_backed(id))
+    }
+
+    /// Release RAM pieces of `id` outside the file `file_idx` being switched
+    /// to. Synchronous so QML can call it before `prepare_stream` resolves the
+    /// next file; the pool lock is short and no network work happens here.
+    pub fn trim_ram_to_file(&self, id: usize, file_idx: usize) -> u64 {
+        self.cancel_warmups_for_torrent(id);
+        let Some(session) = self.session_snapshot() else {
+            return 0;
+        };
+        session.engine.trim_ram_to_file(id, file_idx)
+    }
+
+    /// Drop every resident RAM piece of `id` while keeping the torrent alive
+    /// (used when leaving the player for its file drawer).
+    pub fn clear_ram_torrent(&self, id: usize) -> u64 {
+        self.cancel_warmups_for_torrent(id);
+        let Some(session) = self.session_snapshot() else {
+            return 0;
+        };
+        session.engine.clear_ram_torrent(id)
+    }
+
+    /// Trim a RAM stream to the playback window around a seek target.
+    pub fn trim_ram_seek_window(
+        &self,
+        id: usize,
+        file_idx: usize,
+        position_secs: f64,
+        duration_secs: f64,
+    ) -> u64 {
+        let Some(session) = self.session_snapshot() else {
+            return 0;
+        };
+        session
+            .engine
+            .trim_ram_seek_window(id, file_idx, position_secs, duration_secs)
+    }
+
+    /// Cancel any in-flight warm-up readers for one torrent.
+    fn cancel_warmups_for_torrent(&self, torrent_id: usize) {
+        if let Ok(mut warmups) = self.inner.warmups.lock() {
+            warmups.retain(|(torrent, _), entry| {
+                if *torrent == torrent_id {
+                    let _ = entry.cancel.send(true);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
 
     /// The bandwidth caps from settings, converted to bytes per second.
@@ -1112,6 +1185,28 @@ impl PlayerState {
         Ok(())
     }
 
+    /// Release the embedded player's hold and remove the torrent now.
+    ///
+    /// Close/next-episode teardown must never leave a torrent pending on a
+    /// hold count: that would keep both the transfer and its RAM buffer alive
+    /// after the player is gone. Any stray outstanding holds are cleared first
+    /// (and logged, since more than one means a caller leaked a hold).
+    pub async fn release_and_remove_torrent(&self, id: usize) -> Result<()> {
+        let released = self
+            .inner
+            .holds
+            .lock()
+            .expect("holds mutex poisoned")
+            .force_release(id);
+        if released > 1 {
+            tracing::warn!(
+                "release_and_remove_torrent: torrent {id} still had {released} holds; \
+                 forcing removal"
+            );
+        }
+        self.remove_torrent_now(id).await
+    }
+
     /// Remove a torrent immediately, ignoring any hold.
     ///
     /// The unconditional half of [`Self::remove_torrent`], used once a deferred
@@ -1137,9 +1232,7 @@ impl PlayerState {
         if let Ok(mut pending) = self.inner.pending_space_check.lock() {
             pending.remove(&id);
         }
-        if let Ok(mut warmups) = self.inner.warmups.lock() {
-            warmups.retain(|(torrent, _)| *torrent != id);
-        }
+        self.cancel_warmups_for_torrent(id);
         if let Ok(mut streams) = self.inner.streams.lock() {
             streams.remove(&id);
         }
@@ -1789,9 +1882,23 @@ impl PlayerState {
         // each time, and librqbit splits the piece queue EQUALLY between
         // open readers -- so the tail, the range mpv actually blocks on,
         // ends up with a fraction of the bandwidth it needs.
+        let key = (torrent_id, file_idx);
+        let warmup_id = NEXT_WARMUP_ID.fetch_add(1, Ordering::Relaxed);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let already_warming = {
             let mut warmups = self.inner.warmups.lock().expect("warmups mutex poisoned");
-            !warmups.insert((torrent_id, file_idx))
+            if warmups.contains_key(&key) {
+                true
+            } else {
+                warmups.insert(
+                    key,
+                    WarmupEntry {
+                        id: warmup_id,
+                        cancel: cancel_tx.clone(),
+                    },
+                );
+                false
+            }
         };
 
         if already_warming {
@@ -1810,12 +1917,16 @@ impl PlayerState {
         let warm_url = url.clone();
         let state = self.clone();
         tokio::spawn(async move {
-            warm_stream(&warm_url, length).await;
+            warm_stream(&warm_url, length, cancel_rx).await;
             // Release the guard once the warm-up has finished, so a later
             // replay of the same episode can warm again (the pieces may have
-            // been evicted, or the torrent re-added with a fresh id).
+            // been evicted, or the torrent re-added with a fresh id). Only
+            // remove our OWN entry: a cancellation followed by a fresh warm-up
+            // for the same key must not have its guard erased by the old task.
             if let Ok(mut warmups) = state.inner.warmups.lock() {
-                warmups.remove(&(torrent_id, file_idx));
+                if warmups.get(&key).is_some_and(|entry| entry.id == warmup_id) {
+                    warmups.remove(&key);
+                }
             }
         });
 
@@ -1968,12 +2079,16 @@ impl Default for PlayerState {
 /// The body is never read, and every failure is swallowed: this is a
 /// performance hint, and a torrent with no peers yet must not fail playback
 /// because of it.
-async fn warm_stream(url: &str, length: Option<u64>) {
+async fn warm_stream(url: &str, length: Option<u64>, mut cancel: watch::Receiver<bool>) {
     // The three stages below are timed individually and logged at `info`:
     // they are the first thing that can block AFTER the file selection, and
     // without numbers here a slow start cannot be attributed to the head
     // request, the length probe, or the tail request.
     let started = std::time::Instant::now();
+    if *cancel.borrow() {
+        tracing::debug!("warm-up cancelled before start ({url})");
+        return;
+    }
 
     // Head. BOUNDED twice over: at WARM_HEAD_BYTES so it cannot become an
     // "everything to EOF" download, and at its OWN short total timeout so a
@@ -1995,7 +2110,7 @@ async fn warm_stream(url: &str, length: Option<u64>) {
             return;
         }
     };
-    match fetch_first_chunk(&head_client, url, &head_range, None).await {
+    match fetch_first_chunk(&head_client, url, &head_range, None, Some(&mut cancel)).await {
         Ok(bytes) => tracing::info!(
             "warm head ok in {}ms, fetched {bytes} bytes (range={head_range})",
             head_at.elapsed().as_millis()
@@ -2005,6 +2120,11 @@ async fn warm_stream(url: &str, length: Option<u64>) {
              torrent -- mpv will request it itself): {err:#}",
             head_at.elapsed().as_millis()
         ),
+    }
+
+    if *cancel.borrow() {
+        tracing::debug!("warm-up cancelled before tail ({url})");
+        return;
     }
 
     // Length comes from the engine's METADATA, not from an HTTP probe.
@@ -2042,6 +2162,7 @@ async fn warm_stream(url: &str, length: Option<u64>) {
             let start = len - WARM_TAIL_BYTES;
             let range = format!("bytes={start}-");
             let url = url.to_string();
+            let mut tail_cancel = cancel.clone();
             tokio::spawn(async move {
                 let tail_at = std::time::Instant::now();
                 let mut attempt = 1u32;
@@ -2050,6 +2171,9 @@ async fn warm_stream(url: &str, length: Option<u64>) {
                 // initializer for the compiler to flag and no way to fall
                 // out of the retry budget without an outcome.
                 let result: Result<u64> = loop {
+                    if *tail_cancel.borrow() {
+                        break Err(anyhow!("warm-up {range} cancelled"));
+                    }
                     let client = match reqwest::Client::builder()
                         .connect_timeout(WARM_CONNECT_TIMEOUT)
                         .build()
@@ -2057,14 +2181,27 @@ async fn warm_stream(url: &str, length: Option<u64>) {
                         Ok(client) => client,
                         Err(err) => break Err(anyhow!("warm-up client unavailable: {err:#}")),
                     };
-                    match fetch_first_chunk(&client, &url, &range, Some(WARM_IDLE_TIMEOUT)).await {
+                    match fetch_first_chunk(
+                        &client,
+                        &url,
+                        &range,
+                        Some(WARM_IDLE_TIMEOUT),
+                        Some(&mut tail_cancel),
+                    )
+                    .await
+                    {
                         Ok(bytes) => break Ok(bytes),
                         Err(err) => {
                             attempt += 1;
-                            if attempt > WARM_TAIL_ATTEMPTS {
+                            if attempt > WARM_TAIL_ATTEMPTS || *tail_cancel.borrow() {
                                 break Err(err);
                             }
-                            tokio::time::sleep(WARM_RETRY_DELAY).await;
+                            tokio::select! {
+                                _ = wait_cancelled(&mut tail_cancel) => {
+                                    break Err(anyhow!("warm-up {range} cancelled"));
+                                }
+                                _ = tokio::time::sleep(WARM_RETRY_DELAY) => {}
+                            }
                         }
                     }
                 };
@@ -2120,12 +2257,23 @@ async fn fetch_first_chunk(
     url: &str,
     range: &str,
     idle_timeout: Option<std::time::Duration>,
+    mut cancel: Option<&mut watch::Receiver<bool>>,
 ) -> Result<u64> {
-    let mut response = client
+    if cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
+        return Err(anyhow!("warm-up {range} cancelled"));
+    }
+    let request = client
         .get(url)
         .header(reqwest::header::RANGE, range)
-        .send()
-        .await
+        .send();
+    let sent = match cancel.as_deref_mut() {
+        Some(rx) => tokio::select! {
+            _ = wait_cancelled(rx) => return Err(anyhow!("warm-up {range} cancelled")),
+            res = request => res,
+        },
+        None => request.await,
+    };
+    let mut response = sent
         .with_context(|| format!("warm-up request {range} failed"))?;
 
     // A non-success status means the range was not served; draining would
@@ -2145,17 +2293,40 @@ async fn fetch_first_chunk(
         if drained >= WARM_DRAIN_BYTES {
             break;
         }
+        if cancel.as_deref().is_some_and(|rx| *rx.borrow()) {
+            return Err(anyhow!("warm-up {range} cancelled"));
+        }
         let chunk = match idle_timeout {
-            Some(idle) => match tokio::time::timeout(idle, response.chunk()).await {
-                Ok(inner) => inner,
-                Err(_) => {
-                    return Err(anyhow!(
-                        "warm-up {range} stalled: no bytes for {}s (drained {drained})",
-                        idle.as_secs()
-                    ));
+            Some(idle) => {
+                let next = tokio::time::timeout(idle, response.chunk());
+                let result = match cancel.as_deref_mut() {
+                    Some(rx) => tokio::select! {
+                        _ = wait_cancelled(rx) => {
+                            return Err(anyhow!("warm-up {range} cancelled"));
+                        }
+                        res = next => res,
+                    },
+                    None => next.await,
+                };
+                match result {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "warm-up {range} stalled: no bytes for {}s (drained {drained})",
+                            idle.as_secs()
+                        ));
+                    }
                 }
+            }
+            None => match cancel.as_deref_mut() {
+                Some(rx) => tokio::select! {
+                    _ = wait_cancelled(rx) => {
+                        return Err(anyhow!("warm-up {range} cancelled"));
+                    }
+                    res = response.chunk() => res,
+                },
+                None => response.chunk().await,
             },
-            None => response.chunk().await,
         };
         match chunk {
             Ok(Some(chunk)) => {
@@ -2175,6 +2346,13 @@ async fn fetch_first_chunk(
     }
 
     Ok(drained)
+}
+
+/// Resolve once the warm-up's cancellation channel is set (or its sender was
+/// dropped). Used inside `tokio::select!` to abort a blocked HTTP read or
+/// retry sleep promptly when the torrent/file is left.
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|cancelled| *cancelled).await;
 }
 
 /// Move `source` to `target`, across filesystems when necessary.
@@ -2406,6 +2584,21 @@ mod tests {
     fn removal_is_immediate_without_a_hold() {
         let mut holds = Holds::default();
 
+        assert!(holds.request_removal(5));
+    }
+
+    /// Embedded close/next-episode teardown drops every stale hold at once so
+    /// a repeated hold can never defer torrent (and RAM) removal forever.
+    #[test]
+    fn force_release_clears_every_hold_and_pending_removal() {
+        let mut holds = Holds::default();
+        holds.hold(5);
+        holds.hold(5);
+        assert!(!holds.request_removal(5));
+
+        assert_eq!(holds.force_release(5), 2);
+        assert!(!holds.counts.contains_key(&5));
+        assert!(!holds.pending.contains(&5));
         assert!(holds.request_removal(5));
     }
 

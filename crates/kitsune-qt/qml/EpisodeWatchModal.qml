@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
+import QtQuick.Effects
 import QtQuick.Window
 import com.kitsune.app
 
@@ -22,6 +23,22 @@ Popup {
     property string animeBanner: ""
     property string animeTitle: ""
     property bool autoPlay: false
+
+    // ClearLogo shown by the episode loading screen (Stremio-style splash).
+    // Resolved separately from playback so a slow or missing logo never delays
+    // an episode; the plain title is the fallback.
+    property int animeAnilistId: 0
+    property string clearLogoUrl: ""
+    property bool clearLogoReady: false
+    property bool clearLogoFailed: false
+    property bool clearLogoPending: false
+    property int clearLogoRequestedFor: 0
+    readonly property bool clearLogoVisible: DisplayPreferences.clearLogos
+        && modal.clearLogoUrl !== "" && modal.clearLogoReady
+    readonly property bool clearLogoWaiting: DisplayPreferences.clearLogos
+        && modal.animeAnilistId > 0 && !modal.clearLogoVisible
+        && (modal.clearLogoPending
+            || (modal.clearLogoUrl !== "" && !modal.clearLogoFailed))
 
     property string stage: "releases"
     property var releases: []
@@ -81,6 +98,137 @@ Popup {
     // recording timer is paused, so the previous episode's position can never
     // leak into the new episode's display or saved progress.
     property bool episodeLoading: false
+    // True for the short moment between mpv reporting the file loaded and the
+    // loading splash handing over to the video: the logo comes up to full
+    // colour during it, like Stremio's connection confirmation.
+    property bool episodeLoadReady: false
+    // How much of the splash ClearLogo is filled in (left to right) as the
+    // episode's loading stages complete: dark at 0, fully lit and glowing at 1.
+    property real episodeLoadFill: 0
+
+    // True once this episode's stream URL (or local path) is known.
+    property bool streamResolved: false
+    // Seconds in a row with nothing useful arriving. Time spent loading does
+    // not count on its own: a big episode on a healthy swarm is not a problem.
+    property int stalledSeconds: 0
+    // MiB/s. Below this the release is unlikely to keep up with playback.
+    readonly property real stallSpeed: 0.2
+    // The file list of a magnet can be slow to arrive, so wait longer for it.
+    readonly property bool loadingSlow:
+        modal.stalledSeconds >= (modal.torrentId < 0 ? 30 : 20)
+    readonly property string slowHint: {
+        if (modal.torrentId < 0) return "This release is not responding."
+        const p = modal.progress
+        if (!p || !p.peersLive) return "No peers are sending this release."
+        return "This release is downloading very slowly."
+    }
+    onTorrentIdChanged: modal.stalledSeconds = 0
+
+    // True while waiting is expected, or the data is already coming in.
+    function loadingHealthy() {
+        if (modal.nextAdvancePending) return true   // still searching
+        if (modal.torrentId < 0) return false       // waiting for the release
+        const p = modal.progress
+        if (!p) return false
+        return p.state === "initializing" || p.finished
+            || modal.fileFraction() >= 1 || p.downloadMbps >= modal.stallSpeed
+    }
+
+    Timer {
+        interval: 1000
+        repeat: true
+        running: modal.stage === "play" && modal.episodeLoading
+            && !modal.episodeLoadReady && !modal.localPlayback
+        onTriggered: modal.stalledSeconds =
+            modal.loadingHealthy() ? 0 : modal.stalledSeconds + 1
+    }
+
+    // Keep the fill moving between milestones. It slows as it goes and never
+    // passes 92%; only `onFileLoaded` completes it.
+    Timer {
+        interval: 100
+        repeat: true
+        running: modal.stage === "play" && modal.episodeLoading
+            && !modal.episodeLoadReady && !episodeLoadFillAnim.running
+        onTriggered: modal.episodeLoadFill +=
+            Math.max(0, 0.92 - modal.episodeLoadFill) * 0.012
+    }
+
+    function loadingStageText() {
+        if (modal.episodeLoadReady) return "Ready"
+        if (modal.localPlayback) return "Opening file"
+        if (modal.nextAdvancePending) return "Finding the next episode"
+        const p = modal.progress
+        if (p && p.state === "initializing") return "Checking files"
+        if (modal.streamResolved)
+            return p && !p.finished && !p.peersLive ? "Finding peers" : "Buffering"
+        if (modal.torrentId >= 0 && modal.chosenIdx >= 0) return "Opening stream"
+        return "Opening release"
+    }
+
+    function loadingStatusText() {
+        const parts = [modal.loadingStageText()]
+        const p = modal.progress
+        if (!modal.localPlayback && modal.torrentId >= 0 && p) {
+            if (p.downloadMbps > 0) parts.push(p.downloadMbps.toFixed(1) + " MiB/s")
+            const peers = p.peersLive || 0
+            if (peers > 0) parts.push(peers + (peers === 1 ? " peer" : " peers"))
+        }
+        return parts.join(" \u00b7 ")
+    }
+
+    // --- Torrent add requests ----------------------------------------------
+    //
+    // Adds are async and can finish out of order. Each reply carries its
+    // source (magnet or path), so one the reader backed out of is dropped.
+    property string pendingAddSource: ""
+    property var abandonedAdds: []
+
+    function abandonAdd() {
+        if (modal.pendingAddSource === "") return
+        modal.abandonedAdds = modal.abandonedAdds.concat([modal.pendingAddSource])
+        modal.pendingAddSource = ""
+    }
+
+    function requestAdd(source, isFile) {
+        modal.abandonAdd()
+        modal.pendingAddSource = String(source)
+        if (isFile) modal.backend.addTorrentFile(source)
+        else modal.backend.addMagnet(source)
+    }
+
+    function forgetAbandonedAdd(source) {
+        const at = modal.abandonedAdds.indexOf(source)
+        if (at < 0) return false
+        const next = modal.abandonedAdds.slice()
+        next.splice(at, 1)
+        modal.abandonedAdds = next
+        return true
+    }
+
+    // The way out of the loading screen.
+    function leaveLoading() {
+        if (modal.localPlayback) {
+            modal.backToDownloads()
+            return
+        }
+        modal.resumeLast = false
+        modal.directResume = false
+        modal.cachedEpisodeOpen = false
+        modal.pendingCachedSource = null
+        modal.backToReleases()
+        if (modal.releases.length > 0) return
+        if (modal.titles.length > 0) modal.search()
+        else modal.searching = true   // `onAnimeReady` starts the search
+    }
+
+    onEpisodeLoadingChanged: {
+        stalledSeconds = 0
+        splashReadyTimer.stop()
+        splashGraceTimer.stop()
+        episodeLoadReady = false
+        if (modal.episodeLoading) modal.resetEpisodeLoadFill()
+    }
 
     // End-of-episode prompt/auto-next state.
     readonly property bool autoPlayNext: modal.appSettings.autoPlayNext !== false
@@ -124,6 +272,65 @@ Popup {
     // Detail page uses. 0 means the metadata is unknown, so Next stays
     // available rather than guessing the work has ended.
     property int lastAvailableEpisode: 0
+
+    function resetClearLogo() {
+        modal.animeAnilistId = 0
+        modal.clearLogoUrl = ""
+        modal.clearLogoReady = false
+        modal.clearLogoFailed = false
+        modal.clearLogoPending = false
+        modal.clearLogoRequestedFor = 0
+    }
+
+    function loadClearLogo() {
+        if (!modal.backend || !DisplayPreferences.clearLogos) return
+        const id = modal.animeAnilistId
+        if (id <= 0) return
+        if (modal.clearLogoRequestedFor === id) return
+        modal.clearLogoRequestedFor = id
+        modal.clearLogoPending = true
+        modal.backend.getClearLogo(id)
+    }
+
+    function setAnimeAnilistId(id) {
+        const next = (typeof id === "number" && id > 0) ? id : 0
+        if (next === modal.animeAnilistId) return
+        modal.clearLogoReady = false
+        modal.clearLogoFailed = false
+        modal.clearLogoPending = false
+        modal.clearLogoUrl = ""
+        modal.animeAnilistId = next
+        modal.clearLogoRequestedFor = 0
+        modal.loadClearLogo()
+    }
+
+    // The stream has loaded; hand over to the video once the ClearLogo has
+    // settled (or its grace window runs out). Called both by the timer and by
+    // the logo resolver so a late-arriving logo is still shown.
+    function logoResolvedForSplash() {
+        if (modal.stage !== "play" || !modal.episodeLoadReady) return
+        if (modal.episodeLoading) {
+            splashReadyTimer.restart()
+            splashGraceTimer.restart()
+        }
+    }
+
+    function resetEpisodeLoadFill() {
+        episodeLoadFillAnim.stop()
+        modal.episodeLoadFill = 0
+    }
+
+    // Advance the splash fill to a loading milestone. Monotonic within one
+    // episode so a later step never makes the lit part shrink.
+    function advanceEpisodeLoadFill(target, duration) {
+        const next = Math.max(0, Math.min(1, target))
+        if (next <= modal.episodeLoadFill) return
+        episodeLoadFillAnim.stop()
+        episodeLoadFillAnim.from = modal.episodeLoadFill
+        episodeLoadFillAnim.to = next
+        episodeLoadFillAnim.duration = duration !== undefined ? duration : 360
+        episodeLoadFillAnim.start()
+    }
 
     function fmtTime(seconds) {
         if (!seconds || seconds <= 0 || !isFinite(seconds)) return "00:00"
@@ -194,6 +401,37 @@ Popup {
         }
     }
 
+    // Smoothly sweeps the logo-fill boundary between loading milestones.
+    NumberAnimation {
+        id: episodeLoadFillAnim
+        target: modal
+        property: "episodeLoadFill"
+        duration: 360
+        easing.type: Easing.OutCubic
+    }
+
+    // Let the fully lit ClearLogo read for a beat before the video takes over.
+    // If the logo lookup is still in flight the grace timer caps how long the
+    // splash may hold the already-loaded video.
+    Timer {
+        id: splashReadyTimer
+        interval: 520
+        onTriggered: {
+            if (modal.stage !== "play" || !modal.episodeLoadReady) return
+            if (modal.clearLogoWaiting) return
+            modal.episodeLoading = false
+        }
+    }
+
+    Timer {
+        id: splashGraceTimer
+        interval: 1400
+        onTriggered: {
+            if (modal.stage === "play" && modal.episodeLoadReady)
+                modal.episodeLoading = false
+        }
+    }
+
     Timer {
         id: resumeApply
         interval: 400
@@ -227,6 +465,14 @@ Popup {
     }
 
     property int torrentId: -1
+    // The single torrent id this modal currently holds for the embedded
+    // player. Exactly one hold is taken per torrent, and released on leave or
+    // switch, so a pack of episode switches cannot accumulate holds that keep
+    // removal (and the RAM buffer) pinned after the player closes.
+    property int heldTorrentId: -1
+    // True when leaving the player for the file drawer paused a RAM torrent;
+    // play() resumes it before preparing the next file.
+    property bool pausedForFiles: false
     // Local playback reuses the torrent file list and player stage, but every
     // row is a completed download and no torrent/peer UI is shown.
     property bool localPlayback: false
@@ -380,7 +626,717 @@ Popup {
             + String(modal.animeId || 0)
     }
 
+    property string animeSynopsis: ""
+    // The combined drawer lists episodes, each with the file that would play
+    // for it; this switches it to the plain file list.
+    property bool drawerFilesOnly: false
+    readonly property bool drawerShowsFiles:
+        drawerFilesOnly || episodeNumber <= 0
+
+    // The file behind an episode row, or null. Mirrors `playEpisode`.
+    function fileForEpisode(n) {
+        if (modal.localPlayback) {
+            for (const f of modal.files) {
+                if (modal.episodeOfFile(f) === n) return f
+            }
+            return null
+        }
+        const chosen = modal.fileByIdx(modal.chosenIdx)
+        if (n === modal.episodeNumber) return chosen
+        const current = modal.episodeOfFile(chosen)
+        if (modal.torrentId < 0 || current <= 0 || modal.episodeNumber <= 0)
+            return null
+        const wanted = current + (n - modal.episodeNumber)
+        for (const f of modal.orderedPlayableFiles()) {
+            if (modal.episodeOfFile(f) === wanted) return f
+        }
+        return null
+    }
+
+    function toggleDrawer() {
+        modal.filesDrawerOpen = !modal.filesDrawerOpen
+    }
+
+    // --- Drawer auto-scroll ------------------------------------------------
+
+    property bool drawerScrollPending: false
+    property int drawerScrollTries: 0
+
+    Timer {
+        id: drawerScrollTimer
+        interval: 50
+        repeat: true
+        onTriggered: modal.flushDrawerScroll()
+    }
+
+    // Row of the playing episode inside episodeList(), or -1. Searching by
+    // number (instead of assuming number-1) keeps local downloads correct:
+    // their list only contains files that exist, so rows are not contiguous.
+    function episodeDrawerRow() {
+        const rows = modal.episodeList()
+        for (let i = 0; i < rows.length; i++) {
+            if (rows[i].number === modal.episodeNumber) return i
+        }
+        return -1
+    }
+
+    function requestDrawerScroll() {
+        if (!modal.filesDrawerOpen) return
+        modal.drawerScrollPending = true
+        modal.drawerScrollTries = 0
+        drawerScrollTimer.restart()
+        Qt.callLater(modal.flushDrawerScroll)
+    }
+
+    function flushDrawerScroll() {
+        if (!modal.drawerScrollPending || !modal.filesDrawerOpen) {
+            drawerScrollTimer.stop()
+            return
+        }
+        const view = modal.drawerShowsFiles ? fileList : episodeView
+        // Wait for rows AND laid-out geometry; the timer keeps retrying.
+        if (!view || view.count <= 0 || view.height <= 0) return
+        // The reader grabbed the list: never yank it back.
+        if (view.flicking || view.dragging) {
+            modal.drawerScrollPending = false
+            drawerScrollTimer.stop()
+            return
+        }
+        const row = modal.drawerShowsFiles
+            ? modal.chosenFileRow() : modal.episodeDrawerRow()
+        if (row >= 0)
+            view.positionViewAtIndex(Math.min(row, view.count - 1), ListView.Center)
+        modal.drawerScrollTries += 1
+        if (modal.drawerScrollTries >= 3 || row < 0) {
+            modal.drawerScrollPending = false
+            drawerScrollTimer.stop()
+        }
+    }
+
+    onFilesDrawerOpenChanged: modal.requestDrawerScroll()
+    onDrawerShowsFilesChanged: modal.requestDrawerScroll()
+    onEpisodeNumberChanged: if (modal.filesDrawerOpen) modal.requestDrawerScroll()
+    onChosenIdxChanged: if (modal.filesDrawerOpen) modal.requestDrawerScroll()
+
+    // Rows for the episode drawer.
+    function episodeList() {
+        const rows = []
+        if (modal.localPlayback) {
+            const seen = ({})
+            for (const f of modal.orderedPlayableFiles()) {
+                const n = modal.episodeOfFile(f)
+                if (n <= 0 || seen[n]) continue
+                seen[n] = true
+                const known = modal.episodeCatalogue[String(n)]
+                rows.push({
+                    "number": n,
+                    "title": known ? modal.cleanEpisodeTitle(known.title, n) : "",
+                    "thumbnail": known ? known.thumbnail : ""
+                })
+            }
+            return rows
+        }
+        const known = modal.lastAvailableEpisode > 0
+            ? modal.lastAvailableEpisode : modal.animeEpisodeCount
+        const count = Math.max(known, modal.episodeNumber)
+        for (let n = 1; n <= count; n++) {
+            const entry = modal.episodeCatalogue[String(n)]
+            rows.push({
+                "number": n,
+                "title": entry ? modal.cleanEpisodeTitle(entry.title, n) : "",
+                "thumbnail": entry ? entry.thumbnail : ""
+            })
+        }
+        return rows
+    }
+
+    // Jump to any episode: from this pack or download list when it is there,
+    // otherwise through the normal release list.
+    function playEpisode(n) {
+        modal.filesDrawerOpen = false
+        if (n === modal.episodeNumber) return
+        if (modal.localPlayback) {
+            for (let i = 0; i < modal.files.length; i++) {
+                if (modal.episodeOfFile(modal.files[i]) === n) {
+                    modal.resumeEligible = false
+                    modal.playLocal(i)
+                    return
+                }
+            }
+            return
+        }
+        const current = modal.episodeOfFile(modal.fileByIdx(modal.chosenIdx))
+        if (modal.torrentId >= 0 && current > 0 && modal.episodeNumber > 0) {
+            const wanted = current + (n - modal.episodeNumber)
+            for (const f of modal.orderedPlayableFiles()) {
+                if (modal.episodeOfFile(f) === wanted) {
+                    modal.resumeEligible = false
+                    modal.play(f.idx)
+                    return
+                }
+            }
+        }
+        const shift = modal.offset()
+        modal.finishCurrentEpisode()
+        modal.episodeNumber = n
+        modal.absoluteEpisode = n + shift
+        modal.showNextEpisodeSearch()
+    }
+
+    function topSubtitle() {
+        if (modal.episodeNumber <= 0) return modal.chosenFileName()
+        let text = "Episode " + modal.episodeNumber
+        if (modal.animeEpisodeCount >= modal.episodeNumber)
+            text += " of " + modal.animeEpisodeCount
+        const title = modal.currentEpisodeTitle()
+        return title.length > 0 ? text + " \u00b7 " + title : text
+    }
+
+    function streamPillText() {
+        const p = modal.progress
+        if (modal.localPlayback || modal.torrentId < 0 || !p) return "Video details"
+        if (modal.fileFraction() >= 1) return "Downloaded"
+        const peers = p.peersLive || 0
+        return (p.downloadMbps || 0).toFixed(1) + " MiB/s \u00b7 " + peers
+            + (peers === 1 ? " peer" : " peers")
+    }
+
+    function streamPillColor() {
+        const p = modal.progress
+        if (modal.localPlayback || modal.fileFraction() >= 1) return Theme.healthGreen
+        if (!p) return Theme.healthRed
+        if (p.downloadMbps >= 1) return Theme.healthGreen
+        return p.downloadMbps >= modal.stallSpeed ? Theme.healthYellow : Theme.healthRed
+    }
+
+    function langName(code) {
+        const c = String(code || "").toLowerCase()
+        const names = {
+            "en": "English", "eng": "English",
+            "ja": "Japanese", "jpn": "Japanese",
+            "ar": "Arabic", "ara": "Arabic",
+            "fr": "French", "fre": "French", "fra": "French",
+            "de": "German", "ger": "German", "deu": "German",
+            "es": "Spanish", "spa": "Spanish",
+            "it": "Italian", "ita": "Italian",
+            "pt": "Portuguese", "por": "Portuguese",
+            "ru": "Russian", "rus": "Russian",
+            "ko": "Korean", "kor": "Korean",
+            "zh": "Chinese", "chi": "Chinese", "zho": "Chinese",
+            "hi": "Hindi", "hin": "Hindi",
+            "id": "Indonesian", "ind": "Indonesian",
+            "ms": "Malay", "msa": "Malay", "may": "Malay",
+            "th": "Thai", "tha": "Thai",
+            "vi": "Vietnamese", "vie": "Vietnamese",
+            "tr": "Turkish", "tur": "Turkish",
+            "pl": "Polish", "pol": "Polish",
+            "nl": "Dutch", "dut": "Dutch", "nld": "Dutch",
+            "sv": "Swedish", "swe": "Swedish",
+            "fi": "Finnish", "fin": "Finnish",
+            "no": "Norwegian", "nor": "Norwegian",
+            "da": "Danish", "dan": "Danish",
+            "cs": "Czech", "ces": "Czech", "cze": "Czech",
+            "hu": "Hungarian", "hun": "Hungarian",
+            "ro": "Romanian", "ron": "Romanian", "rum": "Romanian",
+            "uk": "Ukrainian", "ukr": "Ukrainian",
+            "he": "Hebrew", "heb": "Hebrew",
+            "und": "Undetermined"
+        }
+        return names[c] || String(code || "")
+    }
+
+    function friendlyCodec(codec, desc) {
+        const c = String(codec || "").toLowerCase()
+        const labels = {
+            "ass": "ASS",
+            "ssa": "SSA",
+            "subrip": "SubRip",
+            "srt": "SubRip",
+            "webvtt": "WebVTT",
+            "vtt": "WebVTT",
+            "hdmv_pgs_subtitle": "PGS",
+            "pgs": "PGS",
+            "pgssub": "PGS",
+            "dvd_subtitle": "DVD",
+            "dvdsub": "DVD",
+            "dvb_subtitle": "DVB",
+            "dvbsub": "DVB",
+            "mov_text": "TX3G",
+            "tx3g": "TX3G",
+            "text": "Text",
+            "eia_608": "CEA-608",
+            "arib_caption": "ARIB",
+            "h264": "H.264",
+            "avc": "H.264",
+            "hevc": "HEVC",
+            "h265": "HEVC",
+            "av1": "AV1",
+            "vp9": "VP9",
+            "vp8": "VP8",
+            "mpeg2video": "MPEG-2",
+            "mpeg4": "MPEG-4",
+            "aac": "AAC",
+            "ac3": "AC-3",
+            "eac3": "E-AC-3",
+            "dts": "DTS",
+            "truehd": "TrueHD",
+            "flac": "FLAC",
+            "opus": "Opus",
+            "vorbis": "Vorbis",
+            "mp3": "MP3",
+            "pcm_s16le": "PCM",
+            "pcm_s24le": "PCM"
+        }
+        if (labels[c]) return labels[c]
+        if (validValue(desc)) return String(desc)
+        return validValue(codec) ? String(codec) : ""
+    }
+
+    function friendlyColor(v) {
+        if (!validValue(v)) return ""
+        const key = String(v).toLowerCase()
+        const names = {
+            "bt.601": "BT.601",
+            "bt.601-525": "BT.601 (525)",
+            "bt.601-625": "BT.601 (625)",
+            "bt.709": "BT.709",
+            "bt.2020": "BT.2020",
+            "bt.2020-ncl": "BT.2020 (NCL)",
+            "bt.2020-cl": "BT.2020 (CL)",
+            "bt.2100-pq": "BT.2100 PQ (HDR10)",
+            "bt.2100-hlg": "BT.2100 HLG",
+            "bt.470m": "BT.470M",
+            "bt.1886": "BT.1886",
+            "smpte-240m": "SMPTE 240M",
+            "smpte170m": "SMPTE 170M",
+            "smpte240m": "SMPTE 240M",
+            "smpte428": "SMPTE 428",
+            "smpte431": "SMPTE 431",
+            "smpte432": "SMPTE 432",
+            "smpte2084": "PQ (HDR10)",
+            "arib-std-b67": "HLG",
+            "pq": "PQ (HDR10)",
+            "hlg": "HLG",
+            "st428": "ST 428",
+            "srgb": "sRGB",
+            "linear": "Linear",
+            "gamma1.8": "Gamma 1.8",
+            "gamma2.0": "Gamma 2.0",
+            "gamma2.2": "Gamma 2.2",
+            "gamma2.4": "Gamma 2.4",
+            "gamma2.6": "Gamma 2.6",
+            "gamma2.8": "Gamma 2.8",
+            "dci-p3": "DCI-P3",
+            "display-p3": "Display P3",
+            "dolbyvision": "Dolby Vision",
+            "limited": "Limited",
+            "full": "Full",
+            "tv": "Limited (TV)",
+            "pc": "Full (PC)",
+            "rgb": "RGB",
+            "xyz": "XYZ",
+            "ycgco": "YCGCO",
+            "film-c": "Film C",
+            "film": "Film"
+        }
+        return names[key] || String(v)
+    }
+
+    function friendlyContainer(v) {
+        if (!validValue(v)) return ""
+        const f = String(v).toLowerCase()
+        if (f === "mkv" || f.indexOf("matroska") >= 0)
+            return "Matroska (MKV)"
+        if (f === "webm") return "WebM"
+        if (f.indexOf("mp4") >= 0 || f.indexOf("mov") >= 0)
+            return "MP4 / MOV"
+        if (f.indexOf("mpegts") >= 0) return "MPEG-TS"
+        if (f.indexOf("avi") >= 0) return "AVI"
+        if (f.indexOf("flv") >= 0) return "FLV"
+        if (f.indexOf("ogg") >= 0) return "Ogg"
+        return String(v)
+    }
+
+    function fmtBitrate(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        if (n >= 1000000) return String(Math.round(n / 100000) / 10) + " Mb/s"
+        if (n >= 1000) return Math.round(n / 1000) + " kb/s"
+        return Math.round(n) + " b/s"
+    }
+
+    function fmtSampleRate(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        if (n >= 1000) return String(Math.round(n / 100) / 10) + " kHz"
+        return Math.round(n) + " Hz"
+    }
+
+    function fmtFps(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        return String(Math.round(n * 1000) / 1000) + " fps"
+    }
+
+    function fmtSize(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        const units = ["B", "KB", "MB", "GB", "TB"]
+        let value = n
+        let unit = 0
+        while (value >= 1024 && unit < units.length - 1) {
+            value /= 1024
+            unit++
+        }
+        return value.toFixed(unit === 0 ? 0 : (value < 10 ? 2 : 1))
+            + " " + units[unit]
+    }
+
+    function fmtDuration(v) {
+        if (!validValue(v)) return ""
+        const n = Number(v)
+        if (!isFinite(n) || n <= 0) return ""
+        return modal.fmtTime(n)
+    }
+
+    function fmtChannels() {
+        const count = Number(modal.rawProp("audio-params/channel-count"))
+        const human = modal.rawProp("audio-params/hr-channels")
+        const layout = modal.rawProp("audio-params/channels")
+        let layoutText = ""
+        if (validValue(human)) layoutText = String(human)
+        else if (validValue(layout)) layoutText = String(layout)
+        if (isFinite(count) && count > 0) {
+            if (layoutText.length > 0) return count + " ch \u00b7 " + layoutText
+            if (count === 1) return "1 ch \u00b7 Mono"
+            if (count === 2) return "2 ch \u00b7 Stereo"
+            if (count === 6) return "6 ch \u00b7 5.1"
+            if (count === 8) return "8 ch \u00b7 7.1"
+            return count + " ch"
+        }
+        return layoutText
+    }
+
+    function currentTrackCodec(kind) {
+        return friendlyCodec(prop("current-tracks/" + kind + "/codec"),
+            prop("current-tracks/" + kind + "/codec-desc"))
+    }
+
+    function currentTrackProfile(kind) {
+        const v = rawProp("current-tracks/" + kind + "/codec-profile")
+        return validValue(v) ? String(v) : ""
+    }
+
+    function trackRows(kind) {
+        const out = []
+        if (!playerLoader.item || !playerLoader.item.getProperty) return out
+        const count = Number(rawProp("track-list/count")) || 0
+        for (let i = 0; i < count; i++) {
+            const base = "track-list/" + i + "/"
+            if (String(rawProp(base + "type") || "") !== kind) continue
+            out.push({
+                id: Number(rawProp(base + "id")) || 0,
+                codec: String(rawProp(base + "codec") || ""),
+                codecDesc: String(rawProp(base + "codec-desc") || ""),
+                lang: String(rawProp(base + "lang") || ""),
+                title: String(rawProp(base + "title") || ""),
+                default: rawProp(base + "default") === true,
+                forced: rawProp(base + "forced") === true,
+                external: rawProp(base + "external") === true,
+                selected: rawProp(base + "selected") === true
+            })
+        }
+        return out
+    }
+
+    function selectedTrackIn(tracks) {
+        for (let i = 0; i < tracks.length; i++) {
+            if (tracks[i].selected) return tracks[i]
+        }
+        return null
+    }
+
+    function trackIdentity(t, fallback) {
+        if (!t) return ""
+        const parts = []
+        const lang = t.lang ? langName(t.lang) : ""
+        if (lang) parts.push(lang)
+        if (t.title && t.title.toLowerCase() !== lang.toLowerCase())
+            parts.push(t.title)
+        if (parts.length === 0) parts.push((fallback || "Track") + " " + t.id)
+        return parts.join(" \u00b7 ")
+    }
+
+    function trackDescription(t, includeSelected, fallback) {
+        const parts = [trackIdentity(t, fallback)]
+        const codec = friendlyCodec(t.codec, t.codecDesc)
+        if (codec) parts.push(codec)
+        const flags = []
+        if (includeSelected && t.selected) flags.push("Selected")
+        if (t.default) flags.push("Default")
+        if (t.forced) flags.push("Forced")
+        if (t.external) flags.push("External")
+        if (flags.length > 0) parts.push(flags.join(", "))
+        return parts.join(" \u00b7 ")
+    }
+
+    function detailSections() {
+        const _tick = modal.infoTick
+        const sections = []
+
+        const streamRows = []
+        const p = modal.progress
+        if (!modal.localPlayback && modal.torrentId >= 0 && p) {
+            streamRows.push({ k: "Download", v: (p.downloadMbps || 0).toFixed(1) + " MiB/s" })
+            streamRows.push({ k: "Upload", v: (p.uploadMbps || 0).toFixed(1) + " MiB/s" })
+            streamRows.push({ k: "Peers", v: String(p.peersLive || 0) })
+            streamRows.push({ k: "Cached ahead",
+                v: bottomControls.fmtCacheAhead(bottomControls.cacheAheadSeconds()) })
+            const disk = bottomControls.cachedInfo()
+            if (disk) streamRows.push({ k: "On disk",
+                v: bottomControls.fmtBytes(disk.done) + " / "
+                    + bottomControls.fmtBytes(disk.total) })
+            const ram = p.ramBuffer
+            if (ram) streamRows.push({ k: "RAM buffer",
+                v: bottomControls.fmtMib(ram.storedBytes) + " / "
+                    + bottomControls.fmtMib(ram.limitBytes) + " MiB" })
+        }
+        const fileName = modal.chosenFileName()
+        if (validValue(fileName)) streamRows.push({ k: "File", v: fileName })
+        const size = modal.fmtSize(modal.rawProp("file-size"))
+        if (size) streamRows.push({ k: "Size", v: size })
+        const container = modal.friendlyContainer(modal.prop("file-format"))
+        if (container) streamRows.push({ k: "Container", v: container })
+        const duration = modal.fmtDuration(modal.rawProp("duration"))
+        if (duration) streamRows.push({ k: "Duration", v: duration })
+        if (streamRows.length > 0)
+            sections.push({ title: "Stream", rows: streamRows })
+
+        const videoRows = []
+        const resolution = modal.videoSize()
+        if (validValue(resolution))
+            videoRows.push({ k: "Resolution", v: resolution })
+        const containerFps = modal.fmtFps(modal.rawProp("container-fps"))
+        if (containerFps)
+            videoRows.push({ k: "Container FPS", v: containerFps })
+        const measuredFps = modal.fmtFps(modal.rawProp("estimated-vf-fps"))
+        if (measuredFps)
+            videoRows.push({ k: "Measured FPS", v: measuredFps })
+        const videoCodec = modal.currentTrackCodec("video")
+        if (videoCodec)
+            videoRows.push({ k: "Video codec", v: videoCodec })
+        const videoProfile = modal.currentTrackProfile("video")
+        if (videoProfile)
+            videoRows.push({ k: "Video profile", v: videoProfile })
+        const pixelFormat = modal.rawProp("video-params/pixelformat")
+        if (validValue(pixelFormat))
+            videoRows.push({ k: "Pixel format", v: String(pixelFormat) })
+        const videoBitrate = modal.fmtBitrate(modal.rawProp("video-bitrate"))
+        if (videoBitrate)
+            videoRows.push({ k: "Video bitrate", v: videoBitrate })
+        const primaries = modal.friendlyColor(modal.rawProp("video-params/primaries"))
+        if (primaries)
+            videoRows.push({ k: "Primaries", v: primaries })
+        const transfer = modal.friendlyColor(modal.rawProp("video-params/gamma"))
+        if (transfer)
+            videoRows.push({ k: "Transfer", v: transfer })
+        const matrix = modal.friendlyColor(modal.rawProp("video-params/colormatrix"))
+        if (matrix)
+            videoRows.push({ k: "Color matrix", v: matrix })
+        const range = modal.friendlyColor(modal.rawProp("video-params/colorlevels"))
+        if (range)
+            videoRows.push({ k: "Color range", v: range })
+        const rotation = Number(modal.rawProp("video-params/rotate"))
+        if (isFinite(rotation) && rotation !== 0)
+            videoRows.push({ k: "Rotation", v: Math.round(rotation) + "\u00b0" })
+        const hwdecRaw = modal.rawProp("hwdec-current")
+        if (validValue(hwdecRaw)) {
+            const hw = String(hwdecRaw).toLowerCase() === "no"
+                ? "Software" : String(hwdecRaw)
+            videoRows.push({ k: "HW decoding", v: hw })
+        }
+        if (videoRows.length > 0)
+            sections.push({ title: "Video", rows: videoRows })
+
+        const audioTracks = modal.trackRows("audio")
+        const selectedAudio = modal.selectedTrackIn(audioTracks)
+        const audioRows = []
+        if (selectedAudio)
+            audioRows.push({ k: "Track", v: modal.trackIdentity(selectedAudio, "Audio") })
+        const audioCodec = modal.currentTrackCodec("audio")
+        if (audioCodec)
+            audioRows.push({ k: "Audio codec", v: audioCodec })
+        const audioProfile = modal.currentTrackProfile("audio")
+        if (audioProfile)
+            audioRows.push({ k: "Audio profile", v: audioProfile })
+        const channels = modal.fmtChannels()
+        if (channels)
+            audioRows.push({ k: "Channels", v: channels })
+        const sampleRate = modal.fmtSampleRate(modal.rawProp("audio-params/samplerate"))
+        if (sampleRate)
+            audioRows.push({ k: "Sample rate", v: sampleRate })
+        const audioBitrate = modal.fmtBitrate(modal.rawProp("audio-bitrate"))
+        if (audioBitrate)
+            audioRows.push({ k: "Audio bitrate", v: audioBitrate })
+        if (audioTracks.length > 1) {
+            for (let i = 0; i < audioTracks.length; i++) {
+                audioRows.push({ k: "Audio " + (i + 1),
+                    v: modal.trackDescription(audioTracks[i], true, "Audio") })
+            }
+        }
+        if (audioRows.length > 0)
+            sections.push({ title: "Audio", rows: audioRows })
+
+        const subTracks = modal.trackRows("sub")
+        const selectedSub = modal.selectedTrackIn(subTracks)
+        const subRows = []
+        if (selectedSub) {
+            subRows.push({ k: "Selected",
+                v: modal.trackDescription(selectedSub, false, "Subtitle") })
+        } else {
+            subRows.push({ k: "Selected",
+                v: subTracks.length > 0
+                    ? "Off \u00b7 " + subTracks.length
+                        + (subTracks.length === 1
+                            ? " track available" : " tracks available")
+                    : "None" })
+        }
+        const subBitrate = modal.fmtBitrate(modal.rawProp("sub-bitrate"))
+        if (subBitrate)
+            subRows.push({ k: "Subtitle bitrate", v: subBitrate })
+        if (subTracks.length > 0 && (subTracks.length > 1 || !selectedSub)) {
+            for (let j = 0; j < subTracks.length; j++) {
+                subRows.push({ k: "Track " + (j + 1),
+                    v: modal.trackDescription(subTracks[j], true, "Subtitle") })
+            }
+        }
+        sections.push({ title: "Subtitles", rows: subRows })
+
+        return sections
+    }
+
+    // Refresh the info popup through a stable ListModel. Live values (speed,
+    // cache, bitrate, ...) are updated in place so the Repeater keeps its
+    // delegates and the Flickable does not jump back to the top every second.
+    // Only a structural change (file/track list) rebuilds the rows.
+    function refreshInfoDetails() {
+        if (!modal.infoOpen) return
+        const sections = modal.detailSections()
+        const flat = []
+        for (let si = 0; si < sections.length; si++) {
+            const sec = sections[si]
+            flat.push({
+                entryKind: "header",
+                entryTitle: sec.title,
+                entryKey: "",
+                entryValue: "",
+                entryTop: si > 0
+            })
+            for (let ri = 0; ri < sec.rows.length; ri++) {
+                const row = sec.rows[ri]
+                flat.push({
+                    entryKind: "row",
+                    entryTitle: "",
+                    entryKey: row.k,
+                    entryValue: row.v,
+                    entryTop: false
+                })
+            }
+        }
+
+        let sameShape = flat.length === infoModel.count
+        if (sameShape) {
+            for (let i = 0; i < flat.length; i++) {
+                const m = infoModel.get(i)
+                if (!m || m.entryKind !== flat[i].entryKind
+                        || m.entryTitle !== flat[i].entryTitle
+                        || m.entryKey !== flat[i].entryKey
+                        || m.entryTop !== flat[i].entryTop) {
+                    sameShape = false
+                    break
+                }
+            }
+        }
+
+        if (!sameShape) {
+            const oldY = infoScroll.contentY
+            infoModel.clear()
+            for (let k = 0; k < flat.length; k++) infoModel.append(flat[k])
+            Qt.callLater(function () {
+                const maxY = Math.max(0, infoScroll.contentHeight - infoScroll.height)
+                infoScroll.contentY = Math.max(0, Math.min(oldY, maxY))
+            })
+            return
+        }
+
+        for (let j = 0; j < flat.length; j++) {
+            if (flat[j].entryKind !== "row") continue
+            if (infoModel.get(j).entryValue !== flat[j].entryValue)
+                infoModel.setProperty(j, "entryValue", flat[j].entryValue)
+        }
+    }
+
+    // Wheel scrolling with a rubber-band overscroll at the top/bottom. The
+    // WheelHandler owns the event so Flickable's unaccepted at-bounds wheel
+    // events can never fall through to the video's volume handler.
+    function scrollWithOverscroll(view, wheel) {
+        const dy = wheel.pixelDelta.y !== 0
+            ? wheel.pixelDelta.y
+            : wheel.angleDelta.y * 0.5
+        if (dy === 0) {
+            wheel.accepted = true
+            return
+        }
+
+        const maxY = Math.max(0, view.contentHeight - view.height)
+        if (maxY <= 0) {
+            view.cancelFlick()
+            view.contentY = 0
+            wheel.accepted = true
+            return
+        }
+
+        const delta = -dy
+        const current = view.contentY
+        const limit = Math.min(72, Math.max(24, view.height * 0.16))
+        let next = current + delta
+
+        if (current < 0) {
+            if (delta > 0) next = Math.min(maxY, current + delta)
+            else next = Math.max(-limit, current + delta * 0.35)
+        } else if (current > maxY) {
+            if (delta < 0) next = Math.max(0, current + delta)
+            else next = Math.min(maxY + limit, current + delta * 0.35)
+        } else if (next < 0) {
+            next = Math.max(-limit, next * 0.5)
+        } else if (next > maxY) {
+            next = Math.min(maxY + limit, maxY + (next - maxY) * 0.5)
+        }
+
+        view.cancelFlick()
+        view.contentY = next
+        overscrollSettle.view = view
+        overscrollSettle.restart()
+        wheel.accepted = true
+    }
+
+    function frameStep(command) {
+        if (bottomControls.castViewActive || !playerLoader.item) return
+        playerLoader.item.command([command])
+    }
+
+    function chapterStep(delta) {
+        if (bottomControls.castViewActive || !playerLoader.item) return
+        playerLoader.item.command(["add", "chapter", String(delta)])
+        modal.seekPeek()
+    }
+
     function clearAnimeAvailability() {
+        modal.animeSynopsis = ""
         modal.animeEpisodeCount = 0
         modal.animeAiredEpisodes = 0
         modal.animeStatus = ""
@@ -398,6 +1354,9 @@ Popup {
         modal.animeAiredEpisodes = isFinite(aired) && aired > 0 ? Math.round(aired) : 0
         modal.animeStatus = String(parsed.status || "")
         modal.animeNextAiring = parsed.nextAiring || null
+        modal.animeSynopsis = String(parsed.description || "")
+            .replace(/<br\s*\/?>/gi, " ").replace(/<[^>]*>/g, "")
+            .replace(/\s+/g, " ").trim()
         modal.rebuildLastAvailableEpisode()
     }
 
@@ -416,6 +1375,14 @@ Popup {
             const t = parsed.title || {}
             modal.animeTitle = t.userPreferred || t.english || t.romaji || ""
         }
+        if (modal.episodeThumbnail.length === 0)
+            modal.episodeThumbnail = parsed.coverImage || ""
+        if (modal.animeBanner.length === 0)
+            modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
+        const cachedAnilist = (typeof parsed.idAnilist === "number" && parsed.idAnilist > 0)
+            ? parsed.idAnilist
+            : ((parsed.provider || "anilist") === "anilist" ? parsed.id : 0)
+        if (cachedAnilist > 0) modal.setAnimeAnilistId(cachedAnilist)
         modal.applyAnimeFacts(parsed)
     }
 
@@ -582,6 +1549,11 @@ Popup {
         return modal.episodeThumbnail || modal.animeBanner || ""
     }
 
+    // Whole words only: a bare "ed" also matched "Opening Credits".
+    readonly property var openingChapterPattern: /\b(op\d*|opening)\b/i
+    readonly property var endingChapterPattern:
+        /\b(ed\d*|ending|outro)\b|\b(end|ending|closing) credits\b|^credits$/i
+
     // Start time of the chapter currently playing, when it is the ending/ED.
     function endingChapterStart(p) {
         if (!p) return -1
@@ -599,7 +1571,7 @@ Popup {
             else break
         }
         if (!current || !current.title) return -1
-        if (!/ed|ending|outro/i.test(String(current.title))) return -1
+        if (!modal.endingChapterPattern.test(String(current.title))) return -1
         const start = Number(current.time)
         return isFinite(start) ? start : -1
     }
@@ -712,6 +1684,105 @@ Popup {
         return ""
     }
 
+    // Alpha mask that reveals its target left to right, with a soft edge.
+    component TopButton: Rectangle {
+        id: topButton
+        property string label: ""
+        property bool showDot: false
+        property color dot: "transparent"
+        signal clicked()
+
+        implicitWidth: topButtonRow.implicitWidth + 20
+        implicitHeight: 30
+        radius: 8
+        color: topButtonMouse.containsMouse ? "#26ffffff" : "transparent"
+
+        Row {
+            id: topButtonRow
+            anchors.centerIn: parent
+            spacing: 6
+            Rectangle {
+                visible: topButton.showDot
+                anchors.verticalCenter: parent.verticalCenter
+                width: 8
+                height: 8
+                radius: 4
+                color: topButton.dot
+            }
+            Text {
+                text: topButton.label
+                color: "white"
+                font.pixelSize: 11
+                font.bold: true
+            }
+        }
+        MouseArea {
+            id: topButtonMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: topButton.clicked()
+        }
+    }
+
+    component BusyRing: Item {
+        id: busyRing
+        property bool spinning: false
+        width: 44
+        height: 44
+
+        Rectangle {
+            anchors.fill: parent
+            radius: 22
+            color: "transparent"
+            border.width: 3
+            border.color: "#40ffffff"
+        }
+        // A dot travelling round the ring.
+        Item {
+            anchors.fill: parent
+            Rectangle {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: -2
+                width: 7
+                height: 7
+                radius: 4
+                color: Theme.accent
+            }
+            RotationAnimation on rotation {
+                from: 0
+                to: 360
+                duration: 900
+                loops: Animation.Infinite
+                running: busyRing.spinning
+            }
+        }
+    }
+
+    component SoftWipeMask: Item {
+        id: wipeMask
+        property real fill: 0
+        visible: false
+        layer.enabled: true
+
+        Rectangle {
+            id: wipe
+            readonly property real feather: wipeMask.width * 0.12
+            width: wipeMask.width + feather
+            height: wipeMask.height
+            x: (wipeMask.fill - 1) * width
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0.0; color: "white" }
+                GradientStop {
+                    position: 1 - wipe.feather / wipe.width
+                    color: "white"
+                }
+                GradientStop { position: 1.0; color: "transparent" }
+            }
+        }
+    }
+
     TextEdit {
         id: clipboard
         visible: false
@@ -741,11 +1812,46 @@ Popup {
     // wires it to the page stack so the modal cannot reach the stack itself.
     signal openDownloadsPage()
 
+    ListModel {
+        id: infoModel
+    }
+
     Timer {
         interval: 1000
         repeat: true
         running: modal.infoOpen && modal.stage === "play"
-        onTriggered: modal.infoTick++
+        onTriggered: {
+            modal.infoTick++
+            modal.refreshInfoDetails()
+        }
+    }
+
+    // After a wheel overscroll ends, spring the view back into bounds using
+    // Flickable's built-in rebound animation.
+    Timer {
+        id: overscrollSettle
+        interval: 120
+        repeat: false
+        property var view: null
+        onTriggered: if (view && view.returnToBounds) view.returnToBounds()
+    }
+
+    function rawProp(name) {
+        const p = playerLoader.item
+        if (!p || !p.getProperty) return undefined
+        try {
+            return p.getProperty(name)
+        } catch (e) {
+            return undefined
+        }
+    }
+
+    function validValue(v) {
+        if (v === undefined || v === null) return false
+        const s = String(v).trim()
+        if (s.length === 0 || s === "\u2014") return false
+        const low = s.toLowerCase()
+        return low !== "unknown" && low !== "unavailable" && low !== "none"
     }
 
     function prop(name) {
@@ -766,25 +1872,83 @@ Popup {
         return w + " \u00d7 " + h
     }
 
-    // --- Dynamic Window Positioning & Aspect Ratio Tuning ----------------
+    // --- Consistent windowed sizing --------------------------------------
+    //
+    // The windowed popup always takes 70% of the window's width, whatever
+    // the video's own resolution: a 480p file and a 1080p file open at the
+    // same size, on every window size. The old absolute pixel caps and the
+    // "never upscale past the video's pixels" clamp are gone -- they were
+    // what made the player tiny on big monitors and inconsistent between
+    // opens. Height follows the video's aspect ratio so mpv never
+    // letterboxes; only an unusually tall picture hits the height cap,
+    // and the width shrinks with it to keep the aspect.
+    //
+    // Before a video is loaded the aspect is 16:9, so the release and file
+    // stages share the same footprint and nothing resizes when playback
+    // starts. Chrome is an overlay, so it needs no extra room reserved.
+    //
+    // `episodeLoadReady` is used as the tick that re-evaluates these bindings
+    // when a new file's dimensions become known. mpv's properties are read on
+    // demand (no change signal), so without a tick the binding would only run
+    // once at start-up.
+    readonly property real videoWidth: {
+        const _tick = modal.episodeLoadReady
+        const item = playerLoader.item
+        if (!item || !item.getProperty) return 0
+        const dw = Number(item.getProperty("dwidth"))
+        if (isFinite(dw) && dw > 0) return dw
+        const w = Number(item.getProperty("width"))
+        return isFinite(w) && w > 0 ? w : 0
+    }
+    readonly property real videoHeight: {
+        const _tick = modal.episodeLoadReady
+        const item = playerLoader.item
+        if (!item || !item.getProperty) return 0
+        const dh = Number(item.getProperty("dheight"))
+        if (isFinite(dh) && dh > 0) return dh
+        const h = Number(item.getProperty("height"))
+        return isFinite(h) && h > 0 ? h : 0
+    }
+    readonly property real videoAspect: {
+        if (videoWidth > 0 && videoHeight > 0) return videoWidth / videoHeight
+        return 16 / 9
+    }
+    // 70% of the window, always -- no absolute cap, no clamp to the
+    // video's native pixel size.
+    readonly property real fitMaxWidth:
+        parent ? Math.round(parent.width * 0.70) : 860
+    // Safety valve for unusually tall pictures only. A 16:9 video in a
+    // 16:9 window lands at 70% of the height too, so this never bites
+    // in the common case.
+    readonly property real fitMaxHeight:
+        parent ? Math.round(parent.height * 0.86) : 620
+    readonly property real fittedWidth: {
+        const aspect = videoAspect
+        let w = fitMaxWidth
+        if (w / aspect > fitMaxHeight) w = fitMaxHeight * aspect
+        return Math.round(w)
+    }
+    readonly property real fittedHeight: {
+        if (videoAspect <= 0) return 0
+        return Math.round(fittedWidth / videoAspect)
+    }
+
     parent: Overlay.overlay
     x: modal.fullscreen ? 0 : Math.round((parent.width - width) / 2)
     y: modal.fullscreen ? 0 : Math.round((parent.height - height) / 2)
-    
-    width: modal.fullscreen 
-        ? parent.width 
-        : (parent ? Math.max(800, Math.min(Math.round(parent.width * 0.72), 980)) : 860)
-        
-    height: modal.fullscreen 
-        ? parent.height 
-        : (parent ? Math.max(520, Math.min(Math.round(parent.height * 0.88), 900)) : 760)
-    
+
+    width: modal.fullscreen ? parent.width : modal.fittedWidth
+    height: modal.fullscreen ? parent.height : modal.fittedHeight
     modal: true
+    Overlay.modal: Rectangle {
+        color: "#cc050508"
+    }
     focus: true
     padding: 0
     // Clicking the dimmed background must not dismiss the player/watch popup;
     // close it explicitly with the header close button (or Escape windowed).
-    closePolicy: modal.fullscreen
+    closePolicy: (modal.fullscreen || modal.filesDrawerOpen
+                  || quickPanel.kind !== "")
         ? Popup.NoAutoClose
         : Popup.CloseOnEscape
 
@@ -848,9 +2012,65 @@ Popup {
     function applySubMargin() {
         const p = playerLoader.item
         if (!p) return
-        // `sub-pos` 100 = default bottom; lower values move subtitles up. Unlike
-        // `sub-margin-y`, mpv applies it to styled ASS subtitles as well.
-        p.setProperty("sub-pos", String(Math.round(100 - modal.subLift)))
+        modal.applySubtitlePosition(p)
+    }
+
+    function applySubtitlePosition(p) {
+        if (!p) return
+        // `sub-pos` 100 = default bottom; lower values move subtitles up.
+        // The style supplies the chosen vertical anchor/offset, and the
+        // existing control-bar lift still applies while the bar is visible.
+        p.setProperty("sub-pos",
+            String(SubtitleStyle.subPos(modal.subtitleStyle, modal.subLift)))
+    }
+
+    function applySubtitleStyle() {
+        const p = playerLoader.item
+        if (!p) return
+        const s = SubtitleStyle.normalize(modal.subtitleStyle)
+        p.setProperty("sub-font", s.fontFamily)
+        p.setProperty("sub-scale", String(s.scale))
+        p.setProperty("sub-bold", s.bold)
+        p.setProperty("sub-italic", s.italic)
+        p.setProperty("sub-spacing", String(s.spacing))
+        p.setProperty("sub-color", SubtitleStyle.mpvColor(s.color, s.opacity))
+        p.setProperty("sub-outline-color", s.outlineColor)
+        p.setProperty("sub-outline-size", String(s.outlineSize))
+        p.setProperty("sub-border-style",
+            s.boxEnabled ? "background-box" : "outline-and-shadow")
+        // mpv uses sub-back-color for the shadow in outline-and-shadow mode and
+        // for the background box in background-box mode. In box mode
+        // sub-shadow-offset becomes the box padding, so keep a small minimum.
+        p.setProperty("sub-back-color", s.boxEnabled
+            ? SubtitleStyle.mpvColor(s.shadowColor, s.boxOpacity)
+            : s.shadowColor)
+        p.setProperty("sub-shadow-offset",
+            String(s.boxEnabled ? Math.max(3, s.shadowSize) : s.shadowSize))
+        p.setProperty("sub-align-x", s.alignX)
+        p.setProperty("sub-margin-x", String(s.marginX))
+        // "scale" is mpv's default: it applies sub-scale while preserving ASS
+        // styling. "force" overrides fonts/colours on styled ASS subtitles too.
+        // libass's selective override does not cover weight/slant, so feed
+        // those through the style-override list as well; changing that list
+        // makes mpv rebuild the ASS track immediately with the new style.
+        //
+        // Keep the override neutral until the new file has loaded. mpv only
+        // rebuilds an existing ASS track when these options actually change,
+        // so writing the same final values before and after loading used to
+        // be a no-op and left the reopened episode looking unstyled. Applying
+        // the final values at file-loaded is a real transition from the
+        // neutral state above, just like toggling Force theme off and on.
+        if (modal.subtitleTrackReady) {
+            p.setProperty("sub-ass-style-overrides", s.forceAss
+                ? "Bold=" + (s.bold ? "1" : "0")
+                    + ",Italic=" + (s.italic ? "1" : "0")
+                : "")
+            p.setProperty("sub-ass-override", s.forceAss ? "force" : "scale")
+        } else {
+            p.setProperty("sub-ass-style-overrides", "")
+            p.setProperty("sub-ass-override", "scale")
+        }
+        modal.applySubtitlePosition(p)
     }
 
     function doSkipIntro() {
@@ -862,7 +2082,7 @@ Popup {
         if (chapters && chapters.length !== undefined) {
             for (var i = 0; i < chapters.length; i++) {
                 const ch = chapters[i]
-                if (ch && ch.title && /op|opening/i.test(ch.title)) {
+                if (ch && ch.title && modal.openingChapterPattern.test(ch.title)) {
                     if (i + 1 < chapters.length) {
                         p.setProperty("chapter", i + 1)
                         osdToast.trigger("forward", "Skipped " + ch.title)
@@ -887,7 +2107,7 @@ Popup {
         if (chapters && chapters.length !== undefined) {
             for (var i = 0; i < chapters.length; i++) {
                 const ch = chapters[i]
-                if (ch && ch.title && /ed|ending|outro/i.test(ch.title)) {
+                if (ch && ch.title && modal.endingChapterPattern.test(ch.title)) {
                     if (i + 1 < chapters.length) {
                         p.setProperty("chapter", i + 1)
                         osdToast.trigger("forward", "Skipped " + ch.title)
@@ -920,7 +2140,7 @@ Popup {
     }
 
     function doSkipSection() {
-        if (/ed|ending|outro/i.test(modal.currentChapterTitle())) modal.doSkipEnding()
+        if (modal.endingChapterPattern.test(modal.currentChapterTitle())) modal.doSkipEnding()
         else modal.doSkipIntro()
     }
 
@@ -945,8 +2165,46 @@ Popup {
 
     Shortcut {
         enabled: modal.fullscreen && modal.opened
+            && !modal.filesDrawerOpen
+            && quickPanel.kind === ""
         sequence: "Escape"
         onActivated: modal.toggleFullscreen()
+    }
+
+    Shortcut {
+        enabled: quickPanel.kind !== "" && modal.opened
+        sequence: "Escape"
+        onActivated: quickPanel.kind = ""
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: modal.sc("episodes", "E")
+        onActivated: modal.toggleDrawer()
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: ","
+        onActivated: modal.frameStep("frame-back-step")
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "."
+        onActivated: modal.frameStep("frame-step")
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "PgUp"
+        onActivated: modal.chapterStep(-1)
+    }
+
+    Shortcut {
+        enabled: !modal.settingsOpen && modal.stage === "play" && modal.opened
+        sequence: "PgDown"
+        onActivated: modal.chapterStep(1)
     }
 
     Shortcut {
@@ -1032,6 +2290,10 @@ Popup {
             if ((modal.fullscreen && topBarHover.hovered)
                     || bottomControlsHover.hovered
                     || modal.settingsOpen
+                    || modal.filesDrawerOpen
+                    || quickPanel.kind !== ""
+                    || modal.infoOpen
+                    || topBarHover.hovered
                     || bottomControls.chapterMenuOpen
                     || bottomControls.castMenuOpen) {
                 hideChrome.restart()
@@ -1043,7 +2305,11 @@ Popup {
 
     onStageChanged: {
         if (modal.stage === "play") modal.wakeChrome()
-        else modal.filesDrawerOpen = false
+        else {
+            modal.filesDrawerOpen = false
+            quickPanel.kind = ""
+            modal.infoOpen = false
+        }
     }
 
     // Whether the Continue record has been written for this playback.
@@ -1090,6 +2356,47 @@ Popup {
     property int loadedEpisode: 0
     property var shortcutMap: ({})
     property var appSettings: ({})
+    // False until the first `settings_ready` gives us the full object. Writing
+    // a partial `{}` back would reset every other preference to its default.
+    property bool appSettingsLoaded: false
+    property var subtitleStyle: SubtitleStyle.normalize(null)
+    property bool subtitleSavePending: false
+    // False until the current file has finished loading. ASS overrides are
+    // applied only after this flips true so mpv actually rebuilds the track
+    // with the saved theme (see applySubtitleStyle).
+    property bool subtitleTrackReady: false
+
+    Timer {
+        id: subtitleSaveTimer
+        interval: 140
+        repeat: false
+        onTriggered: modal.flushSubtitleSave()
+    }
+
+    function setSubtitleStyle(style, immediate) {
+        const next = SubtitleStyle.normalize(style)
+        const s = Object.assign({}, modal.appSettings)
+        s.subtitleStyle = next
+        modal.appSettings = s
+        modal.subtitleStyle = next
+        modal.applySubtitleStyle()
+        modal.subtitleSavePending = true
+        if (!modal.appSettingsLoaded) {
+            // The pending style will be merged into the full settings object
+            // and written as soon as `onSettingsReady` arrives.
+            subtitleSaveTimer.stop()
+            return
+        }
+        if (immediate === true) modal.flushSubtitleSave()
+        else subtitleSaveTimer.restart()
+    }
+
+    function flushSubtitleSave() {
+        subtitleSaveTimer.stop()
+        if (!modal.subtitleSavePending || !modal.appSettingsLoaded) return
+        modal.subtitleSavePending = false
+        if (modal.backend) modal.backend.setSettings(JSON.stringify(modal.appSettings))
+    }
 
     function sc(action, fallback) {
         const v = shortcutMap[action]
@@ -1162,7 +2469,29 @@ Popup {
             const s = JSON.parse(json)
             if (!s) return
             const hadAutoPick = modal.autoPickSimilarNextRelease
-            modal.appSettings = s
+            const hadPendingStyle = modal.subtitleSavePending
+            if (hadPendingStyle) {
+                // A subtitle edit is waiting for its save (or the initial
+                // settings read that it had to wait for). Keep the newer local
+                // style instead of letting an older broadcast win.
+                const keepStyle = modal.subtitleStyle
+                s.subtitleStyle = keepStyle
+                modal.appSettings = s
+                modal.subtitleStyle = SubtitleStyle.normalize(keepStyle)
+            } else {
+                modal.appSettings = s
+                modal.subtitleStyle = SubtitleStyle.normalize(s.subtitleStyle)
+            }
+            modal.appSettingsLoaded = true
+            if (modal.stage === "play") modal.applySubtitleStyle()
+            if (hadPendingStyle && !subtitleSaveTimer.running) {
+                // A pre-load edit stopped the debounce timer; persist it now
+                // that the rest of the settings are known. Deferred so the
+                // synchronous `settings_ready` reply does not re-enter here.
+                Qt.callLater(function() {
+                    if (modal.subtitleSavePending) modal.flushSubtitleSave()
+                })
+            }
             modal.shortcutMap = s.shortcuts || ({})
             modal.fullscreenTimecode = s.fullscreenTimecode === true
             modal.timecodeFormat = modal.validTimecodeFormat(s.timecodeFormat)
@@ -1198,6 +2527,8 @@ Popup {
         // Per-open search state. The generation bump orphans any reply still
         // in flight from the previous open.
         modal.searchGeneration += 1
+        modal.abandonAdd()
+        modal.streamResolved = false
         modal.localPlayback = false
         modal.ramFallback = false
         modal.animeProvider = provider || "anilist"
@@ -1210,6 +2541,7 @@ Popup {
         modal.episodeThumbnail = ""
         modal.animeBanner = ""
         modal.animeTitle = ""
+        modal.resetClearLogo()
         modal.searching = true
         modal.searched = true
         modal.probing = false
@@ -1268,6 +2600,10 @@ Popup {
         modal.episodeNumber = episode
         modal.absoluteEpisode = absolute
         modal.releaseMode = mode
+        // An AniList page's id already IS the AniList id, so the loading splash
+        // can request the logo immediately instead of waiting for metadata.
+        // Kitsu waits for `animeReady` to carry the mapped id.
+        if (modal.animeProvider === "anilist") modal.setAnimeAnilistId(anime)
 
         modal.seedAnimeFacts()
         modal.ensureEpisodeCatalogue()
@@ -1310,7 +2646,8 @@ Popup {
         modal.stage = "play"
         modal.loadedAnimeId = modal.animeId
         modal.loadedEpisode = modal.episodeNumber
-        modal.backend.addTorrentFile(source.path)
+        modal.advanceEpisodeLoadFill(0.08, 180)
+        modal.requestAdd(source.path, true)
         return true
     }
 
@@ -1335,8 +2672,7 @@ Popup {
         modal.files = []
         modal.progress = null
         if (modal.torrentId >= 0) {
-            modal.backend.releaseTorrent(modal.torrentId)
-            modal.backend.removeTorrent(modal.torrentId)
+            modal.removePlayerTorrent(modal.torrentId)
             modal.torrentId = -1
         }
         modal.stage = "releases"
@@ -1375,6 +2711,9 @@ Popup {
         modal.episodeThumbnail = data.coverImage || ""
         modal.animeBanner = data.bannerImage || data.coverImage || ""
         modal.animeTitle = data.title || "Downloads"
+        modal.resetClearLogo()
+        if (modal.animeProvider === "anilist") modal.setAnimeAnilistId(modal.animeId)
+        modal.seedAnimeFacts()
         modal.files = data.files
         modal.loadedAnimeId = 0
         modal.loadedEpisode = 0
@@ -1441,6 +2780,7 @@ Popup {
     }
 
     onClosed: {
+        modal.flushSubtitleSave()
         // Safety net for a short watch: the five-second timer is what normally
         // records the Continue entry, so closing before the first tick would
         // otherwise leave nothing behind even though playback did start.
@@ -1493,6 +2833,7 @@ Popup {
 
     // Per-episode state that must not carry from one file to the next.
     function resetEpisodeState() {
+        modal.streamResolved = false
         modal.lastPlayedRecorded = false
         modal.resumeHandled = false
         modal.resumePromptOpen = false
@@ -1673,6 +3014,7 @@ Popup {
         if (modal.nextReleaseState === "searching") {
             modal.nextAdvancePending = true
             modal.episodeLoading = true
+            modal.advanceEpisodeLoadFill(0.05, 160)
             return true
         }
         if (!modal.autoPickSimilarNextRelease
@@ -1685,6 +3027,7 @@ Popup {
         // Clicked before the 80% prefetch threshold: run the same search live.
         modal.nextAdvancePending = true
         modal.episodeLoading = true
+        modal.advanceEpisodeLoadFill(0.05, 160)
         modal.startNextReleaseSearch()
         return true
     }
@@ -1705,6 +3048,7 @@ Popup {
     // Leave the player and run the normal episode search for the current
     // `episodeNumber` (already set to the next episode by the caller).
     function showNextEpisodeSearch() {
+        modal.abandonAdd()
         modal.resumeEligible = false
         modal.resumeLast = false
         modal.directResume = false
@@ -1721,8 +3065,7 @@ Popup {
             if (bottomControls) bottomControls.stopCast(false)
             modal.stopPlayer()
             if (modal.torrentId >= 0) {
-                modal.backend.releaseTorrent(modal.torrentId)
-                modal.backend.removeTorrent(modal.torrentId)
+                modal.removePlayerTorrent(modal.torrentId)
                 modal.torrentId = -1
             }
         }
@@ -1783,8 +3126,7 @@ Popup {
         if (bottomControls) bottomControls.stopCast(false)
         modal.stopCurrentFile()
         if (modal.torrentId >= 0) {
-            modal.backend.releaseTorrent(modal.torrentId)
-            modal.backend.removeTorrent(modal.torrentId)
+            modal.removePlayerTorrent(modal.torrentId)
             modal.torrentId = -1
         }
         modal.chosenIdx = -1
@@ -1794,8 +3136,9 @@ Popup {
         modal.episodeNumber = nextEp
         modal.absoluteEpisode = nextAbs
         modal.resetEpisodeState()
+        modal.advanceEpisodeLoadFill(0.08, 180)
         modal.nextReleaseOpening = true
-        modal.backend.addMagnet(modal.releaseMagnet)
+        modal.requestAdd(modal.releaseMagnet, false)
     }
 
     // The chosen next release failed to add or had no file for the next
@@ -1836,6 +3179,9 @@ Popup {
         const p = playerLoader.item
         if (p === null || modal.playingUrl.length === 0) return
         modal.reloadAttempts = 0
+        modal.subtitleTrackReady = false
+        modal.applySubtitleStyle()
+        if (modal.episodeLoading) modal.advanceEpisodeLoadFill(0.62, 320)
         p.command(["loadfile", modal.playingUrl, "replace"])
     }
 
@@ -2022,7 +3368,7 @@ Popup {
         releaseMagnet = release.magnetUri || ""
         error = ""
         searching = true
-        backend.addMagnet(release.magnetUri)
+        modal.requestAdd(release.magnetUri, false)
     }
 
     function play(idx) {
@@ -2043,10 +3389,20 @@ Popup {
         if (wasPlaying) modal.finishCurrentEpisode()
         modal.applySelectedEpisode(file, wasPlaying)
         modal.resetEpisodeState()
-        if (wasPlaying) modal.stopCurrentFile()
+        if (wasPlaying) {
+            modal.stopCurrentFile()
+            if (modal.backend)
+                modal.backend.trimRamToFile(torrentId, idx)
+        }
+        if (modal.pausedForFiles) {
+            modal.pausedForFiles = false
+            paused = false
+            if (modal.backend) modal.backend.resumeTorrent(torrentId)
+        }
         chosenIdx = idx
         // ONE call: select the file, wait for the engine to accept it, warm
         // both ends, then resolve the URL. See Backend::prepareStream.
+        modal.advanceEpisodeLoadFill(0.22, 280)
         backend.prepareStream(torrentId, idx)
     }
 
@@ -2077,7 +3433,9 @@ Popup {
         modal.episodeNumber = file.episode || 0
         modal.absoluteEpisode = file.episode || 0
         modal.playingUrl = path
+        modal.streamResolved = true
         modal.stage = "play"
+        modal.advanceEpisodeLoadFill(0.35, 280)
         if (playerLoader.item) modal.loadStream()
         return true
     }
@@ -2101,6 +3459,35 @@ Popup {
         else { backend.pauseTorrent(torrentId); paused = true }
     }
 
+    // The embedded player owns exactly one hold on its current torrent. These
+    // helpers keep that invariant explicit: take once per stream, drop before
+    // switching/leaving, and force-remove with the hold in one backend call on
+    // close/next-episode so RAM is released even if anything was missed.
+    function holdPlayerTorrent(id) {
+        if (id < 0 || !modal.backend) return
+        if (modal.heldTorrentId === id) return
+        if (modal.heldTorrentId >= 0)
+            modal.backend.releaseTorrent(modal.heldTorrentId)
+        modal.backend.holdTorrent(id)
+        modal.heldTorrentId = id
+    }
+
+    function releasePlayerTorrent() {
+        if (modal.heldTorrentId >= 0 && modal.backend)
+            modal.backend.releaseTorrent(modal.heldTorrentId)
+        modal.heldTorrentId = -1
+    }
+
+    function removePlayerTorrent(id) {
+        if (id < 0 || !modal.backend) return
+        const held = modal.heldTorrentId
+        modal.heldTorrentId = -1
+        if (held >= 0 && held !== id)
+            modal.backend.releaseTorrent(held)
+        modal.pausedForFiles = false
+        modal.backend.releaseAndRemoveTorrent(id)
+    }
+
     function stopPlayer() {
         const p = playerLoader.item
         if (p !== null) {
@@ -2122,6 +3509,16 @@ Popup {
         nextReleaseOpening = false
         clearNextReleasePlan()
         stopPlayer()
+        if (torrentId >= 0 && modal.backend && !modal.localPlayback) {
+            if (modal.backend.isRamStreaming(torrentId)) {
+                // Keep the torrent alive for picking another file, but stop
+                // its transfer and release the episode's RAM immediately.
+                modal.backend.pauseTorrent(torrentId)
+                modal.backend.clearRamTorrent(torrentId)
+                modal.pausedForFiles = true
+            }
+            modal.releasePlayerTorrent()
+        }
         chosenIdx = -1
         playingUrl = ""
         stage = "files"
@@ -2132,14 +3529,14 @@ Popup {
             modal.backToDownloads()
             return
         }
+        modal.abandonAdd()
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
         nextReleaseOpening = false
         clearNextReleasePlan()
         stopPlayer()
         if (torrentId >= 0) {
-            backend.releaseTorrent(torrentId)
-            backend.removeTorrent(torrentId)
+            modal.removePlayerTorrent(torrentId)
             torrentId = -1
         }
         chosenIdx = -1
@@ -2152,14 +3549,16 @@ Popup {
     }
 
     function teardown() {
+        modal.abandonAdd()
         if (bottomControls) bottomControls.stopCast(false)
         episodeLoading = false
         stopPlayer()
         if (torrentId >= 0) {
-            backend.releaseTorrent(torrentId)
-            backend.removeTorrent(torrentId)
+            modal.removePlayerTorrent(torrentId)
             torrentId = -1
         }
+        if (modal.heldTorrentId >= 0) modal.releasePlayerTorrent()
+        modal.pausedForFiles = false
         playingUrl = ""
         chosenIdx = -1
         files = []
@@ -2186,6 +3585,7 @@ Popup {
         episodeCatalogueRequested = false
         clearAnimeAvailability()
         localPlayback = false
+        subtitleTrackReady = false
     }
 
     function copyMagnet(release) {
@@ -2303,6 +3703,10 @@ Popup {
             modal.animeBanner = parsed.bannerImage || parsed.coverImage || ""
             modal.animeTitle = t.userPreferred || t.english || t.romaji
                                || modal.downloadTitle()
+            const anilistId = (typeof parsed.idAnilist === "number" && parsed.idAnilist > 0)
+                ? parsed.idAnilist
+                : ((parsed.provider || "anilist") === "anilist" ? parsed.id : 0)
+            modal.setAnimeAnilistId(anilistId)
             modal.applyAnimeFacts(parsed)
             modal.ensureEpisodeCatalogue()
             // A resume that opened straight into the player has nothing to
@@ -2433,8 +3837,19 @@ Popup {
         }
 
         function onTorrentAdded(json) {
-            modal.searching = false
             const handle = JSON.parse(json)
+            if (handle !== null) {
+                if (handle.source !== modal.pendingAddSource) {
+                    // Ours but abandoned: drop the torrent. Anyone else's: leave it.
+                    if (modal.forgetAbandonedAdd(handle.source)
+                            && handle.id !== modal.torrentId
+                            && handle.source !== modal.pendingAddSource)
+                        modal.backend.removeTorrent(handle.id)
+                    return
+                }
+                modal.pendingAddSource = ""
+            }
+            modal.searching = false
             const direct = modal.directResume
             const openingNext = modal.nextReleaseOpening
 
@@ -2453,6 +3868,7 @@ Popup {
                 modal.directResume = false
                 modal.cachedEpisodeOpen = false
                 modal.stage = "play"
+                modal.advanceEpisodeLoadFill(0.16, 220)
                 const picked = modal.backend.pickFile(
                     JSON.stringify(modal.files), modal.episodeNumber, modal.offset())
                 if (picked >= 0
@@ -2493,6 +3909,7 @@ Popup {
             }
             modal.torrentId = handle.id
             modal.files = handle.files || []
+            if (modal.episodeLoading) modal.advanceEpisodeLoadFill(0.16, 220)
             // Consume the resume flag HERE, before any branch can return.
             //
             // It used to be cleared only on a successful match, so a resume
@@ -2580,7 +3997,8 @@ Popup {
                 modal.directResume = true
                 modal.episodeLoading = true
                 modal.stage = "play"
-                modal.backend.addTorrentFile(source.path)
+                modal.advanceEpisodeLoadFill(0.10, 200)
+                modal.requestAdd(source.path, true)
                 return
             }
             if (source && source.kind === "magnet" && source.magnet) {
@@ -2594,7 +4012,8 @@ Popup {
                 modal.directResume = true
                 modal.episodeLoading = true
                 modal.stage = "play"
-                modal.backend.addMagnet(source.magnet)
+                modal.advanceEpisodeLoadFill(0.10, 200)
+                modal.requestAdd(source.magnet, false)
                 return
             }
             // No exact record for this episode: a previously played pack for
@@ -2626,7 +4045,12 @@ Popup {
                 modal.backend.getAnime(modal.animeId, modal.animeProvider)
             }
         }
-        function onTorrentAddFailed(message) {
+        function onTorrentAddFailed(message, source) {
+            if (source !== modal.pendingAddSource) {
+                modal.forgetAbandonedAdd(source)
+                return
+            }
+            modal.pendingAddSource = ""
             if (modal.nextReleaseOpening) {
                 modal.fallbackNextReleaseToSearch()
                 return
@@ -2663,11 +4087,13 @@ Popup {
                 modal.torrentId = torrentId
             }
             modal.playingUrl = url
+            modal.streamResolved = true
             modal.stage = "play"
             modal.nextReleaseOpening = false
             modal.directResume = false
             modal.cachedEpisodeOpen = false
-            modal.backend.holdTorrent(torrentId)
+            modal.advanceEpisodeLoadFill(0.62, 320)
+            modal.holdPlayerTorrent(torrentId)
             modal.loadStream()
             if (modal.backend && modal.animeId > 0) {
                 // NOT `recordLastPlayed` here: the stream has only just been
@@ -2721,6 +4147,7 @@ Popup {
         }
 
         function onStreamUrlFailed(message) {
+            if (modal.chosenIdx < 0) return   // the reader already backed out
             if (modal.nextReleaseOpening) {
                 modal.fallbackNextReleaseToSearch()
                 return
@@ -2743,6 +4170,17 @@ Popup {
             if (next === null) return
 
             modal.progress = next
+            if (modal.episodeLoading && !modal.episodeLoadReady) {
+                const frac = modal.fileFraction()
+                if (modal.playingUrl.length > 0) {
+                    // The stream URL is open and mpv is buffering its first
+                    // bytes: fill most of the way, then complete on fileLoaded.
+                    modal.advanceEpisodeLoadFill(0.66 + 0.26 * frac, 240)
+                } else if (modal.chosenIdx >= 0) {
+                    // Preparing/selecting the episode file: fill as pieces land.
+                    modal.advanceEpisodeLoadFill(0.24 + 0.34 * frac, 240)
+                }
+            }
         }
 
         function onDownloadDone() { modal.downloadStatus = "Saved." }
@@ -2777,6 +4215,45 @@ Popup {
         function onEpisodeDownloadFailed(id, message) {
             modal.downloadStatus = message
         }
+
+        function onClearLogoReady(anilistId, url) {
+            // Broadcast to every page/modal; adopt only when the setting is on
+            // and this open still belongs to the requested AniList work.
+            if (!DisplayPreferences.clearLogos) return
+            if (anilistId <= 0 || anilistId !== modal.animeAnilistId) return
+            modal.clearLogoPending = false
+            const next = url || ""
+            if (modal.clearLogoUrl !== next) {
+                // Reset readiness BEFORE changing the URL. A cached image can
+                // become Ready synchronously on source assignment, and setting
+                // this afterwards would clobber that back to false.
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+                modal.clearLogoUrl = next
+            } else if (next === "") {
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+            }
+            modal.logoResolvedForSplash()
+        }
+    }
+
+    // Keep the loading splash in step when the setting is toggled while an
+    // episode is open, exactly like DetailPage does for the hero.
+    Connections {
+        target: DisplayPreferences
+        function onClearLogosChanged() {
+            if (!DisplayPreferences.clearLogos) {
+                modal.clearLogoReady = false
+                modal.clearLogoFailed = false
+                modal.clearLogoPending = false
+                modal.clearLogoUrl = ""
+                modal.clearLogoRequestedFor = 0
+            } else {
+                modal.clearLogoRequestedFor = 0
+                modal.loadClearLogo()
+            }
+        }
     }
 
     // A one-line answer for the download button. Lives beside the stage, not in
@@ -2806,9 +4283,11 @@ Popup {
         onTriggered: modal.backend.getTorrentStats(modal.torrentId)
     }
 
-    background: GlassPanel {
+    background: Rectangle {
         radius: modal.fullscreen ? 0 : 8
-        strong: true
+        color: modal.stage === "play" ? "#000000" : Theme.glassFillStrong
+        border.width: modal.stage === "play" ? 0 : 1
+        border.color: Theme.glassBorder
     }
 
     contentItem: Item {
@@ -2873,8 +4352,8 @@ Popup {
             Item {
                 id: windowHeader
                 Layout.fillWidth: true
-                Layout.preferredHeight: modal.fullscreen ? 0 : 84
-                visible: !modal.fullscreen
+                Layout.preferredHeight: visible ? 84 : 0
+                visible: !modal.fullscreen && modal.stage !== "play"
 
                 HoverHandler { id: windowHeaderHover }
 
@@ -3496,8 +4975,8 @@ Popup {
                 // ===== Files & Playback Stage ============================
                 ColumnLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: modal.fullscreen ? 0 : 20
-                    anchors.rightMargin: modal.fullscreen ? 0 : 20
+                    anchors.leftMargin: modal.fullscreen || modal.stage === "play" ? 0 : 20
+                    anchors.rightMargin: modal.fullscreen || modal.stage === "play" ? 0 : 20
                     visible: modal.stage === "files" || modal.stage === "play"
                     spacing: 12
 
@@ -3514,6 +4993,8 @@ Popup {
                             active: modal.stage === "play"
                             sourceComponent: playerComponent
                             onLoaded: {
+                                modal.subtitleTrackReady = false
+                                modal.applySubtitleStyle()
                                 modal.loadStream()
                                 modal.applySubMargin()
                             }
@@ -3570,8 +5051,16 @@ Popup {
                                 }
                             }
                             function onFileLoaded() {
+                                modal.subtitleTrackReady = true
+                                modal.applySubtitleStyle()
                                 modal.episodeEnded = false
-                                if (modal.episodeLoading) modal.episodeLoading = false
+                                if (modal.episodeLoading && !modal.episodeLoadReady) {
+                                    modal.episodeLoadReady = true
+                                    modal.advanceEpisodeLoadFill(1.0, 300)
+                                    splashGraceTimer.restart()
+                                    if (!modal.clearLogoWaiting)
+                                        splashReadyTimer.restart()
+                                }
                             }
                             function onEndFile(reason, error) {
                                 if (reason === "eof") {
@@ -3598,6 +5087,8 @@ Popup {
                                 modal.reloadAttempts++
                                 console.warn("stream died mid-playback, reloading at",
                                              modal.lastPlayhead.toFixed(1) + "s:", error)
+                                modal.subtitleTrackReady = false
+                                modal.applySubtitleStyle()
                                 playerLoader.item.command(["loadfile", modal.playingUrl, "replace"])
                                 if (modal.lastPlayhead > 0)
                                     modal.reloadSeekTarget = modal.lastPlayhead
@@ -3610,17 +5101,15 @@ Popup {
                         Rectangle {
                             anchors.top: parent.top
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.topMargin: 14
+                            anchors.topMargin: modal.chromeVisible ? 70 : 14
                             z: 20
                             visible: modal.stage === "play"
                                 && !modal.localPlayback
                                 && modal.engineError !== ""
                             width: engineErrorNote.implicitWidth + 24
                             height: engineErrorNote.implicitHeight + 14
-                            radius: 8
-                            color: Theme.surfaceRaised
-                            border.width: 1
-                            border.color: Theme.healthRed
+                            radius: height / 2
+                            color: "#f23a0d12"
 
                             Text {
                                 id: engineErrorNote
@@ -3630,7 +5119,7 @@ Popup {
                                         return "Playback stopped \u2014 " + modal.engineError
                                     return "Playback stopped \u2014 the disk is full"
                                 }
-                                color: Theme.ink
+                                color: Theme.onArtwork
                                 font.pixelSize: 11
                             }
                         }
@@ -3641,21 +5130,19 @@ Popup {
                         Rectangle {
                             anchors.top: parent.top
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.topMargin: 14
+                            anchors.topMargin: modal.chromeVisible ? 70 : 14
                             z: 20
                             visible: modal.ramFallback && modal.stage === "play"
                             width: fallbackNote.implicitWidth + 24
                             height: fallbackNote.implicitHeight + 14
-                            radius: 8
-                            color: Theme.surfaceRaised
-                            border.width: 1
-                            border.color: Theme.borderSubtle
+                            radius: height / 2
+                            color: Theme.playerPanel
 
                             Text {
                                 id: fallbackNote
                                 anchors.centerIn: parent
                                 text: "Low disk space \u2014 streaming from RAM this time"
-                                color: Theme.ink
+                                color: Theme.onArtwork
                                 font.pixelSize: 11
                             }
                         }
@@ -3767,7 +5254,7 @@ Popup {
                             // Drop below the fullscreen top bar while it is
                             // up, so hover-to-show never paints the HUD on top
                             // of the title.
-                            property real topGap: (modal.fullscreen && topBar.visible) ? 74 : 20
+                            property real topGap: topBar.visible ? 74 : 20
                             Behavior on topGap {
                                 NumberAnimation {
                                     duration: Theme.animationsEnabled ? 200 : 0
@@ -3780,10 +5267,8 @@ Popup {
                                 anchors.top: parent.top
                                 anchors.leftMargin: 20
                                 anchors.topMargin: timecodeOverlay.topGap
-                                radius: 8
-                                color: Qt.rgba(0.07, 0.07, 0.11, 0.72)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                radius: height / 2
+                                color: "#99000000"
                                 implicitWidth: elapsedTotalText.implicitWidth + 24
                                 implicitHeight: 34
 
@@ -3794,7 +5279,7 @@ Popup {
                                     // of MpvObject, so the binding updates
                                     // automatically as they tick.
                                     text: modal.timecodeText()
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 12
                                     font.family: "monospace"
                                     font.bold: true
@@ -3808,10 +5293,8 @@ Popup {
                                 anchors.top: parent.top
                                 anchors.rightMargin: 20
                                 anchors.topMargin: timecodeOverlay.topGap
-                                radius: 8
-                                color: Qt.rgba(0.07, 0.07, 0.11, 0.72)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                radius: height / 2
+                                color: "#99000000"
                                 implicitWidth: currentTimeText.implicitWidth + 24
                                 implicitHeight: 34
 
@@ -3843,18 +5326,31 @@ Popup {
                             }
                         }
 
-                        GlassPanel {
+                        Item {
                             id: topBar
                             anchors.top: parent.top
                             anchors.left: parent.left
                             anchors.right: parent.right
-                            anchors.margins: 14
-                            height: 48
+                            anchors.margins: 10
+                            height: 50
                             z: 10
                             visible: opacity > 0.0
-                            opacity: (modal.stage === "play" && modal.chromeVisible && modal.fullscreen) ? 1.0 : 0.0
+                            opacity: (modal.stage === "play" && modal.chromeVisible) ? 1.0 : 0.0
 
                             Behavior on opacity { NumberAnimation { duration: 200 } }
+
+                            // Darkest at the top edge, clear further down.
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: -10
+                                anchors.bottomMargin: -60
+                                gradient: Gradient {
+                                    GradientStop { position: 0.0; color: "#e6000000" }
+                                    GradientStop { position: 0.3; color: "#b3000000" }
+                                    GradientStop { position: 0.6; color: "#66000000" }
+                                    GradientStop { position: 1.0; color: "transparent" }
+                                }
+                            }
 
                             // The bar owns the pointer: clicks and the wheel
                             // must not fall through to the video's
@@ -3871,56 +5367,59 @@ Popup {
 
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 16
-                                anchors.rightMargin: 16
-                                spacing: 12
+                                anchors.leftMargin: 8
+                                anchors.rightMargin: 8
+                                spacing: 8
 
-                                Text {
-                                    text: "Episode " + modal.episodeNumber + " \u2014 " + modal.releaseTitle
-                                    color: Theme.ink
-                                    font.pixelSize: 13
-                                    font.bold: true
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
+                                TopButton {
+                                    label: "\u2190"
+                                    onClicked: modal.episodeLoading
+                                        ? modal.leaveLoading() : modal.backToReleases()
                                 }
 
-                                // Fullscreen mirror of the footer's
-                                // "Browse files" button. The whole footer is
-                                // hidden in fullscreen, so this is the only
-                                // way to reach the file drawer while playing.
-                                Rectangle {
-                                    visible: modal.files.length > 1
-                                    Layout.alignment: Qt.AlignVCenter
-                                    implicitWidth: topBrowseRow.implicitWidth + 22
-                                    implicitHeight: 28
-                                    radius: 8
-                                    color: topBrowseMouse.containsMouse ? Theme.accentHover : Theme.accent
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 0
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modal.animeTitle || modal.releaseTitle
+                                        color: Theme.onArtwork
+                                        font.pixelSize: 13
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: modal.topSubtitle()
+                                        color: Theme.onArtworkMuted
+                                        font.pixelSize: 11
+                                        elide: Text.ElideRight
+                                    }
+                                }
 
-                                    Row {
-                                        id: topBrowseRow
-                                        anchors.centerIn: parent
-                                        spacing: 6
-                                        Text {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            text: "Browse files (" + modal.files.length + ")"
-                                            color: "white"
-                                            font.pixelSize: 11
-                                            font.bold: true
-                                        }
-                                    }
-                                    MouseArea {
-                                        id: topBrowseMouse
-                                        anchors.fill: parent
-                                        hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
-                                        onClicked: modal.filesDrawerOpen = true
-                                    }
+                                TopButton {
+                                    label: modal.streamPillText()
+                                    dot: modal.streamPillColor()
+                                    showDot: !modal.localPlayback
+                                    onClicked: modal.infoOpen = !modal.infoOpen
+                                }
+                                TopButton {
+                                    label: modal.episodeNumber > 0
+                                        ? "Episodes" : "Files (" + modal.files.length + ")"
+                                    visible: modal.episodeNumber > 0 || modal.files.length > 1
+                                    onClicked: modal.toggleDrawer()
+                                }
+                                TopButton {
+                                    label: "\u2715"
+                                    onClicked: modal.fullscreen
+                                        ? modal.toggleFullscreen() : modal.close()
                                 }
                             }
                         }
 
                         PlayerControls {
                             id: bottomControls
+                            flat: true
                             anchors.bottom: parent.bottom
                             anchors.left: parent.left
                             anchors.right: parent.right
@@ -3952,7 +5451,19 @@ Popup {
                             fileIdx: modal.chosenIdx
                             files: modal.files
                             fullscreen: modal.fullscreen
-                            onOpenSettings: modal.settingsOpen = !modal.settingsOpen
+                            onOpenSettings: {
+                                quickPanel.kind = ""
+                                modal.settingsOpen = !modal.settingsOpen
+                            }
+                            // "Subs & audio" and the speed button have
+                            // their own small panels above the bar.
+                            onOpenSettingsTab: (tab) => {
+                                const kind = tab === "subtitles" ? "tracks" : "speed"
+                                const same = quickPanel.kind === kind
+                                    || (kind === "tracks" && quickPanel.isDelay)
+                                modal.settingsOpen = false
+                                quickPanel.kind = same ? "" : kind
+                            }
                             onToggleFullscreen: modal.toggleFullscreen()
                             onTriggerOSD: (icon, label) => osdToast.trigger(icon, label)
                             onSkipIntro: modal.doSkipIntro()
@@ -3960,7 +5471,6 @@ Popup {
                             hasNextEpisode: modal.hasNextEpisode && !modal.episodeLoading
                             nextEpisodeLabel: modal.nextEpisodeLabel
                             onNextEpisode: if (!modal.episodeLoading) modal.advanceEpisode(1)
-                            onOpenInfo: modal.infoOpen = !modal.infoOpen
                         }
 
                         NextEpisodeCard {
@@ -3979,35 +5489,59 @@ Popup {
                             onCancelRequested: modal.cancelNextEpisodePrompt()
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: infoCard
                             visible: modal.infoOpen
                             anchors.top: parent.top
                             anchors.right: parent.right
                             anchors.margins: 14
+                            anchors.topMargin: 70
                             z: 15
-                            radius: 8
-                            width: 300
-                            implicitHeight: infoCol.implicitHeight + 24
+                            radius: 12
+                            color: Theme.playerPanel
+                            width: Math.min(390, Math.max(180,
+                                (parent ? parent.width : 390) - 28))
+                            readonly property real maxHeight: parent
+                                ? Math.max(180, parent.height - 70 - 24) : 420
+                            implicitHeight: Math.min(maxHeight, infoCol.implicitHeight + 24)
+                            height: implicitHeight
+                            onVisibleChanged: {
+                                if (visible) {
+                                    infoScroll.contentY = 0
+                                    modal.refreshInfoDetails()
+                                }
+                            }
+
+                            // Swallow wheel over the card padding/header so it
+                            // never falls through to the video volume handler.
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.NoButton
+                                onWheel: function (wheel) { wheel.accepted = true }
+                            }
 
                             ColumnLayout {
                                 id: infoCol
-                                anchors.fill: parent
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.top: parent.top
                                 anchors.margins: 12
-                                spacing: 4
+                                spacing: 6
 
                                 RowLayout {
+                                    id: infoHeader
                                     Layout.fillWidth: true
+                                    spacing: 8
                                     Text {
                                         Layout.fillWidth: true
-                                        text: "Video details"
-                                        color: Theme.ink
+                                        text: "Media details"
+                                        color: Theme.onArtwork
                                         font.pixelSize: 12
                                         font.bold: true
                                     }
                                     Text {
                                         text: "\u2715"
-                                        color: infoCloseMouse.containsMouse ? Theme.accent : Theme.inkMuted
+                                        color: infoCloseMouse.containsMouse ? Theme.accent : Theme.onArtworkMuted
                                         font.pixelSize: 13
                                         MouseArea {
                                             id: infoCloseMouse
@@ -4019,56 +5553,94 @@ Popup {
                                     }
                                 }
 
-                                Repeater {
-                                    model: {
-                                        const _ = modal.infoTick
-                                        return [
-                                            { k: "Resolution", v: modal.videoSize() },
-                                            { k: "Container FPS", v: modal.prop("container-fps") },
-                                            { k: "Video codec", v: modal.prop("video-codec") },
-                                            { k: "Pixel format", v: modal.prop("video-format") },
-                                            { k: "Audio codec", v: modal.prop("audio-codec") },
-                                            { k: "Audio channels", v: modal.prop("audio-params/channel-count") },
-                                            { k: "Sample rate", v: modal.prop("audio-params/samplerate") },
-                                            { k: "HW decoding", v: modal.prop("hwdec-current") },
-                                            { k: "Video bitrate", v: modal.prop("video-bitrate") },
-                                            { k: "Audio bitrate", v: modal.prop("audio-bitrate") }
-                                        ]
-                                    }
-                                    delegate: RowLayout {
-                                        required property var modelData
-                                        Layout.fillWidth: true
-                                        spacing: 8
-                                        Text {
-                                            text: modelData.k
-                                            color: Theme.inkFaint
-                                            font.pixelSize: 11
-                                            Layout.preferredWidth: 110
+                                Flickable {
+                                    id: infoScroll
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: Math.min(infoBody.implicitHeight,
+                                        Math.max(60, infoCard.maxHeight - 24
+                                            - infoHeader.implicitHeight - 6))
+                                    contentWidth: width
+                                    contentHeight: infoBody.implicitHeight
+                                    clip: true
+                                    boundsBehavior: Flickable.DragAndOvershootBounds
+                                    flickableDirection: Flickable.VerticalFlick
+
+                                    // Always consume wheel events so they never fall
+                                    // through to the player's volume handler.
+                                    WheelHandler {
+                                        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                        blocking: true
+                                        onWheel: function (wheel) {
+                                            modal.scrollWithOverscroll(infoScroll, wheel)
                                         }
-                                        Text {
-                                            text: modelData.v
-                                            color: Theme.ink
-                                            font.pixelSize: 11
-                                            font.family: "monospace"
-                                            elide: Text.ElideRight
-                                            Layout.fillWidth: true
+                                    }
+
+                                    ColumnLayout {
+                                        id: infoBody
+                                        width: infoScroll.width
+                                        spacing: 3
+
+                                        Repeater {
+                                            model: infoModel
+                                            delegate: ColumnLayout {
+                                                id: infoEntry
+                                                required property string entryKind
+                                                required property string entryTitle
+                                                required property string entryKey
+                                                required property string entryValue
+                                                required property bool entryTop
+                                                Layout.fillWidth: true
+                                                Layout.topMargin: entryTop ? 9 : 0
+                                                spacing: 3
+
+                                                Text {
+                                                    visible: infoEntry.entryKind === "header"
+                                                    text: infoEntry.entryTitle
+                                                    color: Theme.accent
+                                                    font.pixelSize: 10
+                                                    font.bold: true
+                                                    font.letterSpacing: 0.4
+                                                }
+
+                                                RowLayout {
+                                                    visible: infoEntry.entryKind === "row"
+                                                    Layout.fillWidth: true
+                                                    spacing: 8
+
+                                                    Text {
+                                                        text: infoEntry.entryKey
+                                                        color: Theme.onArtworkFaint
+                                                        font.pixelSize: 11
+                                                        Layout.preferredWidth: 112
+                                                        Layout.alignment: Qt.AlignTop
+                                                    }
+                                                    Text {
+                                                        text: infoEntry.entryValue
+                                                        color: Theme.onArtwork
+                                                        font.pixelSize: 11
+                                                        font.family: "monospace"
+                                                        wrapMode: Text.Wrap
+                                                        Layout.fillWidth: true
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: resumePrompt
                             visible: modal.resumePromptOpen && modal.pendingResume !== null
                             anchors.horizontalCenter: parent.horizontalCenter
-                            anchors.top: parent.top
-                            anchors.topMargin: 24
+                            anchors.bottom: parent.bottom
+                            anchors.bottomMargin: bottomControls.height + 22
                             z: 25
-                            radius: 8
-                            implicitWidth: resumeRow.implicitWidth + 32
-                            implicitHeight: 56
-                            strong: true
+                            radius: height / 2
+                            color: Theme.playerPanel
+                            implicitWidth: resumeRow.implicitWidth + 36
+                            implicitHeight: 52
 
                             RowLayout {
                                 id: resumeRow
@@ -4079,14 +5651,14 @@ Popup {
                                     text: "Continue from "
                                         + modal.fmtTime(modal.pendingResume ? modal.pendingResume.positionSeconds : 0)
                                         + "?"
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 12
                                     font.bold: true
                                 }
 
                                 Rectangle {
                                     height: 30
-                                    radius: 6
+                                    radius: height / 2
                                     color: contMouse.containsMouse ? Theme.accentHover : Theme.accent
                                     implicitWidth: contLabel.implicitWidth + 20
                                     Text {
@@ -4112,16 +5684,14 @@ Popup {
 
                                 Rectangle {
                                     height: 30
-                                    radius: 6
-                                    color: startMouse.containsMouse ? Theme.glassFillHover : Theme.glassFillSubtle
-                                    border.width: 1
-                                    border.color: Theme.glassBorder
+                                    radius: height / 2
+                                    color: startMouse.containsMouse ? Theme.playerHover : Theme.playerFill
                                     implicitWidth: startLabel.implicitWidth + 20
                                     Text {
                                         id: startLabel
                                         anchors.centerIn: parent
                                         text: "Dismiss"
-                                        color: Theme.ink
+                                        color: Theme.onArtwork
                                         font.pixelSize: 11
                                         font.bold: true
                                     }
@@ -4139,16 +5709,17 @@ Popup {
                             }
                         }
 
-                        GlassPanel {
+                        Rectangle {
                             id: skipOverlay
                             anchors.bottom: parent.bottom
                             anchors.right: parent.right
-                            anchors.bottomMargin: 104
+                            anchors.bottomMargin: bottomControls.height + 24
                             anchors.rightMargin: 24
                             z: 12
-                            radius: 8
-                            implicitWidth: skipOverlayRow.implicitWidth + 24
-                            implicitHeight: 38
+                            radius: height / 2
+                            color: skipMouse.containsMouse ? "#f22a2a30" : Theme.playerPanel
+                            implicitWidth: skipOverlayRow.implicitWidth + 32
+                            implicitHeight: 40
                             
                             readonly property real pos: playerLoader.item ? (playerLoader.item.position || 0) : 0
                             readonly property real dur: playerLoader.item ? (playerLoader.item.duration || 0) : 0
@@ -4167,12 +5738,13 @@ Popup {
                                 return ""
                             }
                             
-                            readonly property bool isOpTime: /op|opening/i.test(chap)
-                            readonly property bool isEdTime: /ed|ending|outro/i.test(chap)
+                            readonly property bool isOpTime: modal.openingChapterPattern.test(chap)
+                            readonly property bool isEdTime: modal.endingChapterPattern.test(chap)
                             
                             visible: modal.stage === "play" && !modal.episodeLoading
                                 && !modal.nextPromptActive()
-                                && modal.chromeVisible && (isOpTime || isEdTime)
+                                && modal.chromeVisible && !quickPanel.visible
+                                && (isOpTime || isEdTime)
 
                             RowLayout {
                                 id: skipOverlayRow
@@ -4187,7 +5759,7 @@ Popup {
 
                                 Text {
                                     text: skipOverlay.isEdTime ? "SKIP ENDING [S]" : "SKIP OPENING [S]"
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 11
                                     font.bold: true
                                     font.letterSpacing: 0.8
@@ -4195,7 +5767,9 @@ Popup {
                             }
 
                             MouseArea {
+                                id: skipMouse
                                 anchors.fill: parent
+                                hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
                                 onClicked: modal.doSkipSection()
                             }
@@ -4206,11 +5780,9 @@ Popup {
                             anchors.centerIn: parent
                             z: 20
                             height: 64
-                            radius: 10
+                            radius: height / 2
                             implicitWidth: Math.max(64, osdRow.implicitWidth + 32)
-                            color: Qt.rgba(0.07, 0.07, 0.11, 0.82)
-                            border.width: 1.5
-                            border.color: Theme.accent
+                            color: "#b3000000"
                             opacity: 0.0
                             scale: 0.85
                             visible: opacity > 0.0
@@ -4240,7 +5812,7 @@ Popup {
                                 Text {
                                     visible: osdToast.labelText.length > 0
                                     text: osdToast.labelText
-                                    color: Theme.ink
+                                    color: Theme.onArtwork
                                     font.pixelSize: 13
                                     font.bold: true
                                 }
@@ -4269,48 +5841,407 @@ Popup {
                             }
                         }
 
-                        // The same thinking fox as every other wait in the app.
-                        // It sits over the video, so it carries its own scrim
-                        // rather than a solid card.
-                        Item {
-                            anchors.centerIn: parent
-                            z: 15
-                            width: Math.min(340, parent.width - 64)
-                            height: bufferFox.implicitHeight + 24
+                        // Load the ClearLogo independently of the splash's
+                        // visibility. Tracking image readiness on this always
+                        // active item keeps the logo consistent across initial
+                        // loads and later rebuffers.
+                        Image {
+                            id: clearLogoLoader
+                            x: 0
+                            y: 0
+                            width: 1
+                            height: 1
+                            opacity: 0
+                            source: (DisplayPreferences.clearLogos
+                                && modal.clearLogoUrl !== "")
+                                ? modal.clearLogoUrl : ""
+                            asynchronous: true
+                            cache: true
+                            onStatusChanged: {
+                                if (status === Image.Ready) {
+                                    modal.clearLogoFailed = false
+                                    modal.clearLogoReady = true
+                                } else if (status === Image.Error) {
+                                    modal.clearLogoReady = false
+                                    modal.clearLogoFailed = true
+                                } else {
+                                    modal.clearLogoReady = false
+                                    if (status === Image.Null || status === Image.Loading)
+                                        modal.clearLogoFailed = false
+                                }
+                                modal.logoResolvedForSplash()
+                            }
+                        }
 
-                            visible: modal.stage === "play"
-                                && (modal.episodeLoading || modal.playerBuffering())
+                        // A click on the picture closes the quick panel; the
+                        // control bar below stays usable.
+                        MouseArea {
+                            anchors.fill: parent
+                            anchors.bottomMargin: bottomControls.height + 14
+                            z: 30
+                            visible: quickPanel.visible
+                            onClicked: quickPanel.kind = ""
+                        }
+
+                        QuickPanel {
+                            id: quickPanel
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.rightMargin: 20
+                            anchors.bottomMargin: bottomControls.height + 22
+                            maxHeight: parent.height - bottomControls.height - 100
+                            z: 31
+                            player: playerLoader.item
+                            onReleaseKeyboardRequested: modal.forceActiveFocus()
+
+                            Connections {
+                                target: modal
+                                function onChosenIdxChanged() { quickPanel.kind = "" }
+                                function onEpisodeLoadingChanged() { quickPanel.kind = "" }
+                                function onSettingsOpenChanged() {
+                                    if (modal.settingsOpen) quickPanel.kind = ""
+                                }
+                            }
+                        }
+
+                        // Stremio-style loading splash: the work's wide banner
+                        // as a plain darkened backdrop (no blur) with the
+                        // ClearLogo in the middle. The logo starts dark and a
+                        // glowing, true-colour copy sweeps left to right as each
+                        // loading stage succeeds, reaching full glow once mpv
+                        // reports the file ready. Sits below player chrome
+                        // (z 10) so fullscreen controls stay usable.
+                        Item {
+                            id: loadingSplash
+                            anchors.fill: parent
+                            z: 9
+                            visible: modal.stage === "play" && modal.episodeLoading
 
                             Rectangle {
                                 anchors.fill: parent
-                                radius: 8
-                                color: Qt.rgba(0, 0, 0, 0.55)
-                                border.width: 1
-                                border.color: Theme.glassBorder
+                                color: "#050507"
                             }
 
-                            ErrorState {
-                                id: bufferFox
+                            Image {
+                                id: splashBackdrop
+                                anchors.fill: parent
+                                // The wide banner, falling back to the portrait
+                                // cover only when no banner was provided.
+                                source: modal.animeBanner || modal.episodeThumbnail
+                                fillMode: Image.PreserveAspectCrop
+                                asynchronous: true
+                                mipmap: true
+                                smooth: true
+                                visible: status === Image.Ready
+                            }
+
+                            // Darken the banner only; deliberately no blur.
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0.015, 0.015, 0.025, 0.58)
+                            }
+
+                            Column {
                                 anchors.centerIn: parent
-                                width: parent.width - 24
-                                compact: true
-                                kind: "loading"
-                                showActions: false
-                                title: modal.episodeLoading
-                                    ? "Loading episode\u2026" : "Buffering\u2026"
-                                message: modal.episodeLoading
-                                    ? ""
-                                    : (modal.localPlayback
-                                        ? ""
-                                        : (modal.percent(modal.fileFraction()) + "%"))
-                                artWidth: 88
+                                width: Math.min(parent.width - 96, 560)
+                                spacing: 14
+
+                                // Two copies of the ClearLogo: a dim base and a
+                                // true-colour, glowing copy revealed from the
+                                // left up to `episodeLoadFill`.
+                                Item {
+                                    id: splashLogoBox
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    readonly property real naturalW:
+                                        clearLogoLoader.implicitWidth > 0
+                                            ? clearLogoLoader.implicitWidth : 1
+                                    readonly property real naturalH:
+                                        clearLogoLoader.implicitHeight > 0
+                                            ? clearLogoLoader.implicitHeight : 1
+                                    readonly property real fitScale: Math.min(
+                                        Math.min(480, parent.width) / naturalW,
+                                        160 / naturalH)
+                                    readonly property string logoSource:
+                                        (DisplayPreferences.clearLogos
+                                            && modal.clearLogoUrl !== "")
+                                        ? modal.clearLogoUrl : ""
+                                    width: naturalW * fitScale
+                                    height: naturalH * fitScale
+                                    visible: modal.clearLogoVisible
+
+                                    Image {
+                                        id: logoBase
+                                        anchors.fill: parent
+                                        source: splashLogoBox.logoSource
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: true
+                                        opacity: 0.34
+                                    }
+
+                                    // Lit copy plus glow. Padded so the halo is
+                                    // not cut off, and masked for a soft edge.
+                                    Item {
+                                        id: logoFillLayer
+                                        readonly property real pad: 24
+                                        x: -pad
+                                        y: -pad
+                                        width: splashLogoBox.width + 2 * pad
+                                        height: splashLogoBox.height + 2 * pad
+                                        visible: modal.episodeLoadFill > 0.001
+                                        layer.enabled: true
+                                        layer.effect: MultiEffect {
+                                            autoPaddingEnabled: false
+                                            maskEnabled: true
+                                            maskSource: logoFillMask
+                                            maskThresholdMin: 0.5
+                                            maskSpreadAtMin: 1.0
+                                        }
+
+                                        Image {
+                                            id: logoLitSource
+                                            x: logoFillLayer.pad
+                                            y: logoFillLayer.pad
+                                            width: splashLogoBox.width
+                                            height: splashLogoBox.height
+                                            source: splashLogoBox.logoSource
+                                            fillMode: Image.PreserveAspectFit
+                                            asynchronous: true
+                                            cache: true
+                                            visible: false
+                                        }
+
+                                        MultiEffect {
+                                            anchors.fill: logoLitSource
+                                            source: logoLitSource
+                                            // Warm halo without recolouring the
+                                            // artwork itself.
+                                            shadowEnabled: true
+                                            shadowColor: "#fff3d4"
+                                            shadowBlur: 0.7
+                                            shadowOpacity: 0.75
+                                            shadowHorizontalOffset: 0
+                                            shadowVerticalOffset: 0
+                                        }
+                                    }
+
+                                    SoftWipeMask {
+                                        id: logoFillMask
+                                        width: logoFillLayer.width
+                                        height: logoFillLayer.height
+                                        fill: modal.episodeLoadFill
+                                    }
+                                }
+
+                                // Without a logo, the title fills the same way.
+                                Item {
+                                    id: splashTitleBox
+                                    width: parent.width
+                                    height: splashTitle.implicitHeight
+                                    visible: !modal.clearLogoVisible
+
+                                    Text {
+                                        id: splashTitle
+                                        width: parent.width
+                                        horizontalAlignment: Text.AlignHCenter
+                                        text: modal.animeTitle || modal.playerHeading
+                                        color: Theme.onArtwork
+                                        font.pixelSize: 34
+                                        font.bold: true
+                                        wrapMode: Text.WordWrap
+                                        opacity: 0.34
+                                    }
+
+                                    // Sized to the painted text, so the sweep
+                                    // does not spend time on empty margins.
+                                    Item {
+                                        id: titleFillLayer
+                                        readonly property real pad: 24
+                                        x: (splashTitleBox.width - splashTitle.contentWidth) / 2 - pad
+                                        y: -pad
+                                        width: splashTitle.contentWidth + 2 * pad
+                                        height: splashTitleBox.height + 2 * pad
+                                        visible: modal.episodeLoadFill > 0.001
+                                        layer.enabled: true
+                                        layer.effect: MultiEffect {
+                                            autoPaddingEnabled: false
+                                            maskEnabled: true
+                                            maskSource: titleFillMask
+                                            maskThresholdMin: 0.5
+                                            maskSpreadAtMin: 1.0
+                                        }
+
+                                        Text {
+                                            id: splashTitleLit
+                                            x: -titleFillLayer.x
+                                            y: titleFillLayer.pad
+                                            width: splashTitle.width
+                                            horizontalAlignment: splashTitle.horizontalAlignment
+                                            text: splashTitle.text
+                                            color: splashTitle.color
+                                            font: splashTitle.font
+                                            wrapMode: splashTitle.wrapMode
+                                            visible: false
+                                        }
+
+                                        MultiEffect {
+                                            anchors.fill: splashTitleLit
+                                            source: splashTitleLit
+                                            shadowEnabled: true
+                                            shadowColor: "#fff3d4"
+                                            shadowBlur: 0.7
+                                            shadowOpacity: 0.75
+                                            shadowHorizontalOffset: 0
+                                            shadowVerticalOffset: 0
+                                        }
+                                    }
+
+                                    SoftWipeMask {
+                                        id: titleFillMask
+                                        width: titleFillLayer.width
+                                        height: titleFillLayer.height
+                                        fill: modal.episodeLoadFill
+                                    }
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    width: parent.width
+                                    horizontalAlignment: Text.AlignHCenter
+                                    visible: text.length > 0
+                                    text: {
+                                        const parts = []
+                                        if (modal.episodeNumber > 0)
+                                            parts.push("Episode " + modal.episodeNumber)
+                                        const title = modal.currentEpisodeTitle()
+                                        if (title.length > 0) parts.push(title)
+                                        return parts.join(" \u00b7 ")
+                                    }
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 15
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+
+                                Text {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: modal.loadingStatusText()
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 12
+
+                                    SequentialAnimation on opacity {
+                                        loops: Animation.Infinite
+                                        running: loadingSplash.visible && Theme.animationsEnabled
+                                        NumberAnimation { from: 1.0; to: 0.55; duration: 900 }
+                                        NumberAnimation { from: 0.55; to: 1.0; duration: 900 }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.top: parent.top
+                                anchors.leftMargin: 14
+                                anchors.topMargin: 14
+                                // The top bar has its own back button.
+                                visible: !modal.chromeVisible
+                                implicitWidth: splashBackText.implicitWidth + 24
+                                implicitHeight: 30
+                                radius: height / 2
+                                color: splashBackMouse.containsMouse
+                                    ? Theme.playerHover : Theme.playerFill
+                                Text {
+                                    id: splashBackText
+                                    anchors.centerIn: parent
+                                    text: modal.localPlayback
+                                        ? "\u2190 Downloads" : "\u2190 Releases"
+                                    color: Theme.onArtwork
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: splashBackMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.leaveLoading()
+                                }
+                            }
+
+                            Rectangle {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.bottom: parent.bottom
+                                anchors.bottomMargin: 20
+                                visible: modal.loadingSlow && !modal.localPlayback
+                                    && !modal.episodeLoadReady
+                                implicitWidth: slowText.implicitWidth + 28
+                                implicitHeight: 32
+                                radius: height / 2
+                                color: slowMouse.containsMouse
+                                    ? Theme.playerHover : Theme.playerFill
+                                Text {
+                                    id: slowText
+                                    anchors.centerIn: parent
+                                    text: modal.slowHint + " Pick another"
+                                    color: Theme.onArtwork
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                                MouseArea {
+                                    id: slowMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: modal.leaveLoading()
+                                }
+                            }
+                        }
+
+                        // Rebuffer after playback has already started: only the
+                        // work logo pulses (scales up and down) over a lightly
+                        // dimmed video, with no cover splash or text.
+                        Item {
+                            id: bufferingOverlay
+                            anchors.fill: parent
+                            z: 9
+                            visible: modal.stage === "play"
+                                && !modal.episodeLoading && modal.playerBuffering()
+
+                            Rectangle {
+                                anchors.fill: parent
+                                color: Qt.rgba(0, 0, 0, 0.3)
+                            }
+
+                            BusyRing {
+                                id: bufferingRing
+                                anchors.centerIn: parent
+                                spinning: bufferingOverlay.visible
+                            }
+
+                            Text {
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                anchors.top: bufferingRing.bottom
+                                anchors.topMargin: 14
+                                visible: !modal.localPlayback && modal.torrentId >= 0
+                                    && modal.progress !== null
+                                text: {
+                                    const p = modal.progress
+                                    if (!p) return ""
+                                    const peers = p.peersLive || 0
+                                    return "\u2193 " + (p.downloadMbps || 0).toFixed(1)
+                                        + " MiB/s \u00b7 " + peers
+                                        + (peers === 1 ? " peer" : " peers")
+                                }
+                                color: Theme.ink
+                                font.pixelSize: 13
+                                font.bold: true
                             }
                         }
                     }
 
                     RowLayout {
                         Layout.fillWidth: true
-                        visible: !modal.fullscreen
+                        visible: !modal.fullscreen && modal.stage !== "play"
                         Layout.bottomMargin: 16
                         spacing: 16 
                         Text {
@@ -4324,8 +6255,8 @@ Popup {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: modal.localPlayback
-                                    ? modal.backToDownloads()
+                                onClicked: modal.episodeLoading
+                                    ? modal.leaveLoading()
                                     : modal.backToReleases()
                             }
                         }
@@ -4378,7 +6309,10 @@ Popup {
                                 anchors.fill: parent
                                 hoverEnabled: true
                                 cursorShape: Qt.PointingHandCursor
-                                onClicked: modal.filesDrawerOpen = true
+                                onClicked: {
+                                    modal.drawerFilesOnly = true
+                                    modal.filesDrawerOpen = true
+                                }
                             }
                         }
                     }
@@ -4395,14 +6329,17 @@ Popup {
                         spacing: 6
                         model: modal.visibleFiles()
 
-                        delegate: GlassPanel {
+                        delegate: Rectangle {
                             required property var modelData
                             required property int index
                             readonly property bool chosen: modelData.idx === modal.chosenIdx
 
                             width: ListView.view.width
                             height: 44
-                            interactive: true
+                            radius: 8
+                            color: chosen ? Theme.playerSelected
+                                : (pickHover.hovered ? Theme.glassFillHover : Theme.glassFillSubtle)
+                            HoverHandler { id: pickHover }
 
                             MouseArea {
                                 anchors.fill: parent
@@ -4467,25 +6404,14 @@ Popup {
                     clip: true
                     visible: modal.filesDrawerOpen || drawerPanel.x < drawerLayer.width
                     onVisibleChanged: {
-                        // The search box must NEVER keep keyboard focus on its own:
-                        // a focused TextField swallows Space and the arrow keys, which
-                        // are the player's pause and seek shortcuts. It only gets
-                        // focus when the reader clicks into it, and gives it back
-                        // whenever the drawer closes.
                         fileSearch.focus = false
                         modal.forceActiveFocus()
-                        if (visible) {
-                            if (fileList.count > 0)
-                                fileList.positionViewAtIndex(
-                                    Math.max(0, modal.chosenFileRow()), ListView.Center)
-                        } else {
-                            fileSearch.clear()
-                        }
+                        if (!visible) fileSearch.clear()
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        color: Qt.rgba(0, 0, 0, 0.55)
+                        color: Qt.rgba(0, 0, 0, 0.25)
                         opacity: modal.filesDrawerOpen ? 1 : 0
                         Behavior on opacity {
                             NumberAnimation { duration: Theme.animationsEnabled ? 180 : 0 }
@@ -4493,17 +6419,16 @@ Popup {
                         MouseArea {
                             anchors.fill: parent
                             onClicked: modal.filesDrawerOpen = false
+                            // Consume wheel so scrolling the dimmed area never changes volume.
+                            onWheel: function (wheel) { wheel.accepted = true }
                         }
                     }
 
-                    GlassPanel {
+                    Item {
                         id: drawerPanel
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
-                        anchors.margins: 8
                         width: Math.min(400, drawerLayer.width - 40)
-                        radius: 8
-                        strong: true
                         x: drawerLayer.width
 
                         states: State {
@@ -4511,7 +6436,7 @@ Popup {
                             when: modal.filesDrawerOpen
                             PropertyChanges {
                                 target: drawerPanel
-                                x: drawerLayer.width - drawerPanel.width - 8
+                                x: drawerLayer.width - drawerPanel.width
                             }
                         }
 
@@ -4525,12 +6450,30 @@ Popup {
                             }
                         }
 
-                        // Swallow clicks so they never reach the scrim behind.
-                        MouseArea { anchors.fill: parent }
+                        Rectangle {
+                            anchors.fill: parent
+                            // The fade reaches past the panel, so hide it once
+                            // the panel has slid off screen.
+                            visible: drawerPanel.x < drawerLayer.width - 1
+                            anchors.leftMargin: -90
+                            gradient: Gradient {
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: "#00000000" }
+                                GradientStop { position: 0.12; color: "#b3000000" }
+                                GradientStop { position: 0.26; color: "#f6050508" }
+                                GradientStop { position: 1.0; color: "#fc050508" }
+                            }
+                        }
+
+                        // Swallow clicks and wheel so they never reach the player behind.
+                        MouseArea {
+                            anchors.fill: parent
+                            onWheel: function (wheel) { wheel.accepted = true }
+                        }
 
                         ColumnLayout {
                             anchors.fill: parent
-                            anchors.margins: 12
+                            anchors.margins: 16
                             spacing: 8
 
                             RowLayout {
@@ -4538,7 +6481,8 @@ Popup {
                                 spacing: 8
 
                                 Text {
-                                    text: modal.localPlayback ? "DOWNLOADED FILES" : "RELEASE FILES"
+                                    text: !modal.drawerShowsFiles ? "EPISODES"
+                                        : (modal.localPlayback ? "DOWNLOADED FILES" : "RELEASE FILES")
                                     color: Theme.accent
                                     font.pixelSize: 11
                                     font.bold: true
@@ -4546,23 +6490,22 @@ Popup {
                                 }
                                 Text {
                                     Layout.fillWidth: true
-                                    text: modal.files.length
-                                        + (modal.files.length === 1 ? " file" : " files")
-                                    color: Theme.inkFaint
+                                    text: !modal.drawerShowsFiles ? ""
+                                        : modal.files.length
+                                            + (modal.files.length === 1 ? " file" : " files")
+                                    color: Theme.onArtworkFaint
                                     font.pixelSize: 11
                                 }
                                 Rectangle {
                                     Layout.alignment: Qt.AlignVCenter
-                                    Layout.preferredWidth: 26
-                                    Layout.preferredHeight: 26
-                                    radius: 6
-                                    color: drawerCloseMouse.containsMouse ? Theme.glassFillHover : "transparent"
-                                    border.width: 1
-                                    border.color: Theme.glassBorder
+                                    Layout.preferredWidth: 30
+                                    Layout.preferredHeight: 30
+                                    radius: 15
+                                    color: drawerCloseMouse.containsMouse ? Theme.playerHover : "transparent"
                                     PlayerIcon {
                                         anchors.centerIn: parent
                                         kind: "close"
-                                        color: Theme.inkMuted
+                                        color: Theme.onArtworkMuted
                                         width: 11; height: 11
                                     }
                                     MouseArea {
@@ -4571,48 +6514,211 @@ Popup {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: modal.filesDrawerOpen = false
+                                        onWheel: function (wheel) { wheel.accepted = true }
                                     }
                                 }
                             }
 
-                            TextField {
-                                id: fileSearch
+                            // "Show files only" + search + switch on one row.
+                            // - Episodes mode (switch off): label fills, search hidden, switch right.
+                            // - Files mode with episode context: label | search (fills) | switch.
+                            // - Direct file list (episodeNumber <= 0): search fills full width.
+                            RowLayout {
                                 Layout.fillWidth: true
-                                focus: false
-                                placeholderText: "Search files\u2026"
-                                color: Theme.ink
-                                placeholderTextColor: Theme.inkFaint
-                                font.pixelSize: 12
-                                background: Rectangle {
-                                    radius: 8; color: Theme.glassFillSubtle; border.width: 1
-                                    border.color: fileSearch.activeFocus ? Theme.accent : Theme.glassBorder
+                                spacing: 8
+
+                                Text {
+                                    visible: modal.episodeNumber > 0
+                                    Layout.fillWidth: !modal.drawerShowsFiles
+                                    Layout.alignment: Qt.AlignVCenter
+                                    text: "Show files only"
+                                    color: Theme.onArtworkMuted
+                                    font.pixelSize: 11
+                                    elide: Text.ElideRight
                                 }
-                                onTextChanged: modal.fileFilter = text
-                                // Enter or Escape hands the keyboard back to the player.
-                                Keys.onReturnPressed: { fileSearch.focus = false; modal.forceActiveFocus() }
+
+                                TextField {
+                                    id: fileSearch
+                                    visible: modal.drawerShowsFiles
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 28
+                                    Layout.alignment: Qt.AlignVCenter
+                                    leftPadding: 12
+                                    rightPadding: 12
+                                    topPadding: 0
+                                    bottomPadding: 0
+                                    verticalAlignment: TextInput.AlignVCenter
+                                    focus: false
+                                    placeholderText: "Search files\u2026"
+                                    color: Theme.onArtwork
+                                    placeholderTextColor: Theme.onArtworkFaint
+                                    font.pixelSize: 11
+                                    background: Rectangle {
+                                        radius: height / 2
+                                        color: Theme.playerFill
+                                        border.width: fileSearch.activeFocus ? 1 : 0
+                                        border.color: Theme.accent
+                                    }
+                                    onTextChanged: modal.fileFilter = text
+                                    // Enter or Escape hands the keyboard back to the player.
+                                    Keys.onReturnPressed: {
+                                        fileSearch.focus = false
+                                        modal.forceActiveFocus()
+                                    }
+                                    Keys.onEscapePressed: {
+                                        fileSearch.focus = false
+                                        modal.forceActiveFocus()
+                                    }
+                                }
+
+                                ThemedSwitch {
+                                    visible: modal.episodeNumber > 0
+                                    Layout.alignment: Qt.AlignVCenter
+                                    checked: modal.drawerFilesOnly
+                                    onToggled: modal.drawerFilesOnly = checked
+                                }
+                            }
+
+                            ListView {
+                                id: episodeView
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                visible: !modal.drawerShowsFiles
+                                clip: true
+                                spacing: 4
+                                boundsBehavior: Flickable.DragAndOvershootBounds
+                                ScrollBar.vertical: ScrollBar {}
+                                model: modal.episodeList()
+
+                                // A pending auto-scroll flushes as soon as rows and geometry exist.
+                                onCountChanged: modal.flushDrawerScroll()
+                                onHeightChanged: modal.flushDrawerScroll()
+
+                                // Wheel scrolling with overscroll, always accepted so
+                                // nothing leaks to the video's volume handler underneath.
+                                WheelHandler {
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                    blocking: true
+                                    onWheel: function (wheel) {
+                                        modal.scrollWithOverscroll(episodeView, wheel)
+                                    }
+                                }
+
+                                delegate: Rectangle {
+                                    id: episodeRow
+                                    required property var modelData
+                                    readonly property bool current:
+                                        modelData.number === modal.episodeNumber
+                                    readonly property var file:
+                                        modal.fileForEpisode(modelData.number)
+                                    width: ListView.view.width - 10
+                                    height: 58
+                                    radius: 8
+                                    color: current ? Theme.playerSelected
+                                        : (episodeMouse.containsMouse ? Theme.playerHover : "transparent")
+
+                                    Rectangle {
+                                        id: episodeArt
+                                        x: 6
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 80
+                                        height: 45
+                                        radius: 5
+                                        color: Theme.playerFill
+                                        clip: true
+                                        Image {
+                                            anchors.fill: parent
+                                            source: episodeRow.modelData.thumbnail
+                                                || modal.episodeThumbnail
+                                            sourceSize.width: 160
+                                            fillMode: Image.PreserveAspectCrop
+                                            asynchronous: true
+                                        }
+                                    }
+                                    Column {
+                                        anchors.left: episodeArt.right
+                                        anchors.right: parent.right
+                                        anchors.margins: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        spacing: 2
+                                        Text {
+                                            width: parent.width
+                                            text: (episodeRow.modelData.title
+                                                ? episodeRow.modelData.number + ". "
+                                                    + episodeRow.modelData.title
+                                                : "Episode " + episodeRow.modelData.number)
+                                            color: Theme.onArtwork
+                                            font.pixelSize: 12
+                                            font.bold: true
+                                            elide: Text.ElideRight
+                                        }
+                                        Text {
+                                            width: parent.width
+                                            text: episodeRow.file
+                                                ? (episodeRow.file.name || "")
+                                                : "No matching file"
+                                            color: Theme.onArtworkFaint
+                                            font.pixelSize: 10
+                                            // The episode number and quality tags sit at
+                                            // the end of a release name, so keep both ends.
+                                            elide: Text.ElideMiddle
+                                        }
+                                        Text {
+                                            visible: episodeRow.current
+                                            text: "Playing"
+                                            color: Theme.accent
+                                            font.pixelSize: 10
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: episodeMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            modal.filesDrawerOpen = false
+                                            modal.playEpisode(episodeRow.modelData.number)
+                                        }
+                                    }
+                                }
                             }
 
                             ListView {
                                 id: fileList
+                                visible: modal.drawerShowsFiles
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 clip: true
                                 spacing: 6
-                                boundsBehavior: Flickable.StopAtBounds
+                                boundsBehavior: Flickable.DragAndOvershootBounds
                                 model: modal.visibleFiles()
+                                onCountChanged: modal.flushDrawerScroll()
+                                onHeightChanged: modal.flushDrawerScroll()
                                 ScrollBar.vertical: ScrollBar {}
 
-                                delegate: GlassPanel {
+                                // Same wheel takeover as episodeView.
+                                WheelHandler {
+                                    acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                                    blocking: true
+                                    onWheel: function (wheel) {
+                                        modal.scrollWithOverscroll(fileList, wheel)
+                                    }
+                                }
+
+                                delegate: Rectangle {
                                     required property var modelData
                                     readonly property bool chosen: modelData.idx === modal.chosenIdx
 
                                     width: ListView.view.width - 10
                                     height: 48
-                                    interactive: true
-                                    border.color: chosen ? Theme.accent : Theme.glassBorder
+                                    radius: 8
+                                    color: chosen ? Theme.playerSelected
+                                        : (fileRowMouse.containsMouse ? Theme.playerHover : "transparent")
 
                                     MouseArea {
+                                        id: fileRowMouse
                                         anchors.fill: parent
+                                        hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             modal.filesDrawerOpen = false
@@ -4637,14 +6743,14 @@ Popup {
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modal.fileDisplayLabel(modelData)
-                                                color: Theme.ink
+                                                color: Theme.onArtwork
                                                 font.pixelSize: 11
                                                 elide: Text.ElideRight
                                             }
                                             Text {
                                                 Layout.fillWidth: true
                                                 text: modal.fileSubtitle(modelData)
-                                                color: Theme.inkFaint
+                                                color: Theme.onArtworkFaint
                                                 font.pixelSize: 10
                                                 elide: Text.ElideRight
                                             }
@@ -4671,7 +6777,7 @@ Popup {
                                     anchors.centerIn: parent
                                     visible: fileList.count === 0
                                     text: "No files match."
-                                    color: Theme.inkFaint
+                                    color: Theme.onArtworkFaint
                                     font.pixelSize: 12
                                 }
                             }
@@ -4683,8 +6789,8 @@ Popup {
             // --- Window Footer -----------------------------------
             Item {
                 Layout.fillWidth: true
-                Layout.preferredHeight: modal.fullscreen ? 0 : 48
-                visible: !modal.fullscreen
+                Layout.preferredHeight: visible ? 48 : 0
+                visible: !modal.fullscreen && modal.stage !== "play"
 
                 Rectangle {
                     anchors.left: parent.left
@@ -4785,6 +6891,7 @@ Popup {
         PlayerSettings {
             id: settingsCard
             player: playerLoader.item
+            subtitleStyle: modal.subtitleStyle
             shortcuts: modal.shortcutMap
             resumeBehavior: modal.resumeBehavior
             resumeRewind: modal.resumeRewind
@@ -4795,7 +6902,9 @@ Popup {
             open: modal.settingsOpen
             visible: modal.settingsOpen && modal.stage === "play"
             z: 100
-            anchors.centerIn: parent
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
+            anchors.right: parent.right
             onCloseRequested: modal.settingsOpen = false
             onShortcutChanged: (action, sequence) => modal.setShortcut(action, sequence)
             onResumeChanged: (behavior, rewind) => modal.setResume(behavior, rewind)
@@ -4803,6 +6912,7 @@ Popup {
             onAutoPickSimilarNextReleaseToggled: (enabled) => modal.setAutoPickSimilarNextRelease(enabled)
             onFullscreenTimecodeToggled: (enabled) => modal.setFullscreenTimecode(enabled)
             onTimecodeFormatSelected: (format) => modal.setTimecodeFormat(format)
+            onSubtitleStyleEdited: (style, immediate) => modal.setSubtitleStyle(style, immediate)
         }
     }
 }

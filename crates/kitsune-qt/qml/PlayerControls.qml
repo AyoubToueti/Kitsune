@@ -18,6 +18,10 @@ Item {
     property var chapterList: []
     property bool showRemainingTime: false
     property bool timelineOnly: false
+    // Draw no panel: a fade from the bottom edge, controls laid over it.
+    property bool flat: false
+    // Gap between this item and the video edge, so the fade can reach it.
+    property real edge: 14
     // True while the modal is switching episodes/files. Report zero position
     // and duration and ignore seeks until the new file is loaded, so the
     // prior episode's paused time is never shown under the new title.
@@ -126,6 +130,7 @@ Item {
         && bar.castSelectedLocation.length > 0
 
     signal openSettings()
+    signal openSettingsTab(string tab)
     signal toggleFullscreen()
     signal triggerOSD(string icon, string label)
     signal skipIntro()
@@ -287,8 +292,10 @@ Item {
             Rectangle {
                 anchors.fill: parent
                 radius: 14
-                color: Theme.surfaceRaised
-                border.width: 1
+                // Borderless and near-black in the player; the light theme
+                // keeps its own surface because the popup's text follows it.
+                color: bar.flat && Theme.dark ? Theme.playerPanel : Theme.surfaceRaised
+                border.width: bar.flat ? 0 : 1
                 border.color: castPopup.veil(0.09)
             }
         }
@@ -1899,8 +1906,17 @@ Item {
             if (bar.backend !== null) bar.backend.castSeek(bar.castPosition)
             return
         }
-        if (bar.player !== null)
+        if (bar.player !== null) {
             bar.player.command(["seek", String(seconds), "absolute"])
+            // Release RAM pieces the seek moved away from, keeping a small
+            // back window and the forward read-ahead around the new playhead.
+            if (bar.backend !== null && bar.torrentId >= 0 && bar.fileIdx >= 0) {
+                const duration = bar.player.duration || 0
+                if (duration > 0)
+                    bar.backend.trimRamSeekWindow(
+                        bar.torrentId, bar.fileIdx, seconds, duration)
+            }
+        }
     }
 
     function seekBy(seconds) {
@@ -2482,10 +2498,30 @@ Item {
         }
     }
 
+    Rectangle {
+        visible: bar.flat
+        anchors.fill: parent
+        anchors.leftMargin: -bar.edge
+        anchors.rightMargin: -bar.edge
+        anchors.bottomMargin: -bar.edge
+        anchors.topMargin: -70
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: "transparent" }
+            GradientStop { position: 0.4; color: "#66000000" }
+            GradientStop { position: 0.7; color: "#b3000000" }
+            GradientStop { position: 1.0; color: "#e6000000" }
+        }
+    }
+
     GlassPanel {
+        visible: !bar.flat
         anchors.fill: parent
         radius: 14
         strong: true
+    }
+
+    Item {
+        anchors.fill: parent
 
         ColumnLayout {
             anchors.fill: parent
@@ -2555,7 +2591,7 @@ Item {
                         height: 118
                         radius: 10
                         color: Qt.rgba(0.07, 0.07, 0.11, 0.95)
-                        border.width: 1
+                        border.width: bar.flat ? 0 : 1
                         border.color: Theme.glassBorder
                         clip: true
 
@@ -2664,7 +2700,7 @@ Item {
 
                                 Text {
                                     text: bar.fmt(seek.hoverTime)
-                                    color: Theme.ink
+                                    color: (bar.flat ? Theme.onArtwork : Theme.ink)
                                     font.pixelSize: 10
                                     font.bold: true
                                     font.family: "monospace"
@@ -2745,12 +2781,11 @@ Item {
                             readonly property real chTime: modelData.time || 0
                             visible: bar.dur() > 0 && chTime > 0
                                      && chTime < bar.dur()
-                            x: (chTime / bar.dur()) * seek.width - 1
+                            x: (chTime / bar.dur()) * seek.width - 1.5
                             anchors.verticalCenter: parent.verticalCenter
-                            width: 2
-                            height: 6
-                            radius: 1
-                            color: Theme.inkFaint
+                            width: 3
+                            height: bar.trackHeight + 1
+                            color: "#0b0e17"
                             z: 5
                         }
                     }
@@ -2801,181 +2836,10 @@ Item {
                 // Total Duration Timestamp on Timeline
                 Text {
                     text: bar.fmt(bar.dur())
-                    color: Theme.inkMuted
+                    color: (bar.flat ? Theme.onArtworkMuted : Theme.inkMuted)
                     font.pixelSize: 11
                     font.family: "monospace"
                     font.bold: true
-                }
-
-                // ---- live transfer chips (torrent streaming only) ----------
-
-                Rectangle {
-                    visible: bar.torrentStats !== null && bar.dur() > 0
-                    implicitWidth: cacheChipRow.implicitWidth + 14
-                    height: 22
-                    radius: 11
-                    color: Theme.glassFillHover
-                    border.width: 1
-                    border.color: Theme.glassBorder
-
-                    Row {
-                        id: cacheChipRow
-                        anchors.centerIn: parent
-                        spacing: 6
-
-                        Rectangle {
-                            width: 6; height: 6; radius: 3
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: bar.cacheHealthColor(bar.cacheAheadSeconds())
-                        }
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "Cache " + bar.fmtCacheAhead(
-                                bar.cacheAheadSeconds())
-                            color: Theme.ink
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: bar.torrentStats !== null
-                             && bar.torrentStats.ramBuffer !== undefined
-                             && bar.torrentStats.ramBuffer !== null
-                    implicitWidth: ramChipRow.implicitWidth + 14
-                    height: 22
-                    radius: 11
-                    color: Theme.glassFillHover
-                    border.width: 1
-                    border.color: Theme.glassBorder
-
-                    Row {
-                        id: ramChipRow
-                        anchors.centerIn: parent
-                        spacing: 6
-
-                        Rectangle {
-                            width: 6; height: 6; radius: 3
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: (bar.torrentStats !== null
-                                    && bar.torrentStats.ramBuffer
-                                    && bar.torrentStats.ramBuffer.ghostReads > 0)
-                                   ? Theme.healthYellow
-                                   : Theme.healthGreen
-                        }
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: {
-                                if (!bar.torrentStats || !bar.torrentStats.ramBuffer)
-                                    return ""
-                                const rb = bar.torrentStats.ramBuffer
-                                return "Buffer " + bar.fmtMib(rb.storedBytes)
-                                    + " / " + bar.fmtMib(rb.limitBytes) + " MiB"
-                            }
-                            color: Theme.ink
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-                    }
-                }
-
-                Rectangle {
-                    readonly property var info: bar.cachedInfo()
-                    visible: info !== null
-                    implicitWidth: cachedChipRow.implicitWidth + 14
-                    height: 22
-                    radius: 11
-                    color: Theme.glassFillHover
-                    border.width: 1
-                    border.color: Theme.glassBorder
-
-                    Row {
-                        id: cachedChipRow
-                        anchors.centerIn: parent
-                        spacing: 5
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "\u2935"
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                            font.bold: true
-                        }
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: {
-                                const info = cachedChipRow.parent.info
-                                if (info === null) return ""
-                                return bar.fmtBytes(info.done) + " / "
-                                    + bar.fmtBytes(info.total)
-                            }
-                            color: Theme.ink
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: bar.torrentStats !== null
-                    implicitWidth: speedChipRow.implicitWidth + 14
-                    height: 22
-                    radius: 11
-                    color: Theme.glassFillHover
-                    border.width: 1
-                    border.color: Theme.glassBorder
-
-                    Row {
-                        id: speedChipRow
-                        anchors.centerIn: parent
-                        spacing: 5
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "\u2193"
-                            color: Theme.inkMuted
-                            font.pixelSize: 11
-                            font.bold: true
-                        }
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: bar.speedLabel()
-                            color: Theme.ink
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: bar.torrentStats !== null
-                    implicitWidth: peersChipRow.implicitWidth + 14
-                    height: 22
-                    radius: 11
-                    color: Theme.glassFillHover
-                    border.width: 1
-                    border.color: Theme.glassBorder
-
-                    Row {
-                        id: peersChipRow
-                        anchors.centerIn: parent
-                        spacing: 5
-
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: bar.peersLabel()
-                            color: Theme.ink
-                            font.pixelSize: 10
-                            font.bold: true
-                        }
-                        Text {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "peers"
-                            color: Theme.inkMuted
-                            font.pixelSize: 10
-                        }
-                    }
                 }
             }
 
@@ -3018,9 +2882,9 @@ Item {
                 Rectangle {
                     height: 32
                     radius: 10
-                    color: Theme.glassFillSubtle
+                    color: (bar.flat ? "transparent" : Theme.glassFillSubtle)
                     border.width: 1
-                    border.color: Theme.glassBorder
+                    border.color: (bar.flat ? "transparent" : Theme.glassBorder)
                     implicitWidth: pillRow.implicitWidth + 8
 
                     Row {
@@ -3029,6 +2893,7 @@ Item {
                         spacing: 2
 
                         PillButton {
+                            flat: bar.flat
                             icon: "rewind"
                             tip: "Jump back 5s"
                             onClicked: {
@@ -3037,24 +2902,7 @@ Item {
                             }
                         }
                         PillButton {
-                            icon: "prev"
-                            tip: "Previous frame"
-                            visible: !bar.castActive
-                            onClicked: {
-                                if (bar.player) bar.player.command(["frame-back-step"])
-                                bar.triggerOSD("prev", "Step Back")
-                            }
-                        }
-                        PillButton {
-                            icon: "next"
-                            tip: "Next frame"
-                            visible: !bar.castActive
-                            onClicked: {
-                                if (bar.player) bar.player.command(["frame-step"])
-                                bar.triggerOSD("next", "Step Forward")
-                            }
-                        }
-                        PillButton {
+                            flat: bar.flat
                             icon: "forward"
                             tip: "Jump forward 5s"
                             onClicked: {
@@ -3066,49 +2914,12 @@ Item {
                 }
 
                 Rectangle {
-                    visible: bar.chapterList.length > 0 && !bar.castActive && !bar.loading
+                    visible: !bar.castActive && bar.hasNextEpisode
                     height: 32
                     radius: 10
-                    color: Theme.glassFillSubtle
+                    color: (bar.flat ? "transparent" : Theme.glassFillSubtle)
                     border.width: 1
-                    border.color: Theme.glassBorder
-                    implicitWidth: chapNavRow.implicitWidth + 8
-
-                    Row {
-                        id: chapNavRow
-                        anchors.centerIn: parent
-                        spacing: 2
-
-                        PillButton {
-                            icon: "rewind"
-                            tip: "Previous chapter"
-                            onClicked: {
-                                if (bar.player) {
-                                    bar.player.command(["add", "chapter", "-1"])
-                                    bar.triggerOSD("rewind", "Previous Chapter")
-                                }
-                            }
-                        }
-                        PillButton {
-                            icon: "forward"
-                            tip: "Next chapter"
-                            onClicked: {
-                                if (bar.player) {
-                                    bar.player.command(["add", "chapter", "1"])
-                                    bar.triggerOSD("forward", "Next Chapter")
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Rectangle {
-                    visible: !bar.castActive
-                    height: 32
-                    radius: 10
-                    color: Theme.glassFillSubtle
-                    border.width: 1
-                    border.color: Theme.glassBorder
+                    border.color: (bar.flat ? "transparent" : Theme.glassBorder)
                     implicitWidth: skipRow.implicitWidth + 12
 
                     RowLayout {
@@ -3117,18 +2928,7 @@ Item {
                         spacing: 4
 
                         TextPillButton {
-                            label: "Skip OP"
-                            tip: "Skip Opening"
-                            onClicked: bar.skipIntro()
-                        }
-
-                        TextPillButton {
-                            label: "Skip ED"
-                            tip: "Skip Ending"
-                            onClicked: bar.skipEnding()
-                        }
-
-                        TextPillButton {
+                            flat: bar.flat
                             visible: bar.hasNextEpisode
                             label: "Next Ep"
                             tip: bar.nextEpisodeLabel.length > 0
@@ -3150,10 +2950,10 @@ Item {
                     height: 32
                     radius: 8
                     color: chapterMenuMouse.containsMouse
-                           ? Theme.glassFillHover : Theme.glassFillSubtle
+                           ? Theme.glassFillHover : (bar.flat ? "transparent" : Theme.glassFillSubtle)
                     border.width: 1
                     border.color: chapterMenuPopup.visible
-                                  ? Theme.accent : Theme.glassBorder
+                                  ? Theme.accent : (bar.flat ? "transparent" : Theme.glassBorder)
                     implicitWidth: Math.max(110, chapterMenuLabel.implicitWidth + 24)
 
                     readonly property string currentTitle: {
@@ -3174,7 +2974,7 @@ Item {
                         Text {
                             id: chapterMenuLabel
                             text: chapterMenuBtn.currentTitle || "Chapters"
-                            color: Theme.ink
+                            color: (bar.flat ? Theme.onArtwork : Theme.ink)
                             font.pixelSize: 10
                             font.bold: true
                             elide: Text.ElideRight
@@ -3182,7 +2982,7 @@ Item {
                         }
                         Text {
                             text: "▾"
-                            color: Theme.inkMuted
+                            color: (bar.flat ? Theme.onArtworkMuted : Theme.inkMuted)
                             font.pixelSize: 9
                         }
                     }
@@ -3211,8 +3011,8 @@ Item {
                         closePolicy: Popup.CloseOnEscape
                         background: Rectangle {
                             radius: 10
-                            color: Theme.surfaceRaised
-                            border.width: 1
+                            color: bar.flat ? Theme.playerPanel : Theme.surfaceRaised
+                            border.width: bar.flat ? 0 : 1
                             border.color: Theme.borderSubtle
                         }
                         padding: 8
@@ -3239,7 +3039,7 @@ Item {
                                         height: 28
                                         radius: 6
                                         color: chapRowMouse.containsMouse
-                                               ? Theme.glassFillHover
+                                               ? (bar.flat ? Theme.playerHover : Theme.glassFillHover)
                                                : "transparent"
 
                                         RowLayout {
@@ -3257,7 +3057,7 @@ Item {
                                             }
                                             Text {
                                                 text: modelData.title
-                                                color: Theme.ink
+                                                color: bar.flat ? Theme.onArtwork : Theme.ink
                                                 font.pixelSize: 10
                                                 elide: Text.ElideRight
                                                 Layout.fillWidth: true
@@ -3293,10 +3093,10 @@ Item {
                     radius: 10
                     color: stopCastMouse.containsMouse
                            ? Qt.rgba(0.78, 0.24, 0.30, 0.22)
-                           : Theme.glassFillSubtle
+                           : (bar.flat ? "transparent" : Theme.glassFillSubtle)
                     border.width: 1
                     border.color: stopCastMouse.containsMouse
-                                  ? Theme.healthRed : Theme.glassBorder
+                                  ? Theme.healthRed : (bar.flat ? "transparent" : Theme.glassBorder)
                     implicitWidth: stopCastLabel.implicitWidth + 20
 
                     Text {
@@ -3305,7 +3105,7 @@ Item {
                         text: bar.castConnecting ? "Cancel Casting"
                               : (bar.castBusy ? "Stopping…" : "Stop Casting")
                         color: stopCastMouse.containsMouse
-                               ? Theme.healthRed : Theme.inkMuted
+                               ? Theme.healthRed : (bar.flat ? Theme.onArtworkMuted : Theme.inkMuted)
                         font.pixelSize: 10
                         font.bold: true
                     }
@@ -3324,9 +3124,9 @@ Item {
                     id: volControl
                     height: 32
                     radius: 10
-                    color: Theme.glassFillSubtle
+                    color: (bar.flat ? "transparent" : Theme.glassFillSubtle)
                     border.width: 1
-                    border.color: Theme.glassBorder
+                    border.color: (bar.flat ? "transparent" : Theme.glassBorder)
                     implicitWidth: volRow.implicitWidth + 14
 
                     RowLayout {
@@ -3335,6 +3135,7 @@ Item {
                         spacing: 4
 
                         PillButton {
+                            flat: bar.flat
                             icon: bar.isMuted() ? "mute" : "volume"
                             tip: bar.isMuted() ? "Unmute" : "Mute"
                             enabled: !bar.castActive || bar.castVolumeSupported
@@ -3377,7 +3178,7 @@ Item {
 
                         Text {
                             text: bar.volReadout()
-                            color: Theme.inkFaint
+                            color: (bar.flat ? Theme.onArtworkFaint : Theme.inkFaint)
                             font.pixelSize: 10
                             font.bold: true
                             Layout.preferredWidth: 30
@@ -3387,6 +3188,7 @@ Item {
                 }
 
                 SquareButton {
+                    flat: bar.flat
                     id: castButton
                     icon: "cast"
                     tip: bar.castConnecting
@@ -3399,19 +3201,31 @@ Item {
                     onClicked: bar.openCastMenu()
                 }
 
-                SquareButton {
-                    icon: "info"
-                    tip: "Video details"
-                    onClicked: bar.openInfo()
+                TextPillButton {
+                    flat: bar.flat
+                    visible: !bar.castActive
+                    label: "Subs & audio"
+                    tip: "Subtitle and audio tracks"
+                    onClicked: bar.openSettingsTab("subtitles")
+                }
+
+                TextPillButton {
+                    flat: bar.flat
+                    visible: !bar.castActive
+                    label: Number(bar.rate().toFixed(2)) + "\u00d7"
+                    tip: "Playback speed"
+                    onClicked: bar.openSettingsTab("playback")
                 }
 
                 SquareButton {
+                    flat: bar.flat
                     icon: "gear"
                     tip: "Player settings"
                     onClicked: bar.openSettings()
                 }
 
                 SquareButton {
+                    flat: bar.flat
                     icon: bar.fullscreen ? "exit-fullscreen" : "fullscreen"
                     tip: bar.fullscreen ? "Exit Fullscreen" : "Fullscreen"
                     onClicked: bar.toggleFullscreen()
@@ -3421,6 +3235,7 @@ Item {
     }
 
     component PillButton: Rectangle {
+        property bool flat: false
         property string icon: ""
         property string tip: ""
         signal clicked()
@@ -3433,7 +3248,7 @@ Item {
         PlayerIcon {
             anchors.centerIn: parent
             kind: parent.icon
-            color: btnMouse.containsMouse ? Theme.accent : Theme.inkMuted
+            color: btnMouse.containsMouse ? Theme.accent : (flat ? Theme.onArtworkMuted : Theme.inkMuted)
             width: 12
             height: 12
         }
@@ -3452,6 +3267,7 @@ Item {
     }
 
     component TextPillButton: Rectangle {
+        property bool flat: false
         property string label: ""
         property string tip: ""
         signal clicked()
@@ -3465,7 +3281,7 @@ Item {
             id: btnText
             anchors.centerIn: parent
             text: parent.label
-            color: textBtnMouse.containsMouse ? Theme.accent : Theme.inkMuted
+            color: textBtnMouse.containsMouse ? Theme.accent : (flat ? Theme.onArtworkMuted : Theme.inkMuted)
             font.pixelSize: 10
             font.bold: true
         }
@@ -3484,6 +3300,7 @@ Item {
     }
 
     component SquareButton: Rectangle {
+        property bool flat: false
         id: sqBtn
         property string icon: ""
         property string tip: ""
@@ -3500,9 +3317,9 @@ Item {
         height: 32
         radius: 10
         color: hovered
-               ? Theme.glassFillHover : Theme.glassFillSubtle
+               ? Theme.glassFillHover : (sqBtn.flat ? "transparent" : Theme.glassFillSubtle)
         border.width: 1
-        border.color: hovered ? Theme.accent : Theme.glassBorder
+        border.color: hovered ? Theme.accent : (sqBtn.flat ? "transparent" : Theme.glassBorder)
 
         Behavior on color { ColorAnimation { duration: 120 } }
         Behavior on border.color { ColorAnimation { duration: 120 } }
@@ -3510,7 +3327,7 @@ Item {
         PlayerIcon {
             anchors.centerIn: parent
             kind: sqBtn.icon
-            color: sqBtn.hovered ? Theme.accent : Theme.ink
+            color: sqBtn.hovered ? Theme.accent : (sqBtn.flat ? Theme.onArtwork : Theme.ink)
             width: 14
             height: 14
         }

@@ -166,10 +166,11 @@ Window {
     // `provider` is the id's namespace ("anilist" / "kitsu"). It is REQUIRED
     // rather than inferred: the detail must come from the source that issued
     // the id, and a cold partial cache would otherwise default to AniList.
-    function openDetail(id, provider) {
+    function openDetail(id, provider, initialProgress) {
         root.navigate(detailComponent, {
             "animeId": id,
             "animeProvider": provider || "anilist",
+            "initialProgress": initialProgress > 0 ? initialProgress : 0,
             "backend": root.backend
         })
     }
@@ -422,9 +423,10 @@ Window {
         onOpenGenre: (genre) => root.openFilter(
             { "backend": root.backend, "initialGenre": genre },
             (page) => page.applyGenre(genre))
-        // A Continue Watching resume: play the remembered release for this
-        // work rather than searching again.
+        onOpenContinueDetails: (animeId, episodeNumber, provider) =>
+            root.openDetail(animeId, provider, episodeNumber)
         onOpenWatch: (animeId, episodeNumber, provider) => {
+            root.openDetail(animeId, provider, episodeNumber)
             watchModal.openFor(animeId, 0, episodeNumber, episodeNumber, "episodes",
                 true, provider)
         }
@@ -495,6 +497,7 @@ Window {
             if (s === null) return
             TitlePreference.language = s.titleLanguage || "english"
             Theme.choice = s.theme || "system"
+            DisplayPreferences.clearLogos = s.enableClearLogos !== false
         }
     }
 

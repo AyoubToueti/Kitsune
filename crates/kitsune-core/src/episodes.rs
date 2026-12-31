@@ -609,6 +609,7 @@ mod tests {
             provider: ProviderId::AniList,
             title: Title::default(),
             id_mal: Some(1),
+            id_anilist: Some(1),
             cover_image: None,
             banner_image: None,
             description: None,

@@ -12,6 +12,7 @@
 
 pub mod auth;
 pub mod cast;
+pub mod clear_logo;
 pub mod diagnostics;
 pub mod downloads;
 pub mod episodes;

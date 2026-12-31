@@ -86,6 +86,15 @@ pub mod qobject {
         #[cxx_name = "getAnime"]
         fn get_anime(self: Pin<&mut Self>, id: i64, provider: QString);
 
+        /// Resolve the transparent title logo for a work by its AniList id.
+        ///
+        /// Runs asynchronously and emits `clearLogoReady(anilistId, url)` with
+        /// an empty URL when the work has no logo or the lookup failed. A
+        /// failure never affects the detail page itself; the plain title stays.
+        #[qinvokable]
+        #[cxx_name = "getClearLogo"]
+        fn get_clear_logo(self: Pin<&mut Self>, anilist_id: i64);
+
         /// A page of recommendations for one work.
         #[qinvokable]
         #[cxx_name = "getRecommendations"]
@@ -226,6 +235,36 @@ pub mod qobject {
         #[qinvokable]
         #[cxx_name = "removeTorrent"]
         fn remove_torrent(self: Pin<&mut Self>, torrent_id: i64);
+
+        /// Release every embedded-player hold on `torrent_id` and remove it
+        /// immediately, clearing its RAM buffer. Used on close/next-episode
+        /// transitions so a leaked hold can never keep the torrent alive.
+        #[qinvokable]
+        #[cxx_name = "releaseAndRemoveTorrent"]
+        fn release_and_remove_torrent(self: Pin<&mut Self>, torrent_id: i64);
+
+        /// Keep only pieces belonging to `file_idx` for a RAM torrent before
+        /// switching files inside a pack.
+        #[qinvokable]
+        #[cxx_name = "trimRamToFile"]
+        fn trim_ram_to_file(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64);
+
+        /// Drop every resident RAM piece of a torrent while keeping it alive
+        /// (leaving the player for the file drawer).
+        #[qinvokable]
+        #[cxx_name = "clearRamTorrent"]
+        fn clear_ram_torrent(self: Pin<&mut Self>, torrent_id: i64);
+
+        /// Release RAM pieces outside a playback window around a seek target.
+        #[qinvokable]
+        #[cxx_name = "trimRamSeekWindow"]
+        fn trim_ram_seek_window(
+            self: Pin<&mut Self>,
+            torrent_id: i64,
+            file_idx: i64,
+            position_secs: f64,
+            duration_secs: f64,
+        );
 
         /// Restrict a torrent's download to a single file index.
         #[qinvokable]
@@ -982,6 +1021,13 @@ pub mod qobject {
         #[qsignal]
         #[cxx_name = "animeReady"]
         fn anime_ready(self: Pin<&mut Self>, json: QString);
+        /// Result of `getClearLogo`. Echoes the requested AniList id so a
+        /// hidden or navigated-away detail page cannot adopt another work's
+        /// artwork. An empty `url` means "no logo / failed" and keeps the
+        /// plain text title.
+        #[qsignal]
+        #[cxx_name = "clearLogoReady"]
+        fn clear_logo_ready(self: Pin<&mut Self>, anilist_id: i64, url: QString);
         /// Echoes the request identity for the same reason as
         /// `episodesFailed`: a hidden DetailPage must not adopt another
         /// work's failure and paint an error over a healthy page.
@@ -1088,7 +1134,7 @@ pub mod qobject {
         fn torrent_added(self: Pin<&mut Self>, json: QString);
         #[qsignal]
         #[cxx_name = "torrentAddFailed"]
-        fn torrent_add_failed(self: Pin<&mut Self>, message: QString);
+        fn torrent_add_failed(self: Pin<&mut Self>, message: QString, source: QString);
 
         #[qsignal]
         #[cxx_name = "streamUrlReady"]
@@ -1317,6 +1363,7 @@ use kitsune_core::auth::{flow, TokenStore};
 use kitsune_core::cast::{
     CastDiscoveryCancel, CastLoadOptions, CastManager, CastSession, MediaDetails,
 };
+use kitsune_core::clear_logo::ClearLogoService;
 use kitsune_core::diagnostics::speedtest::{SpeedTestProgress, SpeedTester};
 use kitsune_core::downloads::{
     cached_torrent_path, cached_torrent_path_in, plan_queue, remove_cached_torrent,
@@ -1509,6 +1556,10 @@ pub struct BackendRust {
     tokens: Arc<TokenStore>,
     /// The reader's preferences, read and written by the Qt app.
     settings: Arc<SettingsStore>,
+    /// Resolves transparent anime title logos from AniZip, falling back to
+    /// MetaHub, with a persistent cache. Decorative only: failures never touch
+    /// the detail request.
+    clear_logos: Arc<ClearLogoService>,
     /// The GitHub Releases client. `None` only when its HTTP client could not
     /// be built; update checks then report that instead of crashing startup.
     updater: Option<Arc<Updater>>,
@@ -1689,6 +1740,7 @@ impl Default for BackendRust {
             cast_discovery_epoch: Arc::new(AtomicU64::new(0)),
             cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
+            clear_logos: Arc::new(ClearLogoService::new()),
             indexers: Arc::new(IndexerRegistry::new()),
             releases: Arc::new(ReleaseCache::new()),
             // A bad client build is not worth failing startup over: it needs
@@ -2801,6 +2853,33 @@ impl qobject::Backend {
         });
     }
 
+    fn get_clear_logo(self: Pin<&mut Self>, anilist_id: i64) {
+        // A non-positive id cannot identify an AniList work. Answer with an
+        // empty URL rather than starting a doomed request; the UI simply keeps
+        // the plain title.
+        if anilist_id <= 0 {
+            self.clear_logo_ready(anilist_id, QString::from(""));
+            return;
+        }
+
+        let qt_thread = self.qt_thread();
+        let runtime = Arc::clone(&self.rust().runtime);
+        let service = Arc::clone(&self.rust().clear_logos);
+
+        runtime.spawn(async move {
+            let url = match service.resolve(anilist_id).await {
+                Ok(url) => url.unwrap_or_default(),
+                Err(err) => {
+                    tracing::warn!("could not resolve the clear logo for {anilist_id}: {err}");
+                    String::new()
+                }
+            };
+
+            let _ = qt_thread
+                .queue(move |qobject| qobject.clear_logo_ready(anilist_id, QString::from(&url)));
+        });
+    }
+
     fn get_recommendations(self: Pin<&mut Self>, id: i64, page: i32, per_page: i32) {
         let page = page.max(1) as u32;
         let per_page = limit_or_default(per_page);
@@ -3348,14 +3427,16 @@ impl qobject::Backend {
                             }
                         }
                     }
-                    let json = torrent_handle_json(&handle);
+                    let json = with_source(torrent_handle_json(&handle), &magnet_uri);
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
                 Err(err) => {
                     let message = err.to_string();
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.torrent_add_failed(QString::from(&message)));
+                    let source = magnet_uri.clone();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.torrent_add_failed(QString::from(&message), QString::from(&source))
+                    });
                 }
             }
         });
@@ -3371,6 +3452,55 @@ impl qobject::Backend {
                 tracing::warn!("failed to remove torrent {id}: {err:#}");
             }
         });
+    }
+
+    fn release_and_remove_torrent(self: Pin<&mut Self>, torrent_id: i64) {
+        if torrent_id < 0 {
+            return;
+        }
+        let id = torrent_id as usize;
+        let runtime = Arc::clone(&self.rust().runtime);
+        let player = Arc::clone(&self.rust().player);
+
+        runtime.spawn(async move {
+            if let Err(err) = player.release_and_remove_torrent(id).await {
+                tracing::warn!("failed to release and remove torrent {id}: {err:#}");
+            }
+        });
+    }
+
+    fn trim_ram_to_file(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64) {
+        if torrent_id < 0 || file_idx < 0 {
+            return;
+        }
+        self.rust()
+            .player
+            .trim_ram_to_file(torrent_id as usize, file_idx as usize);
+    }
+
+    fn clear_ram_torrent(self: Pin<&mut Self>, torrent_id: i64) {
+        if torrent_id < 0 {
+            return;
+        }
+        self.rust().player.clear_ram_torrent(torrent_id as usize);
+    }
+
+    fn trim_ram_seek_window(
+        self: Pin<&mut Self>,
+        torrent_id: i64,
+        file_idx: i64,
+        position_secs: f64,
+        duration_secs: f64,
+    ) {
+        if torrent_id < 0 || file_idx < 0 {
+            return;
+        }
+        self.rust().player.trim_ram_seek_window(
+            torrent_id as usize,
+            file_idx as usize,
+            position_secs,
+            duration_secs,
+        );
     }
 
     fn set_only_files(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64) {
@@ -7136,17 +7266,34 @@ impl qobject::Backend {
             // torrent came from.
             match player.add_torrent(&path).await {
                 Ok(handle) => {
-                    let json = torrent_handle_json(&handle);
+                    let json = with_source(
+                        torrent_handle_json(&handle),
+                        &(path.to_string_lossy().into_owned()),
+                    );
                     let _ =
                         qt_thread.queue(move |qobject| qobject.torrent_added(QString::from(&json)));
                 }
                 Err(err) => {
                     let message = err.to_string();
-                    let _ = qt_thread
-                        .queue(move |qobject| qobject.torrent_add_failed(QString::from(&message)));
+                    let source = path.to_string_lossy().into_owned();
+                    let _ = qt_thread.queue(move |qobject| {
+                        qobject.torrent_add_failed(QString::from(&message), QString::from(&source))
+                    });
                 }
             }
         });
+    }
+}
+
+/// Tag a `torrentAdded` payload with the magnet or path that was asked for, so
+/// the caller can tell which of several in-flight adds has answered.
+fn with_source(json: String, source: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(&json) {
+        Ok(mut value) if value.is_object() => {
+            value["source"] = source.into();
+            value.to_string()
+        }
+        _ => json,
     }
 }
 

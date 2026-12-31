@@ -33,6 +33,8 @@ fn main() {
             .qml_file("qml/NextEpisodeCard.qml")
             .qml_file("qml/PlayerControls.qml")
             .qml_file("qml/PlayerSettings.qml")
+            .qml_file("qml/SubtitleColorWheelPicker.qml")
+            .qml_file("qml/QuickPanel.qml")
             .qml_file("qml/PlayerIcon.qml")
             .qml_file("qml/GlassPanel.qml")
             .qml_file("qml/WatchPage.qml")
@@ -78,6 +80,8 @@ fn main() {
             .qml_file(QmlFile::from("qml/RetryState.qml").singleton(true))
             .qml_file(QmlFile::from("qml/DragState.qml").singleton(true))
             .qml_file(QmlFile::from("qml/TitlePreference.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/DisplayPreferences.qml").singleton(true))
+            .qml_file(QmlFile::from("qml/SubtitleStyle.qml").singleton(true))
             .qml_file(QmlFile::from("qml/SpeedTestStore.qml").singleton(true))
             .qml_file(QmlFile::from("qml/UpdateStore.qml").singleton(true))
             .qml_file(QmlFile::from("qml/DetailCache.qml").singleton(true)),
