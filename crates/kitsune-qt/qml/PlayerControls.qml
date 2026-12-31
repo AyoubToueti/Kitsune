@@ -1906,8 +1906,17 @@ Item {
             if (bar.backend !== null) bar.backend.castSeek(bar.castPosition)
             return
         }
-        if (bar.player !== null)
+        if (bar.player !== null) {
             bar.player.command(["seek", String(seconds), "absolute"])
+            // Release RAM pieces the seek moved away from, keeping a small
+            // back window and the forward read-ahead around the new playhead.
+            if (bar.backend !== null && bar.torrentId >= 0 && bar.fileIdx >= 0) {
+                const duration = bar.player.duration || 0
+                if (duration > 0)
+                    bar.backend.trimRamSeekWindow(
+                        bar.torrentId, bar.fileIdx, seconds, duration)
+            }
+        }
     }
 
     function seekBy(seconds) {

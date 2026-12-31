@@ -465,6 +465,14 @@ Popup {
     }
 
     property int torrentId: -1
+    // The single torrent id this modal currently holds for the embedded
+    // player. Exactly one hold is taken per torrent, and released on leave or
+    // switch, so a pack of episode switches cannot accumulate holds that keep
+    // removal (and the RAM buffer) pinned after the player closes.
+    property int heldTorrentId: -1
+    // True when leaving the player for the file drawer paused a RAM torrent;
+    // play() resumes it before preparing the next file.
+    property bool pausedForFiles: false
     // Local playback reuses the torrent file list and player stage, but every
     // row is a completed download and no torrent/peer UI is shown.
     property bool localPlayback: false
@@ -2664,8 +2672,7 @@ Popup {
         modal.files = []
         modal.progress = null
         if (modal.torrentId >= 0) {
-            modal.backend.releaseTorrent(modal.torrentId)
-            modal.backend.removeTorrent(modal.torrentId)
+            modal.removePlayerTorrent(modal.torrentId)
             modal.torrentId = -1
         }
         modal.stage = "releases"
@@ -3058,8 +3065,7 @@ Popup {
             if (bottomControls) bottomControls.stopCast(false)
             modal.stopPlayer()
             if (modal.torrentId >= 0) {
-                modal.backend.releaseTorrent(modal.torrentId)
-                modal.backend.removeTorrent(modal.torrentId)
+                modal.removePlayerTorrent(modal.torrentId)
                 modal.torrentId = -1
             }
         }
@@ -3120,8 +3126,7 @@ Popup {
         if (bottomControls) bottomControls.stopCast(false)
         modal.stopCurrentFile()
         if (modal.torrentId >= 0) {
-            modal.backend.releaseTorrent(modal.torrentId)
-            modal.backend.removeTorrent(modal.torrentId)
+            modal.removePlayerTorrent(modal.torrentId)
             modal.torrentId = -1
         }
         modal.chosenIdx = -1
@@ -3384,7 +3389,16 @@ Popup {
         if (wasPlaying) modal.finishCurrentEpisode()
         modal.applySelectedEpisode(file, wasPlaying)
         modal.resetEpisodeState()
-        if (wasPlaying) modal.stopCurrentFile()
+        if (wasPlaying) {
+            modal.stopCurrentFile()
+            if (modal.backend)
+                modal.backend.trimRamToFile(torrentId, idx)
+        }
+        if (modal.pausedForFiles) {
+            modal.pausedForFiles = false
+            paused = false
+            if (modal.backend) modal.backend.resumeTorrent(torrentId)
+        }
         chosenIdx = idx
         // ONE call: select the file, wait for the engine to accept it, warm
         // both ends, then resolve the URL. See Backend::prepareStream.
@@ -3445,6 +3459,35 @@ Popup {
         else { backend.pauseTorrent(torrentId); paused = true }
     }
 
+    // The embedded player owns exactly one hold on its current torrent. These
+    // helpers keep that invariant explicit: take once per stream, drop before
+    // switching/leaving, and force-remove with the hold in one backend call on
+    // close/next-episode so RAM is released even if anything was missed.
+    function holdPlayerTorrent(id) {
+        if (id < 0 || !modal.backend) return
+        if (modal.heldTorrentId === id) return
+        if (modal.heldTorrentId >= 0)
+            modal.backend.releaseTorrent(modal.heldTorrentId)
+        modal.backend.holdTorrent(id)
+        modal.heldTorrentId = id
+    }
+
+    function releasePlayerTorrent() {
+        if (modal.heldTorrentId >= 0 && modal.backend)
+            modal.backend.releaseTorrent(modal.heldTorrentId)
+        modal.heldTorrentId = -1
+    }
+
+    function removePlayerTorrent(id) {
+        if (id < 0 || !modal.backend) return
+        const held = modal.heldTorrentId
+        modal.heldTorrentId = -1
+        if (held >= 0 && held !== id)
+            modal.backend.releaseTorrent(held)
+        modal.pausedForFiles = false
+        modal.backend.releaseAndRemoveTorrent(id)
+    }
+
     function stopPlayer() {
         const p = playerLoader.item
         if (p !== null) {
@@ -3466,6 +3509,16 @@ Popup {
         nextReleaseOpening = false
         clearNextReleasePlan()
         stopPlayer()
+        if (torrentId >= 0 && modal.backend && !modal.localPlayback) {
+            if (modal.backend.isRamStreaming(torrentId)) {
+                // Keep the torrent alive for picking another file, but stop
+                // its transfer and release the episode's RAM immediately.
+                modal.backend.pauseTorrent(torrentId)
+                modal.backend.clearRamTorrent(torrentId)
+                modal.pausedForFiles = true
+            }
+            modal.releasePlayerTorrent()
+        }
         chosenIdx = -1
         playingUrl = ""
         stage = "files"
@@ -3483,8 +3536,7 @@ Popup {
         clearNextReleasePlan()
         stopPlayer()
         if (torrentId >= 0) {
-            backend.releaseTorrent(torrentId)
-            backend.removeTorrent(torrentId)
+            modal.removePlayerTorrent(torrentId)
             torrentId = -1
         }
         chosenIdx = -1
@@ -3502,10 +3554,11 @@ Popup {
         episodeLoading = false
         stopPlayer()
         if (torrentId >= 0) {
-            backend.releaseTorrent(torrentId)
-            backend.removeTorrent(torrentId)
+            modal.removePlayerTorrent(torrentId)
             torrentId = -1
         }
+        if (modal.heldTorrentId >= 0) modal.releasePlayerTorrent()
+        modal.pausedForFiles = false
         playingUrl = ""
         chosenIdx = -1
         files = []
@@ -4040,7 +4093,7 @@ Popup {
             modal.directResume = false
             modal.cachedEpisodeOpen = false
             modal.advanceEpisodeLoadFill(0.62, 320)
-            modal.backend.holdTorrent(torrentId)
+            modal.holdPlayerTorrent(torrentId)
             modal.loadStream()
             if (modal.backend && modal.animeId > 0) {
                 // NOT `recordLastPlayed` here: the stream has only just been

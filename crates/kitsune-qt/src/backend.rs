@@ -236,6 +236,36 @@ pub mod qobject {
         #[cxx_name = "removeTorrent"]
         fn remove_torrent(self: Pin<&mut Self>, torrent_id: i64);
 
+        /// Release every embedded-player hold on `torrent_id` and remove it
+        /// immediately, clearing its RAM buffer. Used on close/next-episode
+        /// transitions so a leaked hold can never keep the torrent alive.
+        #[qinvokable]
+        #[cxx_name = "releaseAndRemoveTorrent"]
+        fn release_and_remove_torrent(self: Pin<&mut Self>, torrent_id: i64);
+
+        /// Keep only pieces belonging to `file_idx` for a RAM torrent before
+        /// switching files inside a pack.
+        #[qinvokable]
+        #[cxx_name = "trimRamToFile"]
+        fn trim_ram_to_file(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64);
+
+        /// Drop every resident RAM piece of a torrent while keeping it alive
+        /// (leaving the player for the file drawer).
+        #[qinvokable]
+        #[cxx_name = "clearRamTorrent"]
+        fn clear_ram_torrent(self: Pin<&mut Self>, torrent_id: i64);
+
+        /// Release RAM pieces outside a playback window around a seek target.
+        #[qinvokable]
+        #[cxx_name = "trimRamSeekWindow"]
+        fn trim_ram_seek_window(
+            self: Pin<&mut Self>,
+            torrent_id: i64,
+            file_idx: i64,
+            position_secs: f64,
+            duration_secs: f64,
+        );
+
         /// Restrict a torrent's download to a single file index.
         #[qinvokable]
         #[cxx_name = "setOnlyFiles"]
@@ -3422,6 +3452,55 @@ impl qobject::Backend {
                 tracing::warn!("failed to remove torrent {id}: {err:#}");
             }
         });
+    }
+
+    fn release_and_remove_torrent(self: Pin<&mut Self>, torrent_id: i64) {
+        if torrent_id < 0 {
+            return;
+        }
+        let id = torrent_id as usize;
+        let runtime = Arc::clone(&self.rust().runtime);
+        let player = Arc::clone(&self.rust().player);
+
+        runtime.spawn(async move {
+            if let Err(err) = player.release_and_remove_torrent(id).await {
+                tracing::warn!("failed to release and remove torrent {id}: {err:#}");
+            }
+        });
+    }
+
+    fn trim_ram_to_file(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64) {
+        if torrent_id < 0 || file_idx < 0 {
+            return;
+        }
+        self.rust()
+            .player
+            .trim_ram_to_file(torrent_id as usize, file_idx as usize);
+    }
+
+    fn clear_ram_torrent(self: Pin<&mut Self>, torrent_id: i64) {
+        if torrent_id < 0 {
+            return;
+        }
+        self.rust().player.clear_ram_torrent(torrent_id as usize);
+    }
+
+    fn trim_ram_seek_window(
+        self: Pin<&mut Self>,
+        torrent_id: i64,
+        file_idx: i64,
+        position_secs: f64,
+        duration_secs: f64,
+    ) {
+        if torrent_id < 0 || file_idx < 0 {
+            return;
+        }
+        self.rust().player.trim_ram_seek_window(
+            torrent_id as usize,
+            file_idx as usize,
+            position_secs,
+            duration_secs,
+        );
     }
 
     fn set_only_files(self: Pin<&mut Self>, torrent_id: i64, file_idx: i64) {
