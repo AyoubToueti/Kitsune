@@ -17,7 +17,7 @@ use super::parse::parse_release;
 use super::quality::parse_quality;
 use super::traits::{Indexer, IndexerError};
 use crate::torrent::build_magnet;
-use crate::types::{ProviderId, Release};
+use crate::types::Release;
 
 /// Public Nyaa mirror used by default. Overridable so tests can point at a
 /// mock server without reaching the real site.
@@ -185,7 +185,7 @@ pub fn item_to_release(item: &NyaaItem) -> Option<Release> {
 
     Some(Release {
         title: item.title.clone(),
-        indexer: ProviderId::Nyaa,
+        indexer: "nyaa".into(),
         magnet_uri: magnet.uri,
         torrent_url: if item.torrent_url.is_empty() {
             None
@@ -615,7 +615,7 @@ mod tests {
         let items = parse_rss(SAMPLE).expect("should parse");
         let release = item_to_release(&items[0]).expect("should build");
 
-        assert_eq!(release.indexer, ProviderId::Nyaa);
+        assert_eq!(release.indexer, "nyaa");
         assert_eq!(release.resolution, crate::types::Resolution::R1080p);
         assert_eq!(release.trusted, true);
         assert_eq!(release.seeders, Some(42));

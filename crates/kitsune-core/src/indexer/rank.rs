@@ -141,12 +141,12 @@ pub fn rank(releases: &mut Vec<Release>, preference: &ReleasePreference) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ProviderId, ReleaseSource, Resolution};
+    use crate::types::{ReleaseSource, Resolution};
 
     fn release_with(resolution: Resolution, source: ReleaseSource, seeders: u32) -> Release {
         Release {
             title: format!("release-{resolution:?}-{source:?}-{seeders}"),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,

@@ -153,12 +153,12 @@ pub fn filter<'a>(releases: &'a [Release], request: &EpisodeRequest) -> Vec<&'a 
 mod tests {
     use super::*;
     use crate::indexer::parse::parse_release;
-    use crate::types::{ProviderId, ReleaseSource, Resolution};
+    use crate::types::{ReleaseSource, Resolution};
 
     fn release_named(title: &str) -> Release {
         Release {
             title: title.to_string(),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,

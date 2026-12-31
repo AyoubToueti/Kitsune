@@ -1,0 +1,9 @@
+[package]
+name = "kitsune-ext-api"
+version = "0.1.0"
+edition = "2021"
+description = "The contract between Kitsune and its WASM extensions"
+
+# Compiled into both the app and every extension, so it stays serde-only.
+[dependencies]
+serde = { version = "1", features = ["derive"] }

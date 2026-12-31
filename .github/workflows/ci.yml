@@ -24,6 +24,7 @@ on:
       - main
     paths:
       - "crates/**"
+      - "extensions/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "vendor/**"
@@ -33,6 +34,7 @@ on:
   pull_request:
     paths:
       - "crates/**"
+      - "extensions/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "vendor/**"
@@ -330,6 +332,20 @@ jobs:
             -NewExe (Join-Path $env:RUNNER_TEMP "kitsune-new.exe") `
             -OldVersion "${{ steps.old.outputs.base_version }}" `
             -NewVersion "99.9.9"
+
+  extensions:
+    name: extensions
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build the Nyaa extension
+        working-directory: extensions/nyaa
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Compare it with the built-in indexer
+        run: cargo test -p kitsune-core --test wasm_extension -- --ignored
 
   update-manifest:
     name: update manifest

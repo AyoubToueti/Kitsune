@@ -1711,7 +1711,7 @@ impl Default for BackendRust {
             cast_discovery_cancel: Arc::new(std::sync::Mutex::new(None)),
             settings,
             clear_logos: Arc::new(ClearLogoService::new()),
-            indexers: Arc::new(IndexerRegistry::new()),
+            indexers: Arc::new(IndexerRegistry::load()),
             releases: Arc::new(ReleaseCache::new()),
             // A bad client build is not worth failing startup over: it needs
             // a TLS backend, which is present in every shipped build, so a

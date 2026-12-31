@@ -46,7 +46,20 @@ pub async fn download_to(url: &str, path: &Path) -> Result<(), DownloadError> {
         return Err(DownloadError::InvalidUrl(url.to_string()));
     }
 
-    let response = reqwest::Client::new()
+    // A source's URL was checked when its result was accepted, so a redirect
+    // may not lead to a different host.
+    let same_host = reqwest::redirect::Policy::custom(|attempt| {
+        let first = attempt.previous().first().and_then(|u| u.host_str());
+        if attempt.previous().len() <= 5 && attempt.url().host_str() == first {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
+    let response = reqwest::Client::builder()
+        .redirect(same_host)
+        .build()
+        .map_err(|e| DownloadError::Transport(e.to_string()))?
         .get(url)
         .send()
         .await

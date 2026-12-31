@@ -24,6 +24,7 @@ pub mod query;
 pub mod rank;
 pub mod similar;
 pub mod traits;
+pub mod wasm;
 
 pub use cache::ReleaseCache;
 pub use download::{download_to, DownloadError};
@@ -36,7 +37,9 @@ pub use probe_rank::{
 pub use query::SearchMode;
 pub use similar::pick_similar_next;
 pub use traits::{Indexer, IndexerError};
+pub use wasm::WasmIndexer;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::types::{Release, ReleasePreference};
@@ -206,6 +209,44 @@ impl IndexerRegistry {
         }
     }
 
+    /// The built-in source plus every extension in the user's data directory.
+    pub fn load() -> Self {
+        let dir = dirs::data_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("kitsune")
+            .join("extensions");
+        Self::load_from(&dir)
+    }
+
+    /// As [`Self::load`], from a given directory. An extension that fails to
+    /// load is logged and skipped. One named `nyaa` replaces the built-in.
+    pub fn load_from(dir: &Path) -> Self {
+        let mut folders: Vec<_> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        folders.sort();
+
+        let mut indexers: Vec<Arc<dyn Indexer>> = Vec::new();
+        for folder in folders {
+            match WasmIndexer::load(&folder) {
+                Ok(extension) if indexers.iter().any(|i| i.name() == extension.name()) => {
+                    tracing::warn!("skipping duplicate extension in {}", folder.display());
+                }
+                Ok(extension) => indexers.push(Arc::new(extension)),
+                Err(error) => {
+                    tracing::warn!("skipping extension {}: {error}", folder.display());
+                }
+            }
+        }
+        if !indexers.iter().any(|i| i.name() == "nyaa") {
+            indexers.insert(0, Arc::new(NyaaIndexer::new()));
+        }
+        Self { indexers }
+    }
+
     /// A registry over an explicit set, for tests.
     pub fn with_indexers(indexers: Vec<Arc<dyn Indexer>>) -> Self {
         Self { indexers }
@@ -233,19 +274,24 @@ pub async fn search_all(
     request: &ReleaseRequest,
     preference: &ReleasePreference,
 ) -> Vec<Release> {
-    let mut handles = Vec::with_capacity(indexers.len());
-    for indexer in indexers {
-        let indexer = Arc::clone(indexer);
-        let request = request.clone();
-        handles.push(async move { search(indexer.as_ref(), &request, preference).await });
-    }
+    // `join_all` polls every search at once. Awaiting them one at a time would
+    // add their delays together.
+    let searches = indexers.iter().map(|indexer| async move {
+        (
+            indexer.name(),
+            search(indexer.as_ref(), request, preference).await,
+        )
+    });
 
     let mut merged: Vec<Release> = Vec::new();
-    for handle in handles {
-        if let Ok(mut found) = handle.await {
-            merged.append(&mut found);
+    for (name, result) in futures_util::future::join_all(searches).await {
+        match result {
+            Ok(mut found) => merged.append(&mut found),
+            Err(error) => tracing::warn!("source {name} failed: {error}"),
         }
     }
+    // Two sources may list the same torrent.
+    dedupe(&mut merged);
 
     // Each indexer already ranked its own results; re-ranking the merged set
     // puts a better release from the second indexer above a worse one from the
@@ -257,12 +303,12 @@ pub async fn search_all(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ProviderId, ReleaseSource, Resolution};
+    use crate::types::{ReleaseSource, Resolution};
 
     fn release_named(title: &str) -> Release {
         Release {
             title: title.to_string(),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,
@@ -595,6 +641,44 @@ mod tests {
             request.queries()
         );
         assert_eq!(found.len(), 1, "the repeat must be de-duplicated");
+    }
+
+    #[tokio::test]
+    async fn search_all_queries_the_indexers_at_the_same_time() {
+        // Each search waits for the other to start, so running them one after
+        // another would never finish.
+        struct Waits(Arc<tokio::sync::Barrier>);
+
+        #[async_trait::async_trait]
+        impl Indexer for Waits {
+            fn name(&self) -> &str {
+                "waits"
+            }
+
+            async fn search(&self, _query: &str) -> Result<Vec<Release>, IndexerError> {
+                self.0.wait().await;
+                Ok(Vec::new())
+            }
+        }
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let indexers: Vec<Arc<dyn Indexer>> = vec![
+            Arc::new(Waits(Arc::clone(&barrier))),
+            Arc::new(Waits(barrier)),
+        ];
+        let request = ReleaseRequest {
+            titles: vec!["Show".into()],
+            episode: None,
+            absolute_episode: None,
+            mode: SearchMode::Episodes,
+        };
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            search_all(&indexers, &request, &ReleasePreference::default()),
+        )
+        .await
+        .expect("the searches must overlap");
     }
 
     #[test]

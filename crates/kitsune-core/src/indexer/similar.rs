@@ -387,13 +387,12 @@ fn category(tags: &BTreeSet<String>, vocabulary: &[&str]) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::ProviderId;
 
     fn release(title: &str, seeders: Option<u32>) -> Release {
         let quality = parse_quality(title);
         Release {
             title: title.to_string(),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,

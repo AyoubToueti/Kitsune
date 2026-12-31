@@ -2025,7 +2025,7 @@ mod tests {
     fn release_with_magnet(title: &str, magnet: &str) -> Release {
         crate::types::Release {
             title: title.to_string(),
-            indexer: crate::types::ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: magnet.to_string(),
             torrent_url: None,
             info_hash: None,

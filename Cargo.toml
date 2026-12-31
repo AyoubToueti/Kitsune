@@ -8,7 +8,9 @@
 # `target/`, so a dependency is compiled once no matter how many members use it.
 [workspace]
 resolver = "2"
-members = ["crates/kitsune-core", "crates/kitsune-qt"]
+members = ["crates/kitsune-core", "crates/kitsune-qt", "crates/kitsune-ext-api"]
+# Extensions target wasm32 and are built on their own.
+exclude = ["extensions"]
 
 # One version for the whole workspace. Members inherit it with
 # `version.workspace = true`, so Cargo -- not a script -- is the authority:

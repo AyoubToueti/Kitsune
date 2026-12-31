@@ -144,7 +144,7 @@ impl ReleaseCache {
 mod tests {
     use super::*;
     use crate::indexer::query::SearchMode;
-    use crate::types::{ProviderId, ReleaseSource, Resolution};
+    use crate::types::{ReleaseSource, Resolution};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// An indexer that counts how many queries reached it.
@@ -168,7 +168,7 @@ mod tests {
     fn release_named(title: &str) -> Release {
         Release {
             title: title.to_string(),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: format!("magnet:?xt=urn:btih:{}", "a".repeat(40)),
             torrent_url: None,
             info_hash: None,

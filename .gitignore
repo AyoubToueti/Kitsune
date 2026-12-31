@@ -45,3 +45,6 @@ Thumbs.db
 /kitsune
 /kitsune.exe
 /*.exe
+
+# Extensions have their own workspaces.
+extensions/*/target/

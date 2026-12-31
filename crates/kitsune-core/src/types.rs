@@ -877,7 +877,9 @@ pub struct Release {
     /// The release name as the indexer spelled it. This is what the torrent
     /// engine and file selector will see, so it is never rewritten.
     pub title: String,
-    pub indexer: ProviderId,
+    /// The source's id, such as `nyaa`. A string because extensions add
+    /// sources at runtime.
+    pub indexer: String,
     /// Full magnet URI, validated by the indexer layer.
     pub magnet_uri: String,
     /// Direct `.torrent` download URL, when the indexer exposed one.

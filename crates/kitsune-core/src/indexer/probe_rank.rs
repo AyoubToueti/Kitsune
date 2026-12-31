@@ -250,7 +250,7 @@ pub fn outcome(index: usize, base_score: i64, probe: &ProbeResult) -> ProbeOutco
 mod tests {
     use super::*;
     use crate::indexer::probe::{TrackerScrape, METADATA_TIMEOUT};
-    use crate::types::{ProviderId, Release, ReleasePreference, ReleaseSource, Resolution};
+    use crate::types::{Release, ReleasePreference, ReleaseSource, Resolution};
 
     /// A probe that learned nothing: no tracker answered, no metadata came.
     fn empty_probe() -> ProbeResult {
@@ -294,7 +294,7 @@ mod tests {
     ) -> Release {
         Release {
             title: title.to_string(),
-            indexer: ProviderId::Nyaa,
+            indexer: "nyaa".into(),
             magnet_uri: "magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862".into(),
             torrent_url: None,
             info_hash: None,

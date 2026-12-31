@@ -1,0 +1,21 @@
+[package]
+name = "kitsune-ext-nyaa"
+version = "1.0.0"
+edition = "2021"
+
+# Its own workspace: it targets wasm32 and ships separately from the app.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+extism-pdk = "1.4"
+kitsune-ext-api = { path = "../../crates/kitsune-ext-api" }
+quick-xml = "0.37"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"

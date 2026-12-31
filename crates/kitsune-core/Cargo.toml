@@ -76,6 +76,12 @@ semver = "1"
 # allowed to run.
 sha2 = "0.10"
 hex = "0.4"
+# WASM extensions (indexer::wasm). Extism's own `http` feature stays off: it
+# checks the allowed hosts only before the first redirect.
+extism = { version = "1.42", default-features = false, features = ["wasmtime-default-features"] }
+kitsune-ext-api = { path = "../kitsune-ext-api" }
+ureq = "3"
+url = "2"
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "process"] }
