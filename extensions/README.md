@@ -38,3 +38,11 @@ published copy may replace yours if its version is higher.
 See `crates/kitsune-ext-api`. Network access is `kitsune_http_get` only: HTTPS
 GET to the manifest's `allowed_hosts`, checked again on every redirect.
 Extism's built-in HTTP is disabled.
+
+## Sources
+
+| id | Site | Notes |
+| --- | --- | --- |
+| `nyaa` | nyaa.si | RSS, English-translated anime |
+| `nekobt` | nekobt.to | public JSON API, no key; up to 100 results |
+| `subsplease` | subsplease.org | site's JSON search; no seeder counts |

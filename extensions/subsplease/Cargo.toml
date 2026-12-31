@@ -1,0 +1,23 @@
+[package]
+name = "kitsune-ext-subsplease"
+version = "1.0.0"
+edition = "2021"
+
+# Its own workspace: it targets wasm32 and ships separately from the app.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+extism-pdk = "1.4"
+kitsune-ext-api = { path = "../../crates/kitsune-ext-api" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true
+panic = "abort"

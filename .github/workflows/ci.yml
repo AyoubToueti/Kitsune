@@ -341,10 +341,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Build the Nyaa extension
-        working-directory: extensions/nyaa
-        run: cargo build --release --target wasm32-unknown-unknown
-      - name: Compare it with the built-in indexer
+      - name: Build every extension
+        run: |
+          for dir in extensions/*/; do
+            (cd "$dir" && cargo build --locked --release --target wasm32-unknown-unknown)
+          done
+      - name: Run them in the app's host
         run: cargo test -p kitsune-core --test wasm_extension -- --ignored
 
   update-manifest:

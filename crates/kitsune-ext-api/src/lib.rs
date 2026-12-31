@@ -8,6 +8,8 @@
 //! Extensions report what a site said. Parsing release names, ranking and
 //! building magnets stay in the app.
 
+pub mod util;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

@@ -333,7 +333,9 @@ pub async fn search_all(
             Err(error) => tracing::warn!("source {name} failed: {error}"),
         }
     }
-    // Two sources may list the same torrent.
+    // Two sources may list the same torrent. De-duplication keeps the first,
+    // so put the copy that knows its seeders there.
+    merged.sort_by_key(|release| std::cmp::Reverse(release.seeders));
     dedupe(&mut merged);
 
     // Each indexer already ranked its own results; re-ranking the merged set

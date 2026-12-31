@@ -1,0 +1,7 @@
+{
+  "id": "subsplease",
+  "name": "SubsPlease",
+  "version": "1.0.0",
+  "api_version": 1,
+  "allowed_hosts": ["subsplease.org"]
+}
